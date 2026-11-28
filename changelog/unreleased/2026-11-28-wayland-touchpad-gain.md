@@ -1,0 +1,1 @@
+- **Wayland: touchpad scrolling moves a third as far per finger motion.** A finger or continuous axis unit is now 4 points, as Ladybird's Qt UI scales it, instead of Chromium's 12 (`vendor/winit.patch`). Wheel scrolling is unchanged.

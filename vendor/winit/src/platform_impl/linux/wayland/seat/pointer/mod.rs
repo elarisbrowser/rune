@@ -204,10 +204,11 @@ impl PointerHandler for WinitState {
                     } else {
                         // NOTE: Wayland sign convention is the inverse of winit.
                         use sctk::reexports::client::protocol::wl_pointer::AxisSource;
-                        // Chromium 152, wayland_pointer.cc: OnAxis converts surface units by
-                        // kWheelDelta / kAxisValueScale. Only finger and continuous sources use
-                        // this gain here: a wheel can send axis-only frames between detents.
-                        const FINGER_POINTS_PER_AXIS_UNIT: f64 = 120.0 / 10.0;
+                        // Points per Wayland axis unit, as Ladybird's Qt UI scales touchpads.
+                        // Chromium's 12 (kWheelDelta / kAxisValueScale) moves content three times
+                        // as far per finger motion. Only finger and continuous sources use this
+                        // gain here: a wheel can send axis-only frames between detents.
+                        const FINGER_POINTS_PER_AXIS_UNIT: f64 = 4.0;
                         let gain = match source {
                             Some(AxisSource::Finger | AxisSource::Continuous) => FINGER_POINTS_PER_AXIS_UNIT,
                             _ => 1.0,
