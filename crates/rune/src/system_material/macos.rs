@@ -10,7 +10,7 @@
 
 #![allow(unsafe_code)]
 
-use super::{assign, MaterialDraw, Mode, PresentFlag, SystemMaterial, MAX_NATIVE_MATERIALS};
+use super::{assign, GlassLook, MaterialDraw, Mode, PresentFlag, SystemMaterial, MAX_NATIVE_MATERIALS};
 use rune_motion::NodeId;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2::rc::Retained;
@@ -52,6 +52,9 @@ struct Slot {
     /// Frame, corner radius and curve last set, and the alpha (`None` once hidden).
     shape: Option<([f64; 4], f64, bool)>,
     shown: Option<f64>,
+    /// The glass style and tint last set, and the stacking position among surface layers.
+    look: Option<GlassLook>,
+    z: Option<f64>,
 }
 
 #[link(name = "QuartzCore", kind = "framework")]
@@ -201,7 +204,7 @@ impl Materials {
         if draws.is_empty() && self.slots.iter().all(|s| s.shown.is_none()) { return; }
         let Some(host) = self.host() else { return };
         let mode = self.mode;
-        let wanted: Vec<_> = draws.iter().map(|d| (mode.resolve(d.material), d.id)).collect();
+        let wanted: Vec<_> = draws.iter().map(|d| (mode.resolve(d.material).kind(), d.id)).collect();
         let views: Vec<_> = self.slots.iter().map(|s| (s.material, s.owner)).collect();
         let mut taken = vec![false; self.slots.len()];
         for (draw, (at, &(material, id))) in draws.iter().zip(assign(&views, &wanted).into_iter().zip(&wanted)) {
@@ -221,8 +224,16 @@ impl Materials {
             let shape = (frame, radius, draw.continuous);
             let alpha = f64::from(draw.opacity.clamp(0.0, 1.0));
             let view = &*slot.view;
+            let look = draw.material.look();
+            // Above the layers of surfaces painted before it, below those painted after.
+            let z = f64::from(draw.above_surfaces) - 0.5;
             // SAFETY: NSView and NSGlassEffectView setters and CALayer properties on the main thread.
             unsafe {
+                if slot.glass && slot.look != Some(look) { set_look(view, look); }
+                if slot.z != Some(z) {
+                    let layer: *mut AnyObject = msg_send![view, layer];
+                    if let Some(layer) = layer.as_ref() { let _: () = msg_send![layer, setZPosition: z]; }
+                }
                 if slot.shown != Some(alpha) { let _: () = msg_send![view, setAlphaValue: alpha]; }
                 if slot.shape != Some(shape) {
                     let _: () = msg_send![view, setFrame: rect(frame[0], frame[1], frame[2], frame[3])];
@@ -242,6 +253,8 @@ impl Materials {
             }
             slot.shape = Some(shape);
             slot.shown = Some(alpha);
+            slot.look = Some(look);
+            slot.z = Some(z);
         }
         for (slot, _) in self.slots.iter_mut().zip(taken).filter(|(s, taken)| !taken && s.shown.is_some()) {
             // SAFETY: an NSView setter on the main thread. Zero alpha rather than hidden keeps
@@ -273,7 +286,7 @@ impl Materials {
         let Some(host_layer) = (unsafe { host_layer.as_ref() }) else { return };
         let scale = f64::from(scale.max(f32::EPSILON));
         let mut kept = Vec::with_capacity(surfaces.len());
-        for d in surfaces {
+        for (order, d) in surfaces.iter().enumerate() {
             let Some(layer) = d.surface.layer() else { continue };
             let key = d.surface.key();
             if kept.contains(&key) { continue; }
@@ -326,6 +339,9 @@ impl Materials {
                     let _: () = msg_send![&*clip, setHidden: false];
                 }
             }
+            // Paint order, so material views stack between the surfaces as their elements do.
+            // SAFETY: a CALayer setter on the main thread.
+            unsafe { let _: () = msg_send![&*clip, setZPosition: order as f64]; }
             match at {
                 Some(i) => self.layers[i] = (key, clip, layer, place),
                 None => self.layers.push((key, clip, layer, place)),
@@ -432,7 +448,7 @@ impl Mode {
     /// macOS 26 and in legacy mode.
     fn resolve(self, material: SystemMaterial) -> SystemMaterial {
         match material {
-            SystemMaterial::Glass if self == Mode::Legacy || AnyClass::get(c"NSGlassEffectView").is_none() => SystemMaterial::Popover,
+            m if m.is_glass() && (self == Mode::Legacy || AnyClass::get(c"NSGlassEffectView").is_none()) => SystemMaterial::Popover,
             other => other,
         }
     }
@@ -449,8 +465,7 @@ fn make_view(material: SystemMaterial, host: &AnyObject) -> Option<Slot> {
         let view = Retained::from_raw(view)?;
         let _: () = msg_send![&*view, setWantsLayer: true];
         if glass {
-            // NSGlassEffectViewStyleRegular.
-            let _: () = msg_send![&*view, setStyle: 0isize];
+            set_look(&view, GlassLook::new());
         } else {
             // NSVisualEffectMaterialPopover, behind window, always active.
             let _: () = msg_send![&*view, setMaterial: 6isize];
@@ -464,7 +479,25 @@ fn make_view(material: SystemMaterial, host: &AnyObject) -> Option<Slot> {
         let _: () = msg_send![&*view, setAlphaValue: 0.0f64];
         let _: () = msg_send![host, addSubview: &*view];
         let _: () = msg_send![&*view, displayIfNeeded];
-        Some(Slot { view, material, glass, owner: None, shape: None, shown: None })
+        Some(Slot { view, material, glass, owner: None, shape: None, shown: None, look: None, z: None })
+    }
+}
+
+/// Sets an `NSGlassEffectView`'s style (regular or clear) and tint colour.
+///
+/// # Safety
+/// `view` is an `NSGlassEffectView`, on the main thread.
+unsafe fn set_look(view: &AnyObject, look: GlassLook) {
+    // NSGlassEffectViewStyleRegular = 0, NSGlassEffectViewStyleClear = 1.
+    let style: isize = if look.is_clear() { 1 } else { 0 };
+    // SAFETY: the caller guarantees an NSGlassEffectView on the main thread; `NSColor` returns an autoreleased colour.
+    unsafe {
+        let _: () = msg_send![view, setStyle: style];
+        let tint: *mut AnyObject = match (look.tint_color(), AnyClass::get(c"NSColor")) {
+            (Some(c), Some(class)) => msg_send![class, colorWithSRGBRed: f64::from(c.r), green: f64::from(c.g), blue: f64::from(c.b), alpha: f64::from(c.a)],
+            _ => std::ptr::null_mut(),
+        };
+        let _: () = msg_send![view, setTintColor: tint];
     }
 }
 

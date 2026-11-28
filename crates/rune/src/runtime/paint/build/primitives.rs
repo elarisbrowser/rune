@@ -69,6 +69,7 @@ impl RuntimeCore {
                 self.paint.materials.push(crate::system_material::MaterialDraw {
                     id: n.id, material, rect: [r[0], r[1], w, h], radius, continuous,
                     opacity: effective_opacity * n.vis.paint_alpha,
+                    above_surfaces: self.surfaces.len() as u32,
                 });
                 self.paint.native_materials.then_some(if continuous { -radius } else { radius })
             }

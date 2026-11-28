@@ -7,7 +7,7 @@ use bytemuck::Zeroable;
 
 #[test]
 fn native_frames_are_points_from_the_top_left() {
-    let draw = MaterialDraw { id: NodeId(1), material: SystemMaterial::Glass, rect: [20.0, 40.0, 200.0, 100.0], radius: 24.0, continuous: false, opacity: 1.0 };
+    let draw = MaterialDraw { id: NodeId(1), material: SystemMaterial::Glass, rect: [20.0, 40.0, 200.0, 100.0], radius: 24.0, continuous: false, opacity: 1.0, above_surfaces: 0 };
     assert_eq!(draw.points(2.0), ([10.0, 20.0, 100.0, 50.0], 12.0));
     assert_eq!(draw.points(1.0), ([20.0, 40.0, 200.0, 100.0], 24.0));
 }
@@ -144,14 +144,14 @@ fn glass_rounds_continuously_and_popover_follows_the_flag() {
 #[test]
 fn a_dimmed_out_material_takes_no_native_view() {
     fn dimmed(_: &u8, _: &mut Cx<u8>) -> El {
-        let card = |k: usize| el().absolute(k as f32 * 30.0, 0.0).size(20.0, 20.0).system_material(SystemMaterial::Popover);
+        let card = |k: usize| el().absolute(k as f32 * 10.0, 0.0).size(8.0, 8.0).system_material(SystemMaterial::Popover);
         el().size(200.0, 120.0)
             .children((0..MAX_NATIVE_MATERIALS).map(|k| card(k).dim(0.0)))
             .child(card(MAX_NATIVE_MATERIALS))
     }
     let rt = runtime(dimmed, true);
     assert_eq!(rt.paint.materials().len(), 1, "only the visible element takes a view");
-    assert_eq!(rt.paint.materials()[0].rect[0], MAX_NATIVE_MATERIALS as f32 * 60.0);
+    assert_eq!(rt.paint.materials()[0].rect[0], MAX_NATIVE_MATERIALS as f32 * 20.0);
 }
 
 #[test]
@@ -254,7 +254,7 @@ fn live_resize_end_notification_turns_off_transactions_unless_materials_or_move_
 fn materials_past_the_limit_draw_their_fallback() {
     fn many(_: &u8, _: &mut Cx<u8>) -> El {
         el().size(200.0, 120.0).children((0..MAX_NATIVE_MATERIALS + 1).map(|k| {
-            el().absolute(k as f32 * 30.0, 0.0).size(20.0, 20.0).fill(Color::WHITE).system_material(SystemMaterial::Popover)
+            el().absolute(k as f32 * 10.0, 0.0).size(8.0, 8.0).fill(Color::WHITE).system_material(SystemMaterial::Popover)
         }))
     }
     let rt = runtime(many, true);
@@ -345,4 +345,17 @@ fn srgb_blend_frost_over_a_native_material_reads_as_core_animation() {
     near(read(true, 1, black), [158, 158, 158, 255]);
     near(read(true, 1, [0.0; 4]), [158, 158, 158, 158]);
     near(read(true, 0, [0.0; 4]), [0, 0, 0, 0]);
+}
+
+#[test]
+fn styled_glass_shares_glass_views_and_keeps_its_look() {
+    let look = crate::GlassLook::new().clear().tint(Color { r: 1.0, g: 0.5, b: 0.0, a: 0.25 });
+    let styled = SystemMaterial::StyledGlass(look);
+    assert!(styled.is_glass() && SystemMaterial::Glass.is_glass() && !SystemMaterial::Popover.is_glass());
+    assert_eq!(styled.kind(), SystemMaterial::Glass);
+    assert_eq!(styled.look(), look);
+    assert_eq!(SystemMaterial::Glass.look(), crate::GlassLook::new());
+    assert!(look.is_clear());
+    let tint = look.tint_color().expect("tinted");
+    assert!((tint.g - 0.5).abs() < 0.01 && (tint.a - 0.25).abs() < 0.01);
 }

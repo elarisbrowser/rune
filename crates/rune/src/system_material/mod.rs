@@ -21,10 +21,73 @@ pub enum SystemMaterial {
     Glass,
     /// The popover vibrancy material (`NSVisualEffectView`, `.popover`, behind window).
     Popover,
+    /// Liquid Glass with a look of its own: clear or regular, optionally tinted. Falls back
+    /// like `Glass` before macOS 26.
+    StyledGlass(GlassLook),
+}
+
+impl SystemMaterial {
+    /// Whether this is Liquid Glass (`Glass` or `StyledGlass`).
+    pub fn is_glass(self) -> bool {
+        matches!(self, SystemMaterial::Glass | SystemMaterial::StyledGlass(_))
+    }
+
+    /// The native view kind it takes: every glass look shares `Glass` views, which restyle in place.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn kind(self) -> SystemMaterial {
+        if self.is_glass() { SystemMaterial::Glass } else { self }
+    }
+
+    /// The glass look it asks for; plain `Glass` is the default look.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn look(self) -> GlassLook {
+        match self {
+            SystemMaterial::StyledGlass(look) => look,
+            _ => GlassLook::default(),
+        }
+    }
+}
+
+/// How a `SystemMaterial::StyledGlass` looks: `NSGlassEffectView`'s style and tint colour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct GlassLook {
+    clear: bool,
+    tint: Option<[u8; 4]>,
+}
+
+impl GlassLook {
+    /// The regular glass look.
+    pub const fn new() -> Self {
+        GlassLook { clear: false, tint: None }
+    }
+
+    /// The clear style: more transparent, for glass over rich content such as media.
+    pub const fn clear(mut self) -> Self {
+        self.clear = true;
+        self
+    }
+
+    /// Tints the glass with `color`; its alpha sets how strongly.
+    pub fn tint(mut self, color: Color) -> Self {
+        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        self.tint = Some([byte(color.r), byte(color.g), byte(color.b), byte(color.a)]);
+        self
+    }
+
+    /// Whether it uses the clear style.
+    pub fn is_clear(&self) -> bool {
+        self.clear
+    }
+
+    /// The tint colour, if any.
+    pub fn tint_color(&self) -> Option<Color> {
+        self.tint.map(|[r, g, b, a]| Color { r: f32::from(r) / 255.0, g: f32::from(g) / 255.0, b: f32::from(b) / 255.0, a: f32::from(a) / 255.0 })
+    }
 }
 
 /// Native material views per window. Elements past this many draw their fallback instead.
-pub const MAX_NATIVE_MATERIALS: usize = 4;
+/// Enough for a toolbar of glass buttons beside a glass backdrop.
+pub const MAX_NATIVE_MATERIALS: usize = 16;
 
 /// One material element as built this frame, in physical pixels like the instances.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,6 +102,9 @@ pub(crate) struct MaterialDraw {
     pub continuous: bool,
     /// The element's effective opacity, ancestors included.
     pub opacity: f32,
+    /// How many native surfaces painted before it: its view stacks above their layers, so
+    /// glass over a hosted surface (a web page, a video) refracts that surface.
+    pub above_surfaces: u32,
 }
 
 impl MaterialDraw {
