@@ -21,6 +21,7 @@ pub(crate) mod launch;
 #[doc(hidden)]
 pub mod panel_bridge;
 mod pointer;
+mod popover;
 pub(crate) mod presence;
 mod presentation;
 mod surface;
@@ -218,6 +219,12 @@ pub(crate) struct Panel {
     panel: objc2::rc::Retained<objc2_app_kit::NSPanel>,
     window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
     view: objc2::rc::Retained<objc2_app_kit::NSView>,
+    /// Where `OverlayOptions::popover` points, while it's set.
+    popover_at: Cell<Option<crate::NativePopover>>,
+    /// Made the first time the overlay shows as a popover.
+    popover: RefCell<Option<popover::PopoverHost>>,
+    dismiss: RefCell<Option<Rc<dyn Fn()>>>,
+    size: Cell<(f32, f32)>,
 }
 
 pub(crate) fn overlay_panel_native_options(level: OverlayLevel, color_space: crate::MacColorSpace) -> crate::MacWindowOptions {
@@ -313,7 +320,10 @@ impl Panel {
             return None;
         }
         panel.setDelegate(ns_window.delegate().as_deref());
-        Some(Panel { bridge, monitors: RefCell::new(None), pointer, options: options.clone(), follow_pointer: Cell::new(options.follow_pointer), presence, wake, ordinary, panel, window: ns_window, view })
+        Some(Panel {
+            bridge, monitors: RefCell::new(None), pointer, options: options.clone(), follow_pointer: Cell::new(options.follow_pointer), presence, wake, ordinary, panel, window: ns_window, view,
+            popover_at: Cell::new(options.popover), popover: RefCell::new(None), dismiss: RefCell::new(None), size: Cell::new(at.size),
+        })
     }
 
     /// On the primary screen (the one with the menu bar), in AppKit's bottom-left coordinates.
@@ -322,6 +332,7 @@ impl Panel {
     }
 
     pub fn place_sized(&self, at: crate::overlay::Placement, options: &OverlayOptions, sizing: crate::ContentSizing) {
+        if self.popover_resized(at.size) { return; }
         let Some(rect) = overlay_rect_on_sized(at, options, self.panel.screen().map(|s| screen_id(&s)), sizing) else { return };
         if self.panel.frame() != rect {
             self.window.setFrame_display(rect, false);
@@ -336,6 +347,7 @@ impl Panel {
 
     /// Resizes the panel in place, keeping its top-left corner fixed (for a user-dragged overlay).
     pub fn resize(&self, size: (f32, f32)) {
+        if self.popover_resized(size) { return; }
         let mut rect = self.panel.frame();
         let next = NSSize::new(f64::from(size.0), f64::from(size.1));
         if rect.size == next { return; }
@@ -374,6 +386,7 @@ impl Panel {
     /// starts over, and a press the runtime still holds is released where the pointer was.
     #[allow(unsafe_code)]
     fn keep_view(&self) {
+        if self.hosted() { return; }
         // SAFETY: plain readbacks on the main thread; nothing is retained.
         let (content, window): (*const NSView, *const NSWindow) = unsafe {
             (msg_send![&*self.panel, contentView], msg_send![&*self.view, window])
@@ -386,6 +399,8 @@ impl Panel {
     /// Whether none of the panel is on screen: covered, or its displays asleep. Reads as
     /// visible during a prewarm acquisition.
     pub fn occluded(&self) -> bool {
+        // Rune's own record: AppKit may not report a popover shown until its animation starts.
+        if self.popover_at.get().is_some() { return !self.presence.get().visible(); }
         occlusion_hidden(&self.panel)
     }
 
@@ -415,11 +430,59 @@ impl Panel {
             self.panel.makeKeyWindow();
         }
     }
-    pub fn is_key(&self) -> bool { self.panel.isKeyWindow() }
+    pub fn is_key(&self) -> bool { self.view.window().is_some_and(|w| w.isKeyWindow()) }
+
+    /// Runs `f` when AppKit closes the popover by itself (a click outside or Escape).
+    pub fn on_dismiss(&self, f: impl Fn() + 'static) {
+        let f: Rc<dyn Fn()> = Rc::new(f);
+        if let Some(host) = &*self.popover.borrow() { let f = f.clone(); host.on_dismiss(Box::new(move || f())); }
+        *self.dismiss.borrow_mut() = Some(f);
+    }
+
+    /// Changes `OverlayOptions::popover`. A shown popover follows it, or closes with `None`.
+    pub fn set_popover(&self, at: Option<crate::NativePopover>) {
+        let was = self.popover_at.replace(at);
+        if !self.presence.get().visible() || was.is_none() { return; }
+        match at {
+            Some(at) => if let Some(host) = &*self.popover.borrow() { host.present(at, self.size.get()); },
+            None => if let Some(host) = &*self.popover.borrow() { host.close(); },
+        }
+    }
+
+    fn popover_shown(&self) -> bool { self.popover.borrow().as_ref().is_some_and(|host| host.shown()) }
+
+    /// Whether the view is out of the panel, in a popover or on its way back from one.
+    fn hosted(&self) -> bool {
+        if self.popover.borrow().is_none() { return false; }
+        let in_panel = self.view.window().is_some_and(|w| std::ptr::eq(&*w, &**self.panel as &NSWindow));
+        if !in_panel && let Some(host) = &*self.popover.borrow() { host.follow_view(); }
+        !in_panel
+    }
+
+    /// Takes a new size in the popover, if it's the presenter.
+    fn popover_resized(&self, size: (f32, f32)) -> bool {
+        self.size.set(size);
+        if self.popover_at.get().is_none() { return false; }
+        let rect = NSRect::new(self.window.frame().origin, NSSize::new(f64::from(size.0), f64::from(size.1)));
+        if !self.hosted() { self.window.setFrame_display(rect, false); self.panel.setFrame_display(rect, false); }
+        if let Some(host) = &*self.popover.borrow() && host.shown() { host.resize(size); }
+        true
+    }
+
+    /// Shows the popover beside its anchor, making it the first time.
+    fn present_popover(&self, at: crate::NativePopover) {
+        if self.popover.borrow().is_none() {
+            let Some(host) = popover::PopoverHost::new(&self.panel, &self.window, &self.view) else { return };
+            if let Some(f) = self.dismiss.borrow().clone() { host.on_dismiss(Box::new(move || f())); }
+            *self.popover.borrow_mut() = Some(host);
+        }
+        if let Some(host) = &*self.popover.borrow() { host.present(at, self.size.get()); }
+    }
 }
 
 impl Drop for Panel {
     fn drop(&mut self) {
+        self.popover.get_mut().take();
         self.monitors.get_mut().take();
         self.panel.setDelegate(None);
         self.bridge.take();

@@ -102,7 +102,7 @@ pub(crate) fn set_window_appearance(window: &objc2_app_kit::NSWindow, scheme: cr
     set_object_appearance(window, scheme);
 }
 
-fn set_object_appearance(target: &AnyObject, scheme: crate::ColorScheme) {
+pub(crate) fn set_object_appearance(target: &AnyObject, scheme: crate::ColorScheme) {
     objc2::rc::autoreleasepool(|_| {
         let appearance = resolve_appearance(scheme);
         // SAFETY: called on the main thread; `target` conforms to `NSAppearanceCustomization`

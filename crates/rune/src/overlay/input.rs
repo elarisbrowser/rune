@@ -760,6 +760,11 @@ impl OverlayCore {
                 layer.set_placement(placement);
             }
         }
+        if let Some(popover) = requests.popover {
+            self.options.popover = popover;
+            #[cfg(target_os = "macos")]
+            if let Some(panel) = &self.panel { panel.set_popover(popover); }
+        }
         if let Some(display) = requests.display { self.options.display = display; }
         self.apply_wake(app, requests.woken);
         let mut at = self.at;

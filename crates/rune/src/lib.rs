@@ -286,6 +286,8 @@ pub use overlay::options::OverlayCreated;
 pub use overlay::options::OverlayInput;
 pub use overlay::options::OverlayLevel;
 pub use overlay::options::OverlayOptions;
+pub use overlay::options::NativePopover;
+pub use overlay::options::PopoverEdge;
 pub use overlay::options::OverlayPlacement;
 pub use overlay::options::OverlaySupport;
 pub use overlay::sizing::ContentSizing;

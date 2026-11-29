@@ -648,6 +648,9 @@ impl OverlayCore {
             self.panel = Some(crate::platform::macos::Panel::adopt(&window, self.at, self.interactive, &self.options, self.macos_color_space, self.wide_color, wake)?);
             let panel = self.panel.as_ref().unwrap();
             if let Some(level) = self.macos_level { panel.set_level(level); }
+            // A popover AppKit closed itself (a click outside) hides the overlay like a request.
+            let core = self.shared.clone();
+            panel.on_dismiss(move || core.hide());
             let native = (Some(panel.window_number()), crate::OverlayCapabilities::placed(
                 panel.capture_exclusion(), super::keys::keys_support(self.options.keys, true), OverlaySupport::Supported,
             ));

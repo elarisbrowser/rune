@@ -259,6 +259,7 @@ impl SharedCore {
     fn set_follow_pointer(&self, follow: bool) { self.request(|q| q.follow_pointer = Some(follow)); }
     fn refollow_pointer(&self) { self.request(|q| q.refollow = true); }
     fn set_placement(&self, placement: Option<OverlayPlacement>) { self.request(|q| q.placement = Some(placement)); }
+    fn set_popover(&self, popover: Option<crate::NativePopover>) { self.request(|q| q.popover = Some(popover)); }
     fn set_display(&self, display: DisplayTarget) { self.request(|q| q.display = Some(display)); }
     fn request_keys(&self) { self.request(|q| q.keys = Some(KeyRequest::Take)); }
     fn release_keys(&self) { self.request(|q| q.keys = Some(KeyRequest::Release)); }
@@ -380,6 +381,10 @@ impl<T: 'static> OverlayHandle<T> {
     /// None restores the spec's legacy edge placement.
     #[inline(always)]
     pub fn set_placement(&self, placement: Option<OverlayPlacement>) { self.shared.core.set_placement(placement); }
+    /// Changes `OverlayOptions::popover`: a shown popover follows a new anchor, edge or
+    /// appearance in place, and `None` closes it. The next show uses the new value.
+    #[inline(always)]
+    pub fn set_popover(&self, popover: Option<crate::NativePopover>) { self.shared.core.set_popover(popover); }
     #[inline(always)]
     pub fn set_display(&self, display: DisplayTarget) { self.shared.core.set_display(display); }
 
@@ -1308,8 +1313,11 @@ impl OverlayCore {
     /// Puts the window on screen without focusing it or activating the app.
     fn show_window(&mut self, app: &mut dyn OverlayApp, window: &Window, fade: Duration) {
         #[cfg(target_os = "macos")]
+        if self.panel.as_ref().is_some_and(|panel| panel.opens_popover()) {
+            // AppKit animates the popover in with what the view holds, so draw it first.
+            self.warm_frame(app);
+        }
         if let Some(panel) = &self.panel {
-            let _ = app;
             panel.show(fade);
             return;
         }

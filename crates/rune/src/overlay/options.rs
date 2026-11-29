@@ -167,6 +167,36 @@ pub struct OverlayOptions {
     /// can't use it. Read when the surface is made, at each show on Wayland;
     /// `OverlayHandle::set_xwayland_input` changes it.
     pub xwayland_input: bool,
+    /// macOS: presents the overlay in a native `NSPopover` beside an anchor instead of its own
+    /// panel. AppKit draws the popover's chrome (arrow, material, shadow), animates it in and
+    /// out and through size changes, and closes it on a click outside, which hides the overlay
+    /// (`OverlayHandle::after_hidden` runs). The content is still the overlay's Rune view, drawn
+    /// transparent over the popover's material, and its first frame is drawn before AppKit
+    /// shows it. Size comes from the spec, `OverlayHandle::resize` or content sizing; placement
+    /// is ignored while it is set. Ignored elsewhere. `OverlayHandle::set_popover` changes it.
+    pub popover: Option<NativePopover>,
+}
+
+/// Where an overlay's native popover points (`OverlayOptions::popover`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativePopover {
+    /// The rect the arrow points at: x, y, width, height in global points from the primary
+    /// display's top left, the space [`El::on_screen_layout`] reports in.
+    pub anchor: [f32; 4],
+    /// The side of the anchor the popover opens on.
+    pub edge: PopoverEdge,
+    /// The popover's appearance; `System` follows the app.
+    pub scheme: crate::ColorScheme,
+}
+
+/// The side of its anchor a [`NativePopover`] opens on. AppKit flips it when there's no room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PopoverEdge {
+    Top,
+    #[default]
+    Bottom,
+    Left,
+    Right,
 }
 
 /// Keeps existing exhaustive `OverlaySpec` literals source compatible.

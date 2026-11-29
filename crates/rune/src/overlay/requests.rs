@@ -278,6 +278,7 @@ pub(super) struct Requests {
     pub input: Option<crate::OverlayInput>,
     pub follow_pointer: Option<bool>,
     pub placement: Option<Option<crate::OverlayPlacement>>,
+    pub popover: Option<Option<crate::NativePopover>>,
     pub display: Option<crate::DisplayTarget>,
     /// `request_keys` or `release_keys`: the latest wins.
     pub keys: Option<KeyRequest>,
