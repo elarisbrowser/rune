@@ -195,3 +195,406 @@ fn tab_width_handles_inverted_and_nan_bounds_without_panicking() {
         }
     }
 }
+
+#[test]
+fn closing_tab_collapses_its_slot_without_overlapping_neighbours() {
+    struct S {
+        tabs: Vec<&'static str>,
+        orientation: TabOrientation,
+    }
+    fn view(s: &S, _: &mut rune::Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let items = s.tabs.iter().map(|id| TabItem::new(*id, format!("Tab {id}")));
+        let strip = TabStrip::<S>::new("strip", s.orientation)
+            .tabs(items)
+            .viewport_width(Some(600.0))
+            .build(&k);
+        col().size(600.0, 300.0).child(strip)
+    }
+
+    for orientation in [TabOrientation::Horizontal, TabOrientation::Vertical] {
+        let mut rt = rune::Runtime::new(
+            S { tabs: vec!["a", "b", "c"], orientation },
+            view,
+            (600.0, 300.0),
+            rune::Env::new(true, 1.0),
+        );
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+        let axis = usize::from(orientation == TabOrientation::Vertical);
+        let init_len = rt.presented("t-b").expect("tab b present").0[2 + axis];
+        assert!(init_len > 20.0);
+
+        rt.update(|s, _| s.tabs.retain(|id| *id != "b"));
+        let mut saw_shrunk = false;
+        for f in 0..30 {
+            rt.frame(1.0 / 60.0);
+            let Some((b, _)) = rt.presented("t-b") else { break };
+            let (a, _) = rt.presented("t-a").expect("tab a present");
+            let (c, _) = rt.presented("t-c").expect("tab c present");
+            assert!(a[axis] + a[2 + axis] <= b[axis] + 0.5, "{orientation:?} f={f}: tab a {:?} overlapped closing tab b {:?}", a, b);
+            assert!(b[axis] + b[2 + axis] <= c[axis] + 0.5, "{orientation:?} f={f}: closing tab b {:?} overlapped tab c {:?}", b, c);
+            if b[2 + axis] < init_len * 0.7 {
+                saw_shrunk = true;
+            }
+        }
+        assert!(saw_shrunk, "{orientation:?}: closing tab should collapse along strip main axis");
+        for _ in 0..90 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+        assert!(rt.presented("t-b").is_none(), "{orientation:?}: closed tab unmounts");
+        assert!(!rt.frame(1.0 / 60.0), "{orientation:?}: idle after tab close");
+    }
+
+    // Verify closing a tab in TabStrip passes rune::motion_gate with zero findings.
+    let rt = rune::Runtime::new(
+        S { tabs: vec!["a", "b", "c"], orientation: TabOrientation::Horizontal },
+        view,
+        (600.0, 120.0),
+        rune::Env::new(true, 1.0),
+    );
+    let mut run = rune::motion_gate::Run::new(rt, 120.0);
+    run.idle(0.6);
+    run.step_n(4);
+    run.act("close tab b", |rt| rt.update(|s, _| s.tabs.retain(|id| *id != "b")));
+    run.play(1.2);
+    run.quiet();
+    run.step_n(4);
+    rune::motion_gate::gate_rows(vec![("tab-strip/close".to_owned(), Box::new(move || run.rec) as rune::motion_gate::Job)], &[]);
+}
+
+/// Four tabs with a break before the first and one before the third.
+#[derive(Default)]
+struct Broken {
+    orientation: TabOrientation,
+    drag: TabDragState,
+    moves: Vec<(usize, usize)>,
+}
+
+/// A vertical break is 20 points high, a horizontal one a point wide.
+fn broken_view(s: &Broken, _: &mut rune::Cx<Broken>) -> El {
+    let k = Kit::neutral(true);
+    let vertical = s.orientation == TabOrientation::Vertical;
+    let mark = |key: &'static str| if vertical { rune::el().key(key).w_full().h(20.0) } else { rune::el().key(key).size(1.0, 16.0) };
+    let length = if vertical { 20.0 } else { 1.0 };
+    let tabs = (0..4).map(|i| TabItem::new(format!("tab{i}"), format!("Tab {i}")));
+    let strip = TabStrip::new("strip", s.orientation)
+        .tabs(tabs)
+        .viewport_width(Some(600.0))
+        .breaks([TabBreak::new("head", 0, mark("head"), length), TabBreak::new("mid", 2, mark("mid"), length)])
+        .drag_state(&s.drag, |s: &mut Broken| &mut s.drag)
+        .on_reorder(|s: &mut Broken, r, _| s.moves.push((r.from, r.to)))
+        .build(&k);
+    col().size(600.0, 400.0).child(strip)
+}
+
+fn broken(orientation: TabOrientation) -> rune::Runtime<Broken> {
+    let mut rt = rune::Runtime::new(Broken { orientation, ..Broken::default() }, broken_view, (600.0, 400.0), rune::Env::new(true, 1.0));
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt
+}
+
+/// Where the element keyed `key` is laid out.
+fn rect_of(rt: &rune::Runtime<Broken>, key: &str) -> [f32; 4] {
+    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("{key} is in the strip")).rect
+}
+
+#[test]
+fn a_break_stands_before_its_tab_with_the_strips_gap_on_each_side() {
+    // Across a titlebar: the gap, the break, the gap.
+    let rt = broken(TabOrientation::Horizontal);
+    let at = |key: &str| rect_of(&rt, key);
+    let (head, mid) = (at("head"), at("mid"));
+    let tabs: Vec<[f32; 4]> = (0..4).map(|i| at(&format!("t-tab{i}"))).collect();
+    let near = |a: f32, b: f32, what: &str| assert!((a - b).abs() < 0.5, "{what}: {a} against {b}");
+    near(tabs[0][0], head[0] + 1.0 + 6.0, "the first tab stands a gap after the leading break");
+    near(tabs[1][0], tabs[0][0] + tabs[0][2] + 6.0, "tabs with no break between them keep the gap");
+    near(mid[0], tabs[1][0] + tabs[1][2] + 6.0, "the break stands a gap after the tab before it");
+    near(tabs[2][0], mid[0] + 1.0 + 6.0, "and a gap before the tab after it");
+    near(tabs[3][0] + tabs[3][2], 600.0, "the tabs share what the breaks leave of the strip");
+
+    // Down a sidebar a row reaches half the gap toward whatever stands beside it, and the break
+    // pads the other half: a 28 point row a gap from the break on either side.
+    let rt = broken(TabOrientation::Vertical);
+    let at = |key: &str| rect_of(&rt, key);
+    let (head, mid) = (at("head"), at("mid"));
+    let rows: Vec<[f32; 4]> = (0..4).map(|i| at(&format!("t-tab{i}"))).collect();
+    near(rows[0][1], head[1] + 20.0 + 1.5, "the first row reaches up to half a gap under the leading break");
+    near(rows[0][3], 1.5 + 28.0 + 1.5, "and is a row with half a gap either side");
+    near(rows[1][1], rows[0][1] + rows[0][3], "rows with no break between them touch, as before");
+    near(mid[1], rows[1][1] + rows[1][3] + 1.5, "the break stands half a gap under the reach of the row above it");
+    near(rows[2][1], mid[1] + 20.0 + 1.5, "and half a gap over the reach of the row under it");
+    near(rows[3][3], 1.5 + 28.0, "the last row reaches no further down, as before");
+}
+
+#[test]
+fn a_drag_stops_at_a_break() {
+    for orientation in [TabOrientation::Horizontal, TabOrientation::Vertical] {
+        let mut rt = broken(orientation);
+        let axis = usize::from(orientation == TabOrientation::Vertical);
+        // Drags tab `index` 300 points along the strip, either way, and lets go.
+        let drag = |rt: &mut rune::Runtime<Broken>, index: usize, way: f32| {
+            let r = rect_of(rt, &format!("t-tab{index}"));
+            let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            let mut to = (x, y);
+            for step in [10.0, 100.0, 300.0] {
+                to = if axis == 0 { (x + way * step, y) } else { (x, y + way * step) };
+                rt.pointer_move(to.0, to.1);
+                rt.frame(1.0 / 60.0);
+            }
+            rt.pointer_up(to.0, to.1);
+            for _ in 0..40 {
+                rt.frame(1.0 / 60.0);
+            }
+        };
+        drag(&mut rt, 0, 1.0);
+        assert_eq!(rt.state.moves, [(0, 1)], "{orientation:?}: the first tab goes no further than the break before the third");
+        drag(&mut rt, 2, -1.0);
+        assert_eq!(rt.state.moves, [(0, 1)], "{orientation:?}: the third tab stays behind the break before it");
+        drag(&mut rt, 3, -1.0);
+        assert_eq!(rt.state.moves, [(0, 1), (3, 2)], "{orientation:?}: the last tab goes as far as the break before the third");
+    }
+}
+
+#[test]
+fn arrow_keys_cross_a_break() {
+    #[derive(Default)]
+    struct S {
+        vertical: bool,
+        drag: TabDragState,
+        selected: Vec<String>,
+    }
+    fn view(s: &S, _: &mut rune::Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let tabs = (0..4).map(|i| TabItem::new(format!("tab{i}"), format!("Tab {i}")));
+        let (orientation, mark, length) = match s.vertical {
+            true => (TabOrientation::Vertical, rune::el().key("mid").w_full().h(20.0), 20.0),
+            false => (TabOrientation::Horizontal, rune::el().key("mid").size(1.0, 16.0), 1.0),
+        };
+        let strip = TabStrip::new("strip", orientation)
+            .tabs(tabs)
+            .viewport_width(Some(600.0))
+            .breaks([TabBreak::new("mid", 2, mark, length)])
+            .drag_state(&s.drag, |s: &mut S| &mut s.drag)
+            .on_select(|s: &mut S, id, _| s.selected.push(id.to_owned()))
+            .build(&k);
+        col().size(600.0, 400.0).child(strip)
+    }
+    for vertical in [false, true] {
+        let mut rt = rune::Runtime::new(S { vertical, ..S::default() }, view, (600.0, 400.0), rune::Env::new(true, 1.0));
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+        // A press on the second tab, the last before the break, selects and focuses it.
+        let r = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("t-tab1")).expect("tab1").rect;
+        let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.selected, ["tab1"], "vertical: {vertical}");
+        rt.state.selected.clear();
+        // The arrow takes the focus, and with it the selection, to the third tab, past the break.
+        rt.key(rune::KeyEvent { key: if vertical { rune::Key::Down } else { rune::Key::Right }, mods: rune::Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.selected, ["tab2"], "vertical: {vertical}: the arrow crosses the break");
+        // And back again.
+        rt.key(rune::KeyEvent { key: if vertical { rune::Key::Up } else { rune::Key::Left }, mods: rune::Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.selected, ["tab2", "tab1"], "vertical: {vertical}: and crosses it back");
+    }
+}
+
+#[test]
+fn tab_item_window_drag_moves_and_zooms_window_while_keeping_close_middle_hover_menu_and_focus() {
+    use rune::runtime::TitlebarAction;
+    use rune::{PointerButton, TextEdit, text_input};
+
+    const DEFER_MOUSE_DRAG: bool =
+        cfg!(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")));
+
+    struct S {
+        drag_only: bool,
+        editing: bool,
+        edit: TextEdit,
+        drag: TabDragState,
+        selected: Vec<String>,
+        closed: Vec<String>,
+        doubled: Vec<String>,
+        hovered: Vec<(String, bool)>,
+        menus: Vec<String>,
+    }
+
+    impl Default for S {
+        fn default() -> Self {
+            Self {
+                drag_only: true,
+                editing: false,
+                edit: TextEdit::new("Tab 0"),
+                drag: TabDragState::default(),
+                selected: Vec::new(),
+                closed: Vec::new(),
+                doubled: Vec::new(),
+                hovered: Vec::new(),
+                menus: Vec::new(),
+            }
+        }
+    }
+
+    fn view(s: &S, _: &mut rune::Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let mut t0 = TabItem::new("tab0", "Tab 0")
+            .window_drag(true)
+            .decorate(|tab, _| tab.on_secondary_press(|s: &mut S, _, _| s.menus.push("tab0".into())));
+        if s.editing {
+            t0 = t0.editor(text_input(&s.edit, k.ty.ui_compact).on_edit(|s: &mut S| &mut s.edit).key("tab0-edit"));
+        }
+        let mut items = vec![t0];
+        if !s.drag_only {
+            items.push(
+                TabItem::new("tab1", "Tab 1")
+                    .decorate(|tab, _| tab.on_secondary_press(|s: &mut S, _, _| s.menus.push("tab1".into()))),
+            );
+        }
+        let strip = TabStrip::new("strip", TabOrientation::Horizontal)
+            .tabs(items)
+            .active(Some("tab0"))
+            .viewport_width(Some(600.0))
+            .drag_state(&s.drag, |s: &mut S| &mut s.drag)
+            .on_select(|s: &mut S, id, _| s.selected.push(id.to_owned()))
+            .on_close(|s: &mut S, id, _| s.closed.push(id.to_owned()))
+            .on_double_click(|s: &mut S, id, _| s.doubled.push(id.to_owned()))
+            .on_hover(|s: &mut S, id, inside, _| s.hovered.push((id.to_owned(), inside)))
+            .build(&k);
+        col().size(600.0, 200.0).child(strip)
+    }
+
+    let rect = |rt: &rune::Runtime<S>, key: &str| {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).expect(key).rect
+    };
+
+    let mut rt = rune::Runtime::new(S::default(), view, (600.0, 200.0), rune::Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let r = rect(&rt, "t-tab0");
+    // Left half of the tab (clear of the 20pt close button at its trailing edge).
+    let (tx, ty) = (r[0] + 24.0, r[1] + r[3] / 2.0);
+
+    // 1. Hover fires enter and leave cleanly on a window_drag tab.
+    rt.pointer_move(tx, ty);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.hovered, [("tab0".to_owned(), true)]);
+
+    // 2. Primary press + drag moves the window without selecting or starting a tab drag.
+    rt.pointer_down(tx, ty);
+    if DEFER_MOUSE_DRAG {
+        assert_eq!(rt.take_titlebar_action(), None);
+        rt.pointer_move(tx + 12.0, ty);
+    }
+    assert_eq!(rt.take_titlebar_action(), Some(TitlebarAction::Drag), "window_drag tab emits TitlebarAction::Drag");
+    assert_eq!(rt.take_titlebar_action(), None);
+    rt.pointer_up(tx + 12.0, ty);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.selected.is_empty(), "window_drag tab omits on_select");
+    assert!(rt.state.drag.dragging().is_none(), "window_drag tab omits tab drag");
+
+    // 3. Double-click triggers titlebar double-click (zoom/maximize), not TabStrip::on_double_click.
+    rt.frame(1.0);
+    rt.pointer_move(tx, ty);
+    rt.pointer_down(tx, ty);
+    let _ = rt.take_titlebar_action();
+    rt.pointer_up(tx, ty);
+    rt.pointer_down(tx, ty);
+    assert_eq!(rt.take_titlebar_action(), Some(TitlebarAction::DoubleClick), "window_drag tab emits TitlebarAction::DoubleClick");
+    rt.pointer_up(tx, ty);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.doubled.is_empty(), "window_drag tab omits on_double_click");
+
+    // 4. Context menu attached via decorate still fires on secondary click.
+    rt.secondary_down(tx, ty);
+    rt.secondary_up(tx, ty);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.menus, ["tab0"]);
+
+    // 5. Middle-click still closes the tab.
+    rt.button_down(tx, ty, PointerButton::Middle);
+    rt.button_up(tx, ty, PointerButton::Middle);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.closed, ["tab0"]);
+    rt.state.closed.clear();
+
+    // 6. Close button inside the tab still closes it and never triggers a window drag.
+    let close_r = rect(&rt, "close");
+    let (cx, cy) = (close_r[0] + close_r[2] / 2.0, close_r[1] + close_r[3] / 2.0);
+    rt.pointer_move(cx, cy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(cx, cy);
+    if DEFER_MOUSE_DRAG {
+        rt.pointer_move(cx + 12.0, cy);
+    }
+    assert_eq!(rt.take_titlebar_action(), None, "close button must not drag window");
+    rt.pointer_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.closed, ["tab0"]);
+
+    // 7. Leaving the tab fires hover(false).
+    rt.pointer_move(590.0, 190.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.hovered.last(), Some(&("tab0".to_owned(), false)));
+
+    // 8. Keyboard focus still reaches the tab with role "tab".
+    rt.key(rune::KeyEvent { key: rune::Key::Tab, mods: rune::Mods::default() });
+    rt.frame(1.0 / 60.0);
+    let focused = rt.elements().into_iter().find(|e| e.focused).expect("focused tab");
+    assert_eq!(focused.key.as_deref(), Some("t-tab0"));
+    assert_eq!(focused.role, "tab");
+
+    // 9. While inline-editing via editor(...), window_drag is suppressed so clicking focuses the field.
+    rt.update(|s, _| s.editing = true);
+    rt.frame(1.0 / 60.0);
+    let edit_r = rect(&rt, "tab0-edit");
+    let (ex, ey) = (edit_r[0] + edit_r[2] / 2.0, edit_r[1] + edit_r[3] / 2.0);
+    rt.pointer_move(ex, ey);
+    rt.pointer_down(ex, ey);
+    if DEFER_MOUSE_DRAG {
+        rt.pointer_move(ex + 12.0, ey);
+    }
+    assert_eq!(rt.take_titlebar_action(), None, "inline editor suppresses window_drag");
+    rt.pointer_up(ex, ey);
+    rt.frame(1.0 / 60.0);
+
+    // 10. A sibling tab with default window_drag(false) keeps normal select/double-click/drag behaviour.
+    rt.update(|s, _| {
+        s.editing = false;
+        s.drag_only = false;
+    });
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    let r1 = rect(&rt, "t-tab1");
+    let (x1, y1) = (r1[0] + 24.0, r1[1] + r1[3] / 2.0);
+    rt.pointer_move(x1, y1);
+    rt.pointer_down(x1, y1);
+    if DEFER_MOUSE_DRAG {
+        rt.pointer_move(x1 + 12.0, y1);
+    }
+    assert_eq!(rt.take_titlebar_action(), None, "normal tab never emits TitlebarAction::Drag");
+    rt.pointer_up(x1, y1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.selected, ["tab1"], "normal tab still selects");
+
+    // Rapid second press on normal tab triggers on_double_click, not TitlebarAction::DoubleClick.
+    rt.pointer_down(x1, y1);
+    assert_eq!(rt.take_titlebar_action(), None);
+    rt.pointer_up(x1, y1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.doubled, ["tab1"], "normal tab still fires on_double_click");
+}

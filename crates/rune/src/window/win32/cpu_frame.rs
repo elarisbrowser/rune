@@ -14,7 +14,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
 
 use super::covered_draw::{CoveredDraw, CoveredDrawEvent};
-use super::handover::{GpuJob, SurfaceMode, warm_instances};
+use super::handover::{GpuJob, NeedsGpuFrameAction, SurfaceMode, needs_gpu_frame_action, warm_instances};
 use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{self, Acquire, FrameHost, Gate, RenderPrep, StepInfo};
 use crate::platform::win32::dib::{Blit, Dib, Prefault};
@@ -44,6 +44,9 @@ pub(in crate::window) struct Cpu {
     pub(super) shown: Shown,
     /// Until the first frame is painted: the window shows with it, then, activating when `true`.
     show: Option<bool>,
+    /// Whether the most recently painted CPU frame used degraded fallback mode (so `count_drift`
+    /// is skipped when the GPU takes over).
+    pub(super) degraded: bool,
 }
 
 /// What a CPU window has of its buffer. GDI draws nothing into a hidden window, so the first
@@ -124,13 +127,44 @@ fn painter_threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 6)
 }
 
-/// Whether a window opens on the CPU: an opaque window while no window has a GPU yet (with one,
-/// a new window's swap chain is ready in a few milliseconds), unless turned off
-/// (`RUNE_CPU_FIRST=0`).
+/// Pure Windows rule for whether a window opens on the CPU renderer.
+///
+/// Under `CpuFirst::Auto` + `Policy::Automatic`, a live `DeviceType::Cpu` (WARP) device in
+/// `gpu_pool` (created by a transparent window or overlay) does not pull a second opaque window
+/// onto WARP. Hardware pool GPUs, pinned adapters, transparent windows, overlays, `CpuFirst::Off`,
+/// and `CpuFirst::Only` behave identically to before.
+pub(super) const fn win32_opens_on_cpu(
+    mode: crate::window::CpuFirst,
+    policy: crate::gpu::fallback::Policy,
+    transparent: bool,
+    has_gpu: bool,
+    pool_gpu: Option<wgpu::DeviceType>,
+) -> bool {
+    let live_pool_gpu = match (mode, policy, pool_gpu) {
+        (crate::window::CpuFirst::Auto, crate::gpu::fallback::Policy::Automatic, Some(wgpu::DeviceType::Cpu)) => false,
+        (_, _, Some(_)) => true,
+        (_, _, None) => false,
+    };
+    mode.opens_on_cpu(transparent, has_gpu, live_pool_gpu)
+}
+
+/// Whether a window opens on the CPU: an opaque window without its own GPU, following
+/// [`Host::effective_cpu_first`] (`RUNE_CPU_FIRST` overrides `App::cpu_first` /
+/// `WindowSpec::cpu_first`).
 pub(in crate::window) fn opens_on_cpu(host: &Host) -> bool {
-    !host.options.transparent && host.gpu.is_none()
-        && host.gpu_pool.borrow().upgrade().is_none_or(|gpu| gpu.is_lost())
-        && std::env::var_os("RUNE_CPU_FIRST").is_none_or(|v| v != "0")
+    let pool_gpu = host
+        .gpu_pool
+        .borrow()
+        .upgrade()
+        .filter(|gpu| !gpu.is_lost())
+        .map(|gpu| gpu.adapter.get_info().device_type);
+    win32_opens_on_cpu(
+        host.effective_cpu_first(),
+        crate::gpu::pick::env_policy(),
+        host.options.transparent,
+        host.gpu.is_some(),
+        pool_gpu,
+    )
 }
 
 impl Host {
@@ -153,9 +187,11 @@ impl Host {
         frame: Option<crate::platform::win32::CustomFrame>, cloak: crate::platform::win32::Cloak, focus: bool, open_as: crate::windows::OpenAs, built: bool) -> Result<(), String> {
         // Maximizing (or full screen) shows a window: cloaked, so it shows only with its frame.
         if open_as != crate::windows::OpenAs::Normal {
-            cloak.hold(&window, crate::time::now() + win::READY_FALLBACK, focus);
+            let until = crate::time::now() + win::READY_FALLBACK;
+            if open_as.full_screens() { cloak.hold_without_transitions(&window, until, focus); } else { cloak.hold(&window, until, focus); }
             window.set_visible(true);
             chrome::open_as(&window, open_as);
+            crate::platform::win32::apply_window_styles(&window, &self.windows_window);
         }
         let phys = window.inner_size();
         let size = drawable_size(None, (phys.width, phys.height), max_surface_dim(None));
@@ -179,6 +215,7 @@ impl Host {
             let rt = self.app.rt_mut();
             rt.set_system_dark(crate::platform::preferences::window_dark(&window, self.args.theme.as_deref()));
             rt.set_viewport((size.0 as f32 / scale, size.1 as f32 / scale), scale);
+            rt.set_renderer_kind(crate::RendererKind::Cpu);
             // Reopening paints the settled state in the first frame (guarantee 8).
             if self.shown && !built { rt.settle_all(); }
         }
@@ -189,7 +226,7 @@ impl Host {
         *self.native_handle.native.window.lock().unwrap() = Arc::downgrade(&window);
         self.native_handle.native.number.store(native_window_number(&window).unwrap_or(0), Ordering::Release);
         let native = {
-            let mode = SurfaceMode::Cpu { cpu: Cpu { buffer: Buffer::Touching(prefault, capacity), painter, half, shown: Shown::Nothing, show: Some(focus) }, job: GpuJob::Waiting { tries: 0, retry_at: None } };
+            let mode = SurfaceMode::Cpu { cpu: Cpu { buffer: Buffer::Touching(prefault, capacity), painter, half, shown: Shown::Nothing, show: Some(focus), degraded: false }, job: GpuJob::Waiting { tries: 0, retry_at: None } };
             Native { cloak, frame, mode, a11y_start, ..Default::default() }
         };
         self.win = Some(Win {
@@ -208,14 +245,13 @@ impl Host {
             corners: None,
             timer_frame: TimerFrame::default(),
             loop_frame: LoopFrame::default(),
+            damage: Default::default(),
             presented: None,
             covered_draw: CoveredDraw::Current,
             redraw: std::cell::Cell::new(Redraw::Idle),
         });
         self.apply_placement(event_loop);
-        crate::marks::mark("window.created");
-        if let Some(created) = self.on_created.take() { created(self.native_handle.clone()); }
-        if let Some(on_window) = self.on_window.as_mut() { on_window(&self.native_handle); }
+        if !self.announce_created(false) { return Ok(()); }
         if let Some(w) = self.win.as_mut() {
             let size = w.window.inner_size();
             let scale = w.window.scale_factor() as f32;
@@ -227,6 +263,9 @@ impl Host {
             sync_chrome_core(rt, w, self.chrome, self.titlebar);
             sync_screen_origin_core(rt, &w.window);
         }
+        // If `on_window` or `on_window_geometry` already asked to close/quit/minimize at creation,
+        // skip the synchronous first CPU frame so closing from creation draws zero frames.
+        if self.closing_at_creation() { return Ok(()); }
         // The first frame, into the hidden window, then the window with it.
         crate::marks::mark("frame.first.begin");
         self.draw_cpu(false);
@@ -248,6 +287,8 @@ impl Host {
     /// changed, and only those rectangles go to the window. While handing over, the GPU draws the
     /// same instances too.
     pub(in crate::window) fn draw_cpu(&mut self, resizing: bool) {
+        let seq = self.frame_reports.next_seq();
+        let _stage_scope = self.observability.scope_stages(seq);
         let mut frame = CpuWindowFrame {
             host: self,
             resizing,
@@ -255,6 +296,7 @@ impl Host {
             hidden: false,
             now: None,
             encoded: None,
+            redraw_stage: crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Redraw),
         };
         host_step::run(&mut frame);
     }
@@ -267,6 +309,7 @@ struct CpuWindowFrame<'a> {
     hidden: bool,
     now: Option<Instant>,
     encoded: Option<Instant>,
+    redraw_stage: crate::frame::stage::StageGuard,
 }
 
 impl FrameHost for CpuWindowFrame<'_> {
@@ -301,6 +344,7 @@ impl FrameHost for CpuWindowFrame<'_> {
         let cover_owed = !l.minimized() && l.covered_draw.drawing();
         let covered = !owed && !handing && !cover_owed && ((!launcher && !self.host.life.uncovered()) || l.minimized());
         if covered {
+            self.redraw_stage.end();
             self.host.covered_frame();
             return Gate::Skip;
         }
@@ -334,6 +378,7 @@ impl FrameHost for CpuWindowFrame<'_> {
     fn acquire(&mut self) -> Acquire<()> { Acquire::Ready(()) }
 
     fn step_runtime(&mut self) -> StepInfo {
+        let _runtime = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Runtime);
         let now = crate::time::now();
         self.now = Some(now);
         if self.hidden && self.host.win.as_ref().is_some_and(|l| l.first_frame.settles()) {
@@ -353,9 +398,10 @@ impl FrameHost for CpuWindowFrame<'_> {
     fn sync_after_step(&mut self, info: &mut StepInfo) {
         let now = self.now.unwrap_or_else(crate::time::now);
         info.update_ms = now.elapsed().as_secs_f64() * 1000.0;
+        let menu_scheme = self.host.effective_menu_scheme();
         let Some(l) = self.host.win.as_mut() else { return };
         let rt = self.host.app.rt_mut();
-        sync_platform_core(l, rt, &mut self.host.secure_input, &mut self.host.ime, &self.host.clipboard);
+        sync_platform_core(l, rt, &mut self.host.secure_input, &mut self.host.ime, self.host.ime_waits, &self.host.clipboard, menu_scheme);
         let mut quiet_now = false;
         if let SurfaceMode::Cpu { job: GpuJob::Building { latest, animating: moving, ready, .. }, .. } = &mut l.native.mode {
             *latest.lock().unwrap_or_else(|e| e.into_inner()) = warm_instances(&rt.instances);
@@ -371,8 +417,14 @@ impl FrameHost for CpuWindowFrame<'_> {
         let Some(l) = self.host.win.as_mut() else { return RenderPrep::Abort };
         let (width, height) = (l.config.width, l.config.height);
         let rt = self.host.app.rt_mut();
+        let handing_over = matches!(l.native.mode, SurfaceMode::HandingOver { .. });
         let (SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. }) = &mut l.native.mode else { return RenderPrep::Abort };
-        cpu.painter.fill_masks(&mut rt.text.atlas);
+        if rt.text.atlas.has_pending_fills() {
+            let _atlas = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::GlyphAtlas);
+            cpu.painter.fill_masks(&mut rt.text.atlas);
+        } else {
+            cpu.painter.fill_masks(&mut rt.text.atlas);
+        }
         crate::marks::mark_once(&FIRST_MASKS, "frame.first.masks");
         let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (width, height), rt.clear_color())
             .srgb_blend(rt.srgb_blend())
@@ -388,17 +440,50 @@ impl FrameHost for CpuWindowFrame<'_> {
             return RenderPrep::Abort;
         };
         let stride = dib.stride();
-        match painter.paint(&scene, &mut Target::with_stride(dib.bytes(), width, height, stride)) {
+        let paint_result = {
+            let _encode = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Encode);
+            painter.paint(&scene, &mut Target::with_stride(dib.bytes(), width, height, stride))
+        };
+        match paint_result {
             Ok(painted) => {
+                cpu.degraded = false;
                 crate::marks::mark_once(&FIRST_PAINT, "frame.first.painted");
                 RenderPrep::Ready(Some(painted.rects))
             }
-            Err(_why) => {
-                // The frame needs what only the GPU draws (a native surface, a compositor's scene):
-                // the GPU starts now if it hasn't, and the window keeps its last frame until then.
-                if !matches!(self.host.win.as_ref().map(|w| &w.native.mode), Some(SurfaceMode::HandingOver { .. })) {
+            Err(why) => {
+                let first_frame_ready = l.first_frame.ready();
+                let action = needs_gpu_frame_action(first_frame_ready, why);
+                // Mid-session degradable NeedsGpu frames paint live without their GPU-only
+                // modifier while the GPU builds off the UI thread, avoiding a full-window freeze.
+                // Frame 1 stays cloaked; SlugText/OutlineGlyph/UnknownKind/Target hold the last frame.
+                let degraded_rects = if action == NeedsGpuFrameAction::PaintDegraded {
+                    let degraded_scene = scene.degraded(true);
+                    let Cpu { buffer, painter, degraded, .. } = &mut *cpu;
+                    match buffer {
+                        Buffer::Ready(dib) => {
+                            let stride = dib.stride();
+                            match painter.paint(&degraded_scene, &mut Target::with_stride(dib.bytes(), width, height, stride)) {
+                                Ok(painted) => {
+                                    *degraded = true;
+                                    crate::marks::mark("cpu_first.degraded_paint");
+                                    Some(painted.rects)
+                                }
+                                Err(_non_degradable) => None,
+                            }
+                        }
+                        Buffer::Touching(..) | Buffer::Missing => None,
+                    }
+                } else {
+                    None
+                };
+                if !handing_over {
                     crate::marks::mark("cpu_first.needs_gpu");
-                    self.host.start_gpu(false);
+                    self.host.start_gpu_for_needs_gpu();
+                }
+                if let Some(rects) = degraded_rects {
+                    return RenderPrep::Ready(Some(rects));
+                }
+                if !handing_over {
                     self.host.idle = false;
                     if let Some(l) = self.host.win.as_mut() { l.backoff_step(BackoffEvent::At(crate::time::now() + TIMER_FRAME)); }
                     return RenderPrep::Abort;
@@ -413,6 +498,7 @@ impl FrameHost for CpuWindowFrame<'_> {
         let Some(l) = self.host.win.as_mut() else { return false };
         let (width, height) = (l.config.width, l.config.height);
         let (SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. }) = &mut l.native.mode else { return false };
+        let _present = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Present);
         if let Buffer::Ready(dib) = &cpu.buffer {
             cpu.shown = match std::mem::replace(&mut cpu.shown, Shown::Nothing) {
                 Shown::Copied(size) => {
@@ -441,6 +527,12 @@ impl FrameHost for CpuWindowFrame<'_> {
         } else if l.window.is_visible() == Some(true) {
             // A frame after the show that came before the first copy.
             copy_first(cpu, &l.window, (width, height));
+            if l.native.cloak.held() {
+                let inner = l.window.inner_size();
+                if crate::platform::win32::Cloak::size_matches((width, height), (inner.width, inner.height), crate::window::surface::max_surface_dim(None)) {
+                    l.native.cloak.lift(&l.window);
+                }
+            }
         }
         false
     }
@@ -470,17 +562,20 @@ impl FrameHost for CpuWindowFrame<'_> {
     fn settle(&mut self, submitted: Instant, info: &StepInfo) {
         let now = self.now.unwrap_or(submitted);
         self.host.meter.presented();
-        self.host.frame_reports.drawn(self.encoded, None, now, info.update_ms);
+        crate::haptics::flush_live(self.host.app.rt_mut(), false);
+        self.redraw_stage.end();
+        self.host.frame_reports.drawn_with_present(self.encoded, self.encoded, None, now, info.update_ms, false);
         self.host.app.inspect_frame();
         let Some(l) = self.host.win.as_mut() else { return };
         let next_tick = l.next_tick(now).filter(|_| !self.hidden);
+        let surfaces_pending = self.host.gpu.as_ref().is_some_and(|(_, r)| r.surfaces_pending());
         self.host.idle = Presented::settle_core(
             &mut l.presented,
             self.host.app.rt(),
             &l.config,
             info.animating || FrameMove::moving(&self.host.frame_move),
             next_tick,
-            !self.hidden,
+            !self.hidden && !surfaces_pending,
             false,
         );
         // Motion's next frame comes at the display's next refresh: a CPU frame presents at once,

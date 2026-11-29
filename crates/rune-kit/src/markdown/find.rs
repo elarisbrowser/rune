@@ -46,7 +46,10 @@ impl Case {
 ///
 /// The returned matches feed straight into [`Markdown::highlights`]:
 ///
-/// ```ignore
+/// ```
+/// # use rune_kit::{Case, Kit, Markdown, markdown};
+/// # let (src, query) = ("Hello **world**", "world");
+/// # let kit = Kit::neutral(true);
 /// let view = Markdown::new(src).highlights(markdown::find(src, query, Case::Insensitive)).build(&kit);
 /// ```
 pub fn find(src: &str, query: &str, case: Case) -> Vec<Vec<Range<usize>>> {
@@ -130,7 +133,7 @@ fn each_text<'a>(
                 let _ = (sources, n);
                 f(code, m);
             }
-            (Block::Diff(code), BlockMap::Code(m)) => f(code, m),
+            (Block::Diff(code), BlockMap::Diff { map: m, .. } | BlockMap::Code(m)) => f(code, m),
             (Block::Mermaid(code), BlockMap::Code(m)) => {
                 *next_source += 1;
                 #[cfg(feature = "mermaid")]
@@ -508,7 +511,7 @@ fn map_segment(
 }
 
 fn is_pad_only(s: Option<&str>) -> bool {
-    s.is_some_and(|s| s == PAD || (!s.is_empty() && s.trim_matches(['\u{202f}', '\u{2066}', '\u{2069}']).is_empty()))
+    s.is_some_and(|s| s == PAD || (!s.is_empty() && s.trim_matches(['\u{200b}', '\u{202f}', '\u{2066}', '\u{2069}']).is_empty()))
 }
 
 fn span_bounds(ranges: &[Range<usize>]) -> Range<usize> {

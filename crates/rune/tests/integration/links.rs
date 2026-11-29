@@ -55,6 +55,7 @@ fn links_hit_by_their_glyphs_press_and_take_keyboard_focus() {
     let mut draft = TextEdit::new("");
     draft.focused = true;
     let mut rt = Runtime::new(S { draft, opened: Vec::new() }, view, (500.0, 300.0), Env::new(true, 2.0));
+    rt.set_srgb_blend(false);
     rt.frame(0.0);
 
     // Tools see each link with its role and name, inside its text.
@@ -180,12 +181,17 @@ fn hovers(rt: &mut Runtime<S>, (x, y): (f32, f32)) -> bool {
 #[test]
 fn link_boxes_match_drawn_glyphs_beside_emoji_and_in_centred_lines() {
     let mut rt = Runtime::new(S { draft: TextEdit::new(""), opened: Vec::new() }, emoji_view, (500.0, 300.0), Env::new(true, 2.0));
+    rt.set_srgb_blend(false);
     rt.frame(0.0);
     let s = 2.0;
+    let (_, initial_images) = drawn(&rt, link_ink());
+    let has_color_emoji = !initial_images.is_empty();
 
     // Each link's recoloured glyphs, drawn while hovered, sit inside its hit box, and each
-    // glyph's centre takes the pointer.
-    for (key, glyph_count) in [("user:kit", 4), ("party", 4), ("long", 13)] {
+    // glyph's centre takes the pointer. Without a colour emoji font, "🎉" in "🎉 docs" draws as
+    // a monochrome fallback glyph instead of a colour image, giving 5 glyphs instead of 4.
+    let party_glyphs = if has_color_emoji { 4 } else { 5 };
+    for (key, glyph_count) in [("user:kit", 4), ("party", party_glyphs), ("long", 13)] {
         let link = find(&rt, key);
         // Where a script aims: the centre of the link's first line box. The centre of a wrapped
         // link's union can sit on the edge between its lines, which hits neither.
@@ -304,7 +310,7 @@ fn text_input_link_click_opens_and_shows_pointer_cursor() {
 
     // Double-clicking the link selects the word without firing on_link a second time.
     click(&mut rt, link_mid);
-    assert_eq!(rt.state.edit.selected(), "docs");
+    assert_eq!(rt.state.edit.selected(), w("docs"));
     assert_eq!(rt.state.opened, ["https://example.com"]);
 
     // Clicking the link while focused (even with an active selection) opens it again.
@@ -623,4 +629,9 @@ fn tx_focus_ignores_mark_link_inside_text_input() {
     rt.frame(1.0 / 60.0);
     assert!(rt.state.opened.is_empty(), "typing in the focused field must not fire on_link");
     assert!(rt.state.edit.text.ends_with('!'), "field received typed text: {}", rt.state.edit.text);
+}
+
+/// A double-click's word as selected: on Windows with the space after it (`selectable::with_trailing_space`).
+fn w(word: &str) -> String {
+    if cfg!(target_os = "windows") { format!("{word} ") } else { word.to_owned() }
 }

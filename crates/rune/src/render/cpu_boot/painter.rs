@@ -129,7 +129,7 @@ impl CpuPainter {
         let start = crate::time::now();
         // A recoloured frame draws what the last one did, so whatever it needed it still does.
         if self.flags == Some(scene.flags()) && let Some(p) = self.recoloured(scene, target, start) { return Ok(p); }
-        if let Some(why) = scene.needs_gpu() { return Err(why); }
+        if let Some(why) = scene.blocking_needs_gpu() { return Err(why); }
         self.flags = Some(scene.flags());
         let bins = Bins::of(scene);
         let binned = crate::time::now();
@@ -248,6 +248,8 @@ impl CpuPainter {
                 && !(new.kind() == Some(Kind::Image) && image_written(scene, new) && damage::instance(scene, &prev.bins, n) != self.each[n]);
             if same { continue; }
             if self.changed.len() == RECOLOURED_MAX || !recolour(new, old) { return None; }
+            // Inside a turned layer it draws through the layer's end, which bins don't say.
+            if prev.bins.layers.iter().any(|l| l.turn.is_some() && l.begin < n as u32 && (n as u32) < l.end) { return None; }
             self.changed.push(n as u32);
         }
         let bins = &prev.bins;

@@ -1,7 +1,6 @@
-//! Rune, first slice: keyed element tree from plain view functions, Taffy layout, analytic
-//! spring tracks, an instanced wgpu uber-quad renderer with Parley text, pointer and keyboard
-//! input, scroll viewports, growth stacks, streaming reveals, themes as data, and headless agent
-//! tooling.
+//! Rune: GPU-rendered Rust UI framework with keyed element trees, Taffy layout, analytic springs,
+//! Parley/Windfoil text, native Metal and wgpu backends, overlays, AccessKit accessibility, media,
+//! and headless tooling.
 
 #[cfg(all(target_arch = "wasm32", any(feature = "hot", feature = "native-file-dialog")))]
 compile_error!("web does not support Rune's hot or native-file-dialog features; disable them for wasm32");
@@ -10,8 +9,12 @@ mod a11y;
 mod app;
 mod flight;
 mod frame;
+mod haptics;
 mod input;
+#[cfg(test)]
+mod labels_tests;
 mod native_menu;
+mod open_path;
 mod open_url;
 mod overlay;
 mod platform;
@@ -20,10 +23,12 @@ mod quit;
 mod shortcuts;
 mod states;
 mod system_material;
+mod web_image;
 mod window;
 
 pub mod clipboard;
 pub mod compose;
+pub mod credentials;
 pub mod drag_out;
 pub mod el;
 pub mod file_dialog;
@@ -43,35 +48,60 @@ pub mod tooling;
 pub mod tray;
 
 pub(crate) use input::cursor;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use quit::relaunch;
 pub(crate) use rune_core::cold;
 pub(crate) use rune_gpu as gpu;
 pub(crate) use rune_image::pixels;
+pub(crate) use rune_media::audio;
 pub(crate) use rune_media::recorder;
 pub(crate) use rune_media::video;
 pub(crate) use tooling::virtual_desktop as desktop;
 pub(crate) use window::titlebar;
 
-/// AccessKit's types, for [`Runtime::accessibility_tree`] and [`Runtime::accessibility_action`].
+/// AccessKit's types, for [`El::on_a11y_action`], [`Runtime::accessibility_tree`] and [`Runtime::accessibility_action`].
 pub use a11y::AccessibilityLink;
 pub use accesskit;
 pub use app::App;
 pub use app::AppHandle;
+pub use app::CloseResponse;
+#[doc(hidden)]
+pub use app::{CloseRequestHook, CloseRequestOutput};
+pub use app::GpuFallback;
+pub use app::GpuFallbackStage;
+pub use app::QuitResponse;
+pub use audio::AudioBackend;
+pub use audio::AudioEvent;
+pub use audio::AudioOutput;
+pub use audio::AudioOutputError;
+pub use audio::AudioOutputSpec;
+pub use audio::AudioOutputState;
+pub use audio::AudioPosition;
+pub use audio::AudioPushError;
+pub use audio::SampleFormat;
 pub use clipboard::ClipboardContent;
 pub use clipboard::ClipboardImage;
 pub use clipboard::ClipboardWrite;
+pub use clipboard::CopyError;
+pub use clipboard::CopyImageError;
 pub use clipboard::SecretCopy;
 pub use clipboard::SecretState;
+pub use clipboard::WebFile;
 pub use color::Color;
 pub use color::oklch;
+pub use color::oklch_wide;
 pub use color::oklcha;
+pub use color::oklcha_wide;
 pub use compose::Compositor;
+pub use compose::EffectSlot;
 pub use compose::Frame;
 pub use drag_out::DragImage;
 pub use drag_out::DragItem;
 pub use drag_out::DragOperation;
+pub use drag_out::DragOperations;
 pub use drag_out::DragOutcome;
 pub use edit::Block;
+pub use edit::Caret;
 pub use edit::Clause;
 pub use edit::Ime;
 pub use edit::Key;
@@ -80,6 +110,7 @@ pub use edit::KeySide;
 pub use edit::MAX_LIST_LEVEL;
 pub use edit::Mark;
 pub use edit::MarkRange;
+pub use edit::MediaKey;
 pub use edit::Modifier;
 pub use edit::Mods;
 pub use edit::ParagraphInfo;
@@ -87,17 +118,31 @@ pub use edit::RichStyle;
 pub use edit::TextEdit;
 pub use el::Align;
 pub use el::Anchor;
+pub use el::AutoComplete;
+pub use el::Autofill;
+pub use el::Current;
 pub use el::Cursor;
 pub use el::CursorImage;
 pub use el::Cycle;
 pub use el::Direction;
 pub use el::Drag;
+pub use el::DropDescription;
+pub use el::DropDescriptionKind;
+pub use el::DropFeedback;
+pub use el::DropInfo;
 pub use el::El;
 pub use el::GridRow;
 pub use el::GrowthSpec;
+pub use el::HasPopup;
 pub use el::{InlineIcon, InlineImage};
+pub use el::InputMode;
+pub use el::LineFill;
 pub use el::LiveRegion;
+pub use el::OptionAsAlt;
+pub use el::Orientation;
 pub use el::Outline;
+#[doc(hidden)]
+pub use el::PathBind;
 pub use el::Phase;
 pub use el::PillStyle;
 pub use el::PointerEvent;
@@ -109,10 +154,14 @@ pub use el::SelectionStyle;
 pub use el::Shadow;
 pub use el::Shell;
 pub use el::Side;
+pub use el::SwipeEdge;
 pub use el::Tx;
+pub use el::VirtualItems;
 pub use el::anchor_rect;
+pub use el::anchor_rect_in;
 pub use el::auto_grow;
 pub use el::canvas;
+pub use el::canvas_with;
 pub use el::col;
 pub use el::edit_access;
 pub use el::effect;
@@ -121,7 +170,9 @@ pub use el::grid;
 pub use el::hairline;
 pub use el::icon;
 pub use el::layout_watch::ScrollPos;
+pub use el::layout_watch::ScrollSource;
 pub use el::motion::MotionIntent;
+pub use el::positioned_text;
 pub use el::rich;
 pub use el::row;
 pub use el::rule;
@@ -129,13 +180,19 @@ pub use el::spacer;
 pub use el::text;
 pub use el::text_input;
 pub use file_dialog::FileDialogError;
+pub use file_dialog::FileDialogFilesResult;
 pub use file_dialog::FileDialogKind;
 pub use file_dialog::FileDialogOptions;
 pub use file_dialog::FileDialogResult;
 pub use file_dialog::FileDialogs;
+pub use file_dialog::FileHandle;
+pub use file_dialog::FileHandleProvider;
+pub use file_dialog::FileHandleResult;
+pub use file_dialog::FileHandlesResult;
 pub use file_dialog::ScriptedFileDialog;
 pub use frame::encoded::FrameEncoded;
 pub use frame::encoded::FrameOutcome;
+pub use frame::presented::FramePresented;
 #[cfg(feature = "frame-profile")]
 #[doc(hidden)]
 pub use frame::profile::PHASES;
@@ -146,11 +203,17 @@ pub use frame::profile::take_frame_phases;
 #[doc(hidden)]
 pub use frame::profile::thread_cpu_ms;
 pub use frame::profile::{ThreadCpuMark, thread_cpu_mark, thread_cpu_ns, thread_cpu_since};
+pub use frame::stage::FrameStage;
+pub use frame::stage::FrameStageEvent;
+pub use frame::stage::StageBoundary;
+pub use frame::stage::WindowFocusEvent;
+pub use frame::stage::WindowKeyEvent;
 pub use frame::surface_stats::Pacing;
 pub use frame::surface_stats::SurfaceCounts;
 pub use frame::surface_stats::SurfaceStats;
 pub use gpu::backend::GpuBackend;
 pub use gpu::backend::describe as describe_gpu;
+pub use gpu::memory::GpuMemoryPolicy;
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
 #[doc(hidden)]
 pub use gpu::metal::bench::dispatch_overhead as __metal_dispatch_overhead;
@@ -158,10 +221,16 @@ pub use gpu::springs as gpu_springs;
 pub use growth::GROWTH;
 pub use growth::StreamEdge;
 pub use growth::edge;
+pub use haptics::Haptic;
+pub use haptics::HapticOutcome;
+pub use haptics::ImpactStrength;
 pub use image::Image;
 pub use image::ImageCache;
 pub use image::ImageError;
+pub use image::ImageFilter;
 pub use image::ImageId;
+pub use image::ImageLimits;
+pub use image::PixelsWrap;
 pub use input::canvas_input::GesturePhase;
 pub use input::canvas_input::MagnifyEvent;
 pub use input::canvas_input::PointerButton;
@@ -174,6 +243,8 @@ pub use input::chord::ChordMod;
 pub use input::chord::KeyPlatform;
 pub use input::chord::Keybind;
 pub use input::physical_input::PhysicalInput;
+pub use input::pointer_input::PointerInput;
+pub use input::pointer_input::WheelDelta;
 pub use input::time::last_input;
 pub use jump_list::JumpItem;
 pub use jump_list::JumpList;
@@ -191,9 +262,16 @@ pub use native_menu::MenuError;
 pub use native_menu::MenuItem;
 pub use native_surface::NativeSurface;
 pub use native_surface::SurfaceFit;
+pub use open_path::OpenPathError;
+pub use open_path::PathAction;
+pub use open_path::PathRequest;
 pub use open_url::OpenUrlError;
+pub use platform::preferences::{Appearance, last_appearance};
 pub use open_url::instance::release_instance;
 pub use open_url::instance::single_instance;
+pub use open_url::instance::url_schemes;
+pub use open_url::scheme::RegisterUrlScheme;
+pub use open_url::scheme::UrlSchemeError;
 pub use overlay::Availability;
 pub use overlay::OverlayHandle;
 pub use overlay::OverlaySpec;
@@ -208,15 +286,26 @@ pub use overlay::options::OverlayCreated;
 pub use overlay::options::OverlayInput;
 pub use overlay::options::OverlayLevel;
 pub use overlay::options::OverlayOptions;
+pub use overlay::options::NativePopover;
+pub use overlay::options::PopoverEdge;
 pub use overlay::options::OverlayPlacement;
 pub use overlay::options::OverlaySupport;
+pub use overlay::sizing::ContentSizing;
 pub use pixels::Pixels;
 pub use platform::accent::SystemAccent;
 pub use platform::accent::system_accent;
+#[cfg(target_os = "android")]
+#[doc(hidden)]
+pub use platform::android as __android;
+pub use platform::app_icon::AppIcon;
 pub use platform::app_icon::set_app_icon;
+pub use platform::app_icon::set_app_icon_choice;
 #[cfg(target_os = "windows")]
 pub use platform::app_icon::set_app_icon_resource;
-#[cfg(target_vendor = "apple")]
+pub use platform::desktop_settings::DesktopSetting;
+pub use platform::desktop_settings::DesktopSettingWatch;
+pub use platform::desktop_settings::desktop_setting;
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
 pub use platform::embed;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
@@ -242,10 +331,15 @@ pub use playground::Playground;
 pub use playground::Stage;
 pub use playground::Step;
 pub use playground::Story;
+pub use popup_menu::FieldMenuContext;
+pub use popup_menu::FieldMenuRequest;
 pub use popup_menu::PopupAnchor;
+pub use popup_menu::PopupEntry;
 pub use popup_menu::PopupItem;
 pub use popup_menu::PopupMenu;
 pub use popup_menu::PopupMenuError;
+pub use popup_menu::PopupMenuRequest;
+pub use popup_menu::PopupMenuStyle;
 pub use popup_menu::popup_menu_supported;
 #[cfg(not(target_arch = "wasm32"))]
 pub use quit::exit_deadline;
@@ -260,12 +354,17 @@ pub use recorder::RecordFormat;
 pub use recorder::Recorder;
 pub use recorder::RecorderState;
 pub use recorder::Recording;
+pub use render::GpuLossPolicy;
 pub use render::MAX_BACKDROP_BLURS;
+pub use render::PrewarmEffects;
+pub use render::RendererKind;
 pub use render::gpu_events::GpuEvent;
 pub use render::gpu_events::on_gpu;
 pub use render::prewarm_gpu;
 pub use render::prewarm_gpu_on;
+pub use render::set_gpu_memory_policy;
 pub use render::warm_gpu;
+pub use render::warm_gpu_cache;
 pub use render::warm_gpu_with;
 pub use rune_core::color;
 pub use rune_core::dirs;
@@ -299,6 +398,7 @@ pub use rune_motion::Effect;
 pub use rune_motion::LayoutAnim;
 pub use rune_motion::LoopKind;
 pub use rune_motion::LoopSpec;
+pub use rune_motion::ManualClock;
 pub use rune_motion::NodeId;
 pub use rune_motion::Phase as PresencePhase;
 pub use rune_motion::Presented;
@@ -318,21 +418,34 @@ pub use runtime::Cx;
 pub use runtime::ElementInfo;
 pub use runtime::Env;
 pub use runtime::HelpLook;
+pub use runtime::ImageMenu;
+pub use runtime::LayoutSeed;
+pub use runtime::MatchedHandover;
 pub use runtime::MotionElement;
 pub use runtime::Pick;
 pub use runtime::Picked;
 pub use runtime::Pose;
+pub use runtime::ResolvedTextStyle;
 pub use runtime::Runtime;
 pub use runtime::SelectedText;
 pub use runtime::SelectionChange;
+pub use runtime::TextLine;
 pub use runtime::TextMark;
 pub use runtime::TextSelection;
 pub use runtime::TitlebarAction;
 pub use runtime::TouchPhase;
 pub use runtime::Waker;
+#[doc(hidden)]
+pub use runtime::child_path;
 pub use runtime::commit_generation;
 #[doc(hidden)]
+pub use runtime::path_segment;
+#[doc(hidden)]
+pub use runtime::register_thread_rest_hook;
+#[doc(hidden)]
 pub use runtime::scroll_watch_state;
+pub use shape::Area;
+pub use shape::FillRule;
 pub use shape::LineCap;
 pub use shape::Path;
 pub use shape::Shape;
@@ -343,15 +456,22 @@ pub use shortcuts::ShortcutId;
 pub use shortcuts::modifier_keycaps;
 pub use system_material::GlassLook;
 pub use system_material::MAX_NATIVE_MATERIALS;
+pub use system_material::MaterialDraw;
+pub use system_material::MaterialFrame;
+pub use system_material::MaterialParams;
 pub use system_material::SystemMaterial;
 pub use taskbar::Taskbar;
 pub use taskbar::TaskbarProgress;
 pub use text::FontSmoothing;
 pub use text::Icon;
+pub use text::InlineAlign;
+pub use text::InlineBox;
 pub use text::Link;
 pub use text::LinkPaint;
+pub use text::PositionedText;
 pub use text::SmoothingSupport;
 pub use text::Span;
+pub use text::SpanBox;
 pub use text::TextCase;
 pub use text::TextHighlight;
 pub use theme::Theme;
@@ -366,6 +486,8 @@ pub use tooling::Chrome;
 pub use tooling::RELAUNCH_DROPS;
 pub use tooling::extra_args;
 pub use tooling::is_headless;
+#[cfg(not(target_arch = "wasm32"))]
+pub use tooling::process_age;
 pub use tooling::run;
 pub use tooling::run_windows;
 pub use tooling::run_windows_with;
@@ -388,19 +510,73 @@ pub use video::MediaRequest;
 pub use video::MediaSource;
 pub use video::Player;
 pub use video::PlayerState;
+pub use video::Thumbnail;
+pub use video::ThumbnailPrecision;
+pub use video::ThumbnailRequest;
+pub use video::Thumbnails;
 pub use video::Video;
+pub use web_image::WebImageClip;
+pub use web_image::WebImageDraw;
+pub use window::ColorScheme;
+pub use window::CpuFirst;
+pub use window::KeyboardDispatch;
+pub use window::ResizeSync;
+pub use window::WindowBackdrop;
 pub use window::WindowHandle;
+pub use window::display_queue::DisplayQueueWatch;
+pub use window::display_queue::watch_display_queue;
+pub use window::displays::DisplayEvent;
+pub use window::displays::displays;
+pub use window::displays::primary_display_scale;
+pub use window::geometry::WindowGeometry;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub use window::heap_trim_test as __heap_trim;
 pub use window::spec as windows;
+pub use window::wm_state::DecorationMode;
+pub use window::wm_state::TiledEdges;
+pub use window::wm_state::WindowActions;
+pub use window::wm_state::WindowManagerState;
 pub use windows::AnyWindowSpec;
 pub use windows::ConfiguredWindowOptions;
 pub use windows::Display;
+pub use windows::MacColorSpace;
 pub use windows::MacWindowOptions;
+pub use windows::ResizeAnchor;
+pub use windows::ResizeEdge;
 pub use windows::RunOptions;
 pub use windows::WindowOptions;
 pub use windows::WindowPlacement;
 pub use windows::WindowSpec;
+pub use windows::WindowsWindowOptions;
 pub use windows::open_window;
 pub use winit::raw_window_handle;
+
+/// Exports the Android JNI entry point (`JNI_OnLoad`) for a Rune app compiled as a `cdylib`.
+///
+/// Pass your app's entry function (typically `main`). When `dev.rune.RuneView` loads your shared
+/// library via `System.loadLibrary`, `JNI_OnLoad` installs logcat forwarding, binds `RuneView`'s
+/// native methods with `RegisterNatives`, and registers `entry` to run when `RuneView` initializes.
+///
+/// Expands to nothing on non-Android targets so the same source compiles on desktop, web and iOS.
+/// Safe to invoke from crates with `#![forbid(unsafe_code)]`.
+#[macro_export]
+macro_rules! android_main {
+    ($entry:path) => {
+        #[cfg(target_os = "android")]
+        const _: () = {
+            #[unsafe(no_mangle)]
+            pub unsafe extern "system" fn JNI_OnLoad(
+                vm: *mut ::std::ffi::c_void,
+                _reserved: *mut ::std::ffi::c_void,
+            ) -> i32 {
+                let entry: fn() = $entry;
+                // SAFETY: ART passes a valid `JavaVM*` to `JNI_OnLoad` when loading this library.
+                unsafe { $crate::__android::jni_on_load(vm, entry) }
+            }
+        };
+    };
+}
 
 /// The logical clock a scene fn (`AppSpec::scenes`) builds its state against. `--scene` starts
 /// at time zero.

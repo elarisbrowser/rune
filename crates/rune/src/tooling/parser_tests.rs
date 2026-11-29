@@ -20,7 +20,7 @@ fn a_physical_chord_releases_its_modifiers_after_the_key() {
     let kinds: Vec<_> = parse_script(json!([{"physical": "alt+super+space"}, {"t": 0.1, "physical": "f5"}]))
         .into_iter().map(|e| match e.kind { Kind::Physical(event) => event, _ => panic!("physical parsed as another event") }).collect();
     let mods = "alt+super+space".parse::<crate::Shortcut>().unwrap().modifiers();
-    let key = |key, mods, pressed| PhysicalInput::Key { key, mods, pressed, repeat: false };
+    let key = |key, mods, pressed| PhysicalInput::Key { key, mods, pressed, repeat: false, text: None, consumed_mods: Default::default() };
     use crate::PhysicalKeyCode::{F5, Space};
     let expected = [key(Space, mods, true), key(Space, mods, false), PhysicalInput::Modifiers(Mods::default()),
         key(F5, Mods::default(), true), key(F5, Mods::default(), false)];
@@ -37,6 +37,75 @@ fn script_events_answer_a_file_dialog() {
             path
         }).collect();
     assert_eq!(kinds, [Some("/exports/a.json".into()), None]);
+}
+
+#[test]
+fn script_events_answer_a_multi_file_dialog() {
+    let script = parse_script(json!([
+        {"t": 0.1, "type": "file-dialog", "paths": ["/exports/a.csv", "/exports/b.csv"]},
+        {"t": 0.2, "type": "file-dialog", "paths": []},
+        {"t": 0.3, "type": "file-dialog-cancel"},
+    ]));
+    let ScriptEvent::FileDialogFiles(ref public_many) = script[0].public().event else { panic!("public event lost paths") };
+    let Kind::FileDialogFiles(ref many) = script[0].kind else { panic!("parsed as another event") };
+    assert_eq!(public_many, many);
+    assert_eq!(many, &[std::path::PathBuf::from("/exports/a.csv"), std::path::PathBuf::from("/exports/b.csv")]);
+
+    let ScriptEvent::FileDialogFiles(ref public_empty) = script[1].public().event else { panic!("public event lost empty paths") };
+    assert!(public_empty.is_empty());
+
+    assert!(matches!(script[2].public().event, ScriptEvent::FileDialog(None)));
+}
+
+#[test]
+fn script_events_open_files_with_the_app() {
+    let script = parse_script(json!([
+        {"t": 0.1, "open_files": ["a.torrent", "dir/b.torrent"]},
+        {"t": 0.25, "open_files": []},
+    ]));
+    assert_eq!(script.len(), 2);
+    assert_eq!(script[0].t, 0.1);
+    let ScriptEvent::OpenFiles(ref public_paths) = script[0].public().event else { panic!("public event lost open_files") };
+    let Kind::OpenFiles(ref paths) = script[0].kind else { panic!("parsed as another event") };
+    assert_eq!(public_paths, paths);
+    assert_eq!(paths, &[std::path::PathBuf::from("a.torrent"), std::path::PathBuf::from("dir/b.torrent")]);
+
+    let ScriptEvent::OpenFiles(ref public_empty) = script[1].public().event else { panic!("public event lost empty open_files") };
+    assert!(public_empty.is_empty());
+
+    let mut rt = Runtime::new((), |_: &(), _: &mut crate::Cx<()>| crate::el(), (100.0, 100.0), Env::default());
+    let (core, mut app) = rt.split_mut();
+    assert!(!script_input(core, &mut app, &script[0].kind, (0.0, 0.0)), "open_files is handled at the headless host, not script_input");
+}
+
+#[test]
+fn script_events_close_request_reaches_headless_host() {
+    let script = parse_script(json!([
+        {"t": 0.15, "close_request": true},
+    ]));
+    assert_eq!(script.len(), 1);
+    assert_eq!(script[0].t, 0.15);
+    assert!(matches!(script[0].public().event, ScriptEvent::CloseRequest));
+    assert!(matches!(script[0].kind, Kind::CloseRequest));
+
+    let mut rt = Runtime::new((), |_: &(), _: &mut crate::Cx<()>| crate::el(), (100.0, 100.0), Env::default());
+    let (core, mut app) = rt.split_mut();
+    assert!(!script_input(core, &mut app, &script[0].kind, (0.0, 0.0)), "close_request is handled at the headless host, not script_input");
+}
+
+#[test]
+fn script_events_quit_request_reaches_headless_host() {
+    let script = parse_script(json!([
+        {"t": 0.25, "quit_request": true},
+    ]));
+    assert_eq!(script.len(), 1);
+    assert_eq!(script[0].t, 0.25);
+    assert!(matches!(script[0].public().event, ScriptEvent::QuitRequest));
+    assert!(matches!(script[0].kind, Kind::QuitRequest));
+
+    let mut rt = Runtime::new((), |_: &(), _: &mut crate::Cx<()>| crate::el(), (100.0, 100.0), Env::default());
+    let (core, mut app) = rt.split_mut();
+    assert!(!script_input(core, &mut app, &script[0].kind, (0.0, 0.0)), "quit_request is handled at the headless host, not script_input");
 }
 
 #[test]
@@ -194,4 +263,47 @@ fn scripts_drive_wheels_pinches_other_buttons_and_key_releases() {
     assert!(matches!(&last.kind, Kind::KeyUp(k) if k.key == Key::Text(" ".into())));
     assert!(matches!(last.public().event, ScriptEvent::KeyUp(_)));
     assert!(matches!(script[1].public().event, ScriptEvent::Pointer { action: PointerAction::Wheel(_), .. }));
+}
+
+#[test]
+fn keyed_events_with_wait_s_emit_await_key_before_the_event() {
+    let script = parse_script(json!([
+        {"t": 0.2, "type": "tap", "key": "submit", "wait_s": 3.5},
+        {"t": 0.5, "type": "wheel", "key": "list", "dy": -40, "wait_s": 1},
+        {"t": 0.8, "wait_s": 2, "drop_files": {"paths": ["a.png"], "key": "zone"}},
+        {"t": 1.0, "type": "tap", "key": "no-wait"},
+        {"t": 1.2, "type": "tap", "key": "zero-wait", "wait_s": 0},
+        {"t": 1.4, "type": "tap", "x": 10, "y": 20, "wait_s": 5},
+    ]));
+
+    // t = 0.2: AwaitKey precedes Move, Down (and Up at 0.28).
+    assert_eq!(script[0].t, 0.2);
+    assert!(matches!(&script[0].kind, Kind::AwaitKey { key, wait_s } if key == "submit" && *wait_s == 3.5));
+    assert!(matches!(script[0].pos, Pos::Rel(0.0, 0.0)));
+    assert!(matches!(&script[0].public().event, ScriptEvent::AwaitKey { key, wait_s } if key == "submit" && *wait_s == 3.5));
+    assert!(matches!(script[1].kind, Kind::Move) && matches!(&script[1].pos, Pos::Key(k) if k == "submit"));
+    assert!(matches!(script[2].kind, Kind::Down) && matches!(&script[2].pos, Pos::Key(k) if k == "submit"));
+
+    // t = 0.5: AwaitKey precedes wheel's Move and WheelEvent.
+    let wheel_wait = script.iter().position(|e| matches!(&e.kind, Kind::AwaitKey { key, wait_s } if key == "list" && *wait_s == 1.0)).expect("wheel await");
+    assert_eq!(script[wheel_wait].t, 0.5);
+    assert!(matches!(script[wheel_wait + 1].kind, Kind::Move));
+    assert!(matches!(script[wheel_wait + 2].kind, Kind::WheelEvent(_)));
+
+    // t = 0.8: AwaitKey precedes drop_files Hover + Drop.
+    let drop_wait = script.iter().position(|e| matches!(&e.kind, Kind::AwaitKey { key, wait_s } if key == "zone" && *wait_s == 2.0)).expect("drop_files await");
+    assert_eq!(script[drop_wait].t, 0.8);
+    assert!(matches!(script[drop_wait + 1].kind, Kind::Files(FileStep::Hover(_))));
+
+    // Events without wait_s, with wait_s: 0, or without key emit no AwaitKey.
+    let awaits: Vec<&str> = script.iter().filter_map(|e| match &e.kind {
+        Kind::AwaitKey { key, .. } => Some(key.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(awaits, ["submit", "list", "zone"]);
+
+    // script_input does not handle AwaitKey directly.
+    let mut rt = Runtime::new((), |_: &(), _: &mut crate::Cx<()>| crate::el(), (100.0, 100.0), Env::default());
+    let (core, mut app) = rt.split_mut();
+    assert!(!script_input(core, &mut app, &script[0].kind, (0.0, 0.0)));
 }

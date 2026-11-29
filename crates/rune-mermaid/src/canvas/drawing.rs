@@ -3,7 +3,7 @@
 use std::rc::Rc;
 use rune::{Color, TextHighlight};
 use super::{Scene, scenes};
-use crate::{DiagramStyle, Drawing, Hover};
+use crate::{DiagramStyle, Drawing, Hover, MermaidError};
 
 /// One prepared layout. Its title and labels can be indexed once, then drawn again with
 /// different text highlights without parsing the source or laying the diagram out again.
@@ -15,8 +15,15 @@ pub struct DrawingModel {
 
 /// Prepare the same layout as [`crate::render_drawing`], retaining it for text lookup.
 pub fn prepare_drawing(src: &str, style: &DiagramStyle, hover: Hover, color: Color) -> Option<DrawingModel> {
+    try_prepare_drawing(src, style, hover, color).ok()
+}
+
+/// Like [`prepare_drawing`], returning a [`MermaidError`] explaining why the source produced no
+/// drawable diagram.
+pub fn try_prepare_drawing(src: &str, style: &DiagramStyle, hover: Hover, color: Color) -> Result<DrawingModel, MermaidError> {
     let hover = (hover != Hover::Off).then_some((hover, color));
-    Some(DrawingModel { scene: scenes::built(src, style, hover, None).0?, style: *style })
+    let scene = scenes::built(src, style, hover, None).0?;
+    Ok(DrawingModel { scene, style: *style })
 }
 
 impl DrawingModel {
@@ -35,6 +42,17 @@ impl DrawingModel {
     /// [`Self::labels`]. A hover copy uses the same marks as the label underneath it.
     pub fn draw(&self, marks: impl Fn(&str) -> Vec<TextHighlight>) -> Drawing {
         let (el, size) = self.scene.drawing(&self.style, Some(&marks));
-        Drawing { el, size, surface: self.style.surface, surface_border: self.style.surface_border }
+        Drawing::new(el, size, self.scene.clone(), self.style)
+    }
+
+    /// Serializes this laid-out diagram as a static, self-contained framed-card SVG document
+    /// (surface fill, border, padding, title, fitted scale, paths, and measured `<text>` labels).
+    pub fn to_svg(&self) -> String {
+        super::svg::render(&self.scene, &self.style, true)
+    }
+
+    /// Like [`Self::to_svg`], without the surrounding surface card frame or card padding.
+    pub fn to_svg_bare(&self) -> String {
+        super::svg::render(&self.scene, &self.style, false)
     }
 }

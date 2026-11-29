@@ -8,7 +8,7 @@ use std::{fmt, hash::{Hash, Hasher}, str::FromStr};
 use super::key_table::{char_named, chord_key_from_key, chord_key_named, modifier_named, parse_function_key};
 pub use crate::edit::KeyPlatform;
 use crate::edit::{ALT, CTRL, PRIMARY, SHIFT, SUPER, fold, held};
-use crate::{Key, KeyEvent, PhysicalKeyCode};
+use crate::{Key, KeyEvent, MediaKey, PhysicalKeyCode};
 
 /// One modifier as a chord names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -56,6 +56,14 @@ pub enum ChordKey {
     PrintScreen,
     ScrollLock,
     Pause,
+    /// A hardware media transport key (`mediaplaypause`/`playpause`, `mediaplay`,
+    /// `mediapause`, `mediatracknext`/`medianext`, `mediatrackprevious`/`mediaprev`,
+    /// `mediastop`, `mediafastforward`/`fastforward`, `mediarewind`/`rewind`).
+    Media(MediaKey),
+    /// Dedicated browser/history Back key (`browserback`).
+    BrowserBack,
+    /// Dedicated browser/history Forward key (`browserforward`).
+    BrowserForward,
 }
 
 /// A key with modifiers, as an app binds it: `Chord::parse("mod+shift+t")`. Parsing is
@@ -66,7 +74,7 @@ pub enum ChordKey {
 /// `backspace`, `delete` (`del`), `insert`, `home`, `end`, `pageup`, `pagedown`,
 /// `left`/`right`/`up`/`down` (`arrowleft`, …), `space`, `plus` (or a trailing "+":
 /// "mod++"), `comma`, the punctuation names (`minus`, `bracketleft`, …), `f1`–`f24`,
-/// `contextmenu` (`menu`), `printscreen`, `scrolllock` and `pause`. "{" and "}" read as Shift
+/// `contextmenu` (`menu`), `printscreen`, `scrolllock`, `pause`, `browserback`, `browserforward`, and the hardware media keys (`mediaplaypause`/`playpause`, `mediaplay`, `mediapause`, `mediatracknext`/`medianext`, `mediatrackprevious`/`mediaprev`, `mediastop`, `mediafastforward`/`fastforward`, `mediarewind`/`rewind`). "{" and "}" read as Shift
 /// with "[" and "]", the keys that type them on a US layout. `Display` writes the canonical
 /// form back ("mod+shift+t"), for settings files.
 #[derive(Clone, Copy, Debug)]
@@ -204,7 +212,7 @@ impl FromStr for Chord {
             if parts == [""] { parts.clear(); }
         }
         let mut mods = 0;
-        let mut key = plus.then_some(ChordKey::Char('+'));
+        let mut key = None;
         for part in parts {
             let part = part.to_lowercase();
             if let Some(m) = modifier_named(&part) {
@@ -212,10 +220,11 @@ impl FromStr for Chord {
                 mods |= m.bit();
                 continue;
             }
-            if key.is_some() { return Err(invalid()); }
+            if key.is_some() || plus { return Err(invalid()); }
             key = Some(key_named(&part).ok_or_else(invalid)?);
         }
-        let chord = Self::new(key.ok_or_else(invalid)?);
+        let key = if plus { ChordKey::Char('+') } else { key.ok_or_else(invalid)? };
+        let chord = Self::new(key);
         Ok(Self { mods: mods | chord.mods, key: chord.key })
     }
 }
@@ -338,7 +347,7 @@ fn typed(key: &Key) -> Option<char> {
 }
 
 /// `c` lowercased when that is one character.
-pub(super) fn lower(c: char) -> char {
+pub(crate) fn lower(c: char) -> char {
     let mut l = c.to_lowercase();
     match (l.next(), l.next()) { (Some(l), None) => l, _ => c }
 }
@@ -348,3 +357,7 @@ fn us_unshifted(c: char) -> Option<char> {
     let (shifted, plain) = ("~!@#$%^&*()_+{}|:\"<>?", "`1234567890-=[]\\;',./");
     shifted.chars().position(|s| s == c).and_then(|i| plain.chars().nth(i))
 }
+
+#[cfg(test)]
+#[path = "chord_tests.rs"]
+mod tests;

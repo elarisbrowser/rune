@@ -306,3 +306,63 @@ fn the_straight_bands_shadow_is_the_shadow_model() {
         assert_eq!(window_alpha(&round, (100, y)), window_alpha(&square, (100, y)), "y {y}");
     }
 }
+
+/// A read started early runs on a thread of its own, and its answer is handed out once: the
+/// frame after the first reads the system as it is then.
+#[test]
+fn an_early_read_runs_off_the_asking_thread_and_is_taken_once() {
+    fn here() -> std::thread::ThreadId {
+        std::thread::current().id()
+    }
+    let slot = std::sync::Mutex::new(crate::config::start(here));
+    let ran_on = crate::config::take(&slot).expect("the early read's answer");
+    assert_ne!(ran_on, here(), "the read ran on the thread that asked for it");
+    assert!(crate::config::take(&slot).is_none(), "the answer was handed out twice");
+}
+
+/// A frame made while an early read still runs waits for that read instead of starting its own.
+#[test]
+fn a_frame_waits_for_an_early_read_that_still_runs() {
+    static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn slow() -> usize {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+    }
+    let slot = std::sync::Mutex::new(crate::config::start(slow));
+    assert_eq!(crate::config::take(&slot), Some(1));
+    assert_eq!(READS.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// With the `ab_glyph` title renderer enabled, `TitleText::new` returns a renderer that draws
+/// visible pixels for a non-empty window title (falling back to the bundled Cantarell font when no
+/// system font is resolved).
+#[cfg(all(not(feature = "crossfont"), feature = "ab_glyph"))]
+#[test]
+fn ab_glyph_title_text_renders_non_empty_pixmap() {
+    let mut title = crate::title::TitleText::new(tiny_skia::Color::WHITE)
+        .expect("ab_glyph feature must construct TitleText");
+    title.update_title("Rune");
+    let pixmap = title.pixmap().expect("non-empty title must render a pixmap");
+    assert!(pixmap.width() > 0 && pixmap.height() > 0);
+    assert!(
+        pixmap.pixels().iter().any(|px| px.alpha() > 0),
+        "rendered title pixmap must contain visible glyph pixels",
+    );
+}
+
+/// The `ab_glyph` titlebar font read runs on a background thread and its result is consumed once.
+#[cfg(all(not(feature = "crossfont"), feature = "ab_glyph"))]
+#[test]
+fn early_title_font_read_is_off_thread_and_taken_once() {
+    fn fallback_font() -> crate::title::TitleFont {
+        crate::title::TitleFont {
+            font: None,
+            pt_size: 11.0,
+        }
+    }
+    let slot = std::sync::Mutex::new(crate::config::start(fallback_font));
+    let first = crate::config::take(&slot).expect("the early title font read");
+    assert_eq!(first.pt_size, 11.0);
+    assert!(first.font.is_none());
+    assert!(crate::config::take(&slot).is_none(), "the early title font must be taken once");
+}

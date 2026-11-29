@@ -1,5 +1,100 @@
+diff --git a/src/config.rs b/src/config.rs
+index 3299790..38975da 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -1,8 +1,78 @@
+ //! System configuration.
+ use std::process::Command;
++use std::sync::mpsc::{channel, Receiver};
++use std::sync::{Mutex, OnceLock};
++
++type ButtonLayout = Option<(String, String)>;
++
++/// The system reads started before a window exists, each on a thread of its own. The first frame
++/// takes their answers; a later frame reads again, as it always did.
++struct Early {
++    dark: Mutex<Option<Receiver<bool>>>,
++    button_layout: Mutex<Option<Receiver<ButtonLayout>>>,
++    #[cfg(all(not(feature = "crossfont"), feature = "ab_glyph"))]
++    title_font: Mutex<Option<Receiver<crate::title::TitleFont>>>,
++}
++
++static EARLY: OnceLock<Early> = OnceLock::new();
++
++/// Starts the reads a frame's first drawing needs (the colour scheme and the button layout: a
++/// `dbus-send` process each, with 100 ms for the portal's reply; plus the `ab_glyph` titlebar
++/// font's `gsettings` and `fc-match` lookups when compiled in) on threads of their own, once per
++/// process. Call it when a client-side frame is certain and before the window's first configure:
++/// the frame is made in that configure, on the event loop's thread, which otherwise starts those
++/// processes one after the other and waits for each.
++pub fn read_system_config_early() {
++    EARLY.get_or_init(|| Early {
++        dark: Mutex::new(start(read_prefer_dark)),
++        button_layout: Mutex::new(start(read_button_layout_config)),
++        #[cfg(all(not(feature = "crossfont"), feature = "ab_glyph"))]
++        title_font: Mutex::new(start(crate::title::read_title_font)),
++    });
++}
++
++/// Runs `read` on a thread of its own. `None` when the thread could not be made.
++pub(crate) fn start<T: Send + 'static>(read: fn() -> T) -> Option<Receiver<T>> {
++    let (tx, rx) = channel();
++    std::thread::Builder::new()
++        .name("sctk-adwaita-config".into())
++        .spawn(move || {
++            let _ = tx.send(read());
++        })
++        .ok()?;
++    Some(rx)
++}
++
++/// The answer of a read started early, waited for if it is still running. Once: the next call
++/// gets `None` and reads the system as it is then.
++pub(crate) fn take<T>(slot: &Mutex<Option<Receiver<T>>>) -> Option<T> {
++    let rx = slot.lock().ok()?.take()?;
++    rx.recv().ok()
++}
+ 
+ /// Query system to see if dark theming should be preferred.
+ pub(crate) fn prefer_dark() -> bool {
++    EARLY.get().and_then(|early| take(&early.dark)).unwrap_or_else(read_prefer_dark)
++}
++
++/// Query system configuration for buttons layout.
++pub(crate) fn get_button_layout_config() -> ButtonLayout {
++    EARLY
++        .get()
++        .and_then(|early| take(&early.button_layout))
++        .unwrap_or_else(read_button_layout_config)
++}
++
++/// Query the titlebar font preference and mapped system font file, reusing the early read once.
++#[cfg(all(not(feature = "crossfont"), feature = "ab_glyph"))]
++pub(crate) fn get_title_font() -> crate::title::TitleFont {
++    EARLY
++        .get()
++        .and_then(|early| take(&early.title_font))
++        .unwrap_or_else(crate::title::read_title_font)
++}
++
++fn read_prefer_dark() -> bool {
+     // outputs something like: `variant       variant          uint32 1`
+     let stdout = Command::new("dbus-send")
+         .arg("--reply-timeout=100")
+@@ -23,10 +93,9 @@ pub(crate) fn prefer_dark() -> bool {
+     matches!(stdout, Some(s) if s.trim().ends_with("uint32 1"))
+ }
+ 
+-/// Query system configuration for buttons layout.
+ /// Should be updated to use standard xdg-desktop-portal specs once available
+ /// https://github.com/flatpak/xdg-desktop-portal/pull/996
+-pub(crate) fn get_button_layout_config() -> Option<(String, String)> {
++fn read_button_layout_config() -> ButtonLayout {
+     let config_string = Command::new("dbus-send")
+         .arg("--reply-timeout=100")
+         .arg("--print-reply=literal")
 diff --git a/src/lib.rs b/src/lib.rs
-index a50e538..c39ed71 100644
+index a50e538..5d4f906 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -5,8 +5,8 @@ use std::sync::Arc;
@@ -22,7 +117,15 @@ index a50e538..c39ed71 100644
  mod pointer;
  mod shadow;
  pub mod theme;
-@@ -143,6 +145,14 @@ where
+@@ -40,6 +42,7 @@ use crate::theme::{
+ 
+ use buttons::Buttons;
+ use config::get_button_layout_config;
++pub use config::read_system_config_early;
+ use parts::DecorationParts;
+ use pointer::{Location, MouseState};
+ use shadow::Shadow;
+@@ -143,6 +146,14 @@ where
          self.dirty = true;
      }
  
@@ -37,7 +140,7 @@ index a50e538..c39ed71 100644
      fn precise_location(
          &self,
          location: Location,
-@@ -225,7 +235,6 @@ where
+@@ -225,7 +236,6 @@ where
          } else {
              true
          };
@@ -45,7 +148,7 @@ index a50e538..c39ed71 100644
  
          // Draw the borders.
          for (idx, part) in decorations
-@@ -265,12 +274,22 @@ where
+@@ -265,12 +275,22 @@ where
              // do invisible borders to enlarge the input zone.
              pixmap.fill(Color::TRANSPARENT);
  
@@ -69,7 +172,7 @@ index a50e538..c39ed71 100644
                  );
              }
  
-@@ -292,51 +311,23 @@ where
+@@ -292,51 +312,23 @@ where
                          self.mouse.location,
                      );
                  }
@@ -137,7 +240,7 @@ index a50e538..c39ed71 100644
              };
  
              if should_sync {
-@@ -770,6 +761,212 @@ fn rounded_headerbar_shape(x: f32, y: f32, width: f32, height: f32, radius: f32)
+@@ -770,6 +762,212 @@ fn rounded_headerbar_shape(x: f32, y: f32, width: f32, height: f32, radius: f32)
      pb.finish()
  }
  
@@ -603,10 +706,10 @@ index efa9133..669736b 100644
  
 diff --git a/src/tests.rs b/src/tests.rs
 new file mode 100644
-index 0000000..15b61f0
+index 0000000..5163a94
 --- /dev/null
 +++ b/src/tests.rs
-@@ -0,0 +1,308 @@
+@@ -0,0 +1,368 @@
 +//! The frame's rounded bottom corners: the radius each state gets, the border along the arcs, the
 +//! shadow the arcs cut out of the part that reaches over the window, and the bottom part's input
 +//! zone. Everything here draws into a `Pixmap` the way `redraw_inner` does, so it needs no
@@ -915,3 +1018,121 @@ index 0000000..15b61f0
 +        assert_eq!(window_alpha(&round, (100, y)), window_alpha(&square, (100, y)), "y {y}");
 +    }
 +}
++
++/// A read started early runs on a thread of its own, and its answer is handed out once: the
++/// frame after the first reads the system as it is then.
++#[test]
++fn an_early_read_runs_off_the_asking_thread_and_is_taken_once() {
++    fn here() -> std::thread::ThreadId {
++        std::thread::current().id()
++    }
++    let slot = std::sync::Mutex::new(crate::config::start(here));
++    let ran_on = crate::config::take(&slot).expect("the early read's answer");
++    assert_ne!(ran_on, here(), "the read ran on the thread that asked for it");
++    assert!(crate::config::take(&slot).is_none(), "the answer was handed out twice");
++}
++
++/// A frame made while an early read still runs waits for that read instead of starting its own.
++#[test]
++fn a_frame_waits_for_an_early_read_that_still_runs() {
++    static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++    fn slow() -> usize {
++        std::thread::sleep(std::time::Duration::from_millis(50));
++        READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
++    }
++    let slot = std::sync::Mutex::new(crate::config::start(slow));
++    assert_eq!(crate::config::take(&slot), Some(1));
++    assert_eq!(READS.load(std::sync::atomic::Ordering::SeqCst), 1);
++}
++
++/// With the `ab_glyph` title renderer enabled, `TitleText::new` returns a renderer that draws
++/// visible pixels for a non-empty window title (falling back to the bundled Cantarell font when no
++/// system font is resolved).
++#[cfg(all(not(feature = "crossfont"), feature = "ab_glyph"))]
++#[test]
++fn ab_glyph_title_text_renders_non_empty_pixmap() {
++    let mut title = crate::title::TitleText::new(tiny_skia::Color::WHITE)
++        .expect("ab_glyph feature must construct TitleText");
++    title.update_title("Rune");
++    let pixmap = title.pixmap().expect("non-empty title must render a pixmap");
++    assert!(pixmap.width() > 0 && pixmap.height() > 0);
++    assert!(
++        pixmap.pixels().iter().any(|px| px.alpha() > 0),
++        "rendered title pixmap must contain visible glyph pixels",
++    );
++}
++
++/// The `ab_glyph` titlebar font read runs on a background thread and its result is consumed once.
++#[cfg(all(not(feature = "crossfont"), feature = "ab_glyph"))]
++#[test]
++fn early_title_font_read_is_off_thread_and_taken_once() {
++    fn fallback_font() -> crate::title::TitleFont {
++        crate::title::TitleFont {
++            font: None,
++            pt_size: 11.0,
++        }
++    }
++    let slot = std::sync::Mutex::new(crate::config::start(fallback_font));
++    let first = crate::config::take(&slot).expect("the early title font read");
++    assert_eq!(first.pt_size, 11.0);
++    assert!(first.font.is_none());
++    assert!(crate::config::take(&slot).is_none(), "the early title font must be taken once");
++}
+diff --git a/src/title/ab_glyph_renderer.rs b/src/title/ab_glyph_renderer.rs
+index d8f817f..badf1d7 100644
+--- a/src/title/ab_glyph_renderer.rs
++++ b/src/title/ab_glyph_renderer.rs
+@@ -11,6 +11,23 @@ use tiny_skia::{Color, Pixmap, PremultipliedColorU8};
+ 
+ const CANTARELL: &[u8] = include_bytes!("Cantarell-Regular.ttf");
+ 
++/// The resolved titlebar font preference and its memory-mapped font file, if found.
++pub(crate) struct TitleFont {
++    pub(crate) font: Option<(memmap2::Mmap, FontPreference)>,
++    pub(crate) pt_size: f32,
++}
++
++/// Reads the GNOME titlebar font preference (`gsettings`) and maps its matching font file
++/// (`fc-match`). Safe to run on a background thread before the first frame is created.
++pub(crate) fn read_title_font() -> TitleFont {
++    let font_pref = config::titlebar_font().unwrap_or_default();
++    let pt_size = font_pref.pt_size;
++    let font = font_file_matching(&font_pref)
++        .and_then(|f| mmap(&f))
++        .map(|mmap| (mmap, font_pref));
++    TitleFont { font, pt_size }
++}
++
+ #[derive(Debug)]
+ pub struct AbGlyphTitleText {
+     title: String,
+@@ -23,11 +40,10 @@ pub struct AbGlyphTitleText {
+ 
+ impl AbGlyphTitleText {
+     pub fn new(color: Color) -> Self {
+-        let font_pref = config::titlebar_font().unwrap_or_default();
+-        let font_pref_pt_size = font_pref.pt_size;
+-        let font = font_file_matching(&font_pref)
+-            .and_then(|f| mmap(&f))
+-            .map(|mmap| (mmap, font_pref));
++        let TitleFont {
++            font,
++            pt_size: font_pref_pt_size,
++        } = crate::config::get_title_font();
+ 
+         let size = parse_font(&font)
+             .pt_to_px_scale(font_pref_pt_size)
+diff --git a/src/title.rs b/src/title.rs
+index 1067f65..a7f999d 100644
+--- a/src/title.rs
++++ b/src/title.rs
+@@ -11,6 +11,9 @@ mod crossfont_renderer;
+ #[cfg(all(not(feature = "crossfont"), feature = "ab_glyph"))]
+ mod ab_glyph_renderer;
+ 
++#[cfg(all(not(feature = "crossfont"), feature = "ab_glyph"))]
++pub(crate) use ab_glyph_renderer::{read_title_font, TitleFont};
++
+ #[cfg(all(not(feature = "crossfont"), not(feature = "ab_glyph")))]
+ mod dumb;
+ 

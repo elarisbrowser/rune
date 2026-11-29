@@ -352,20 +352,34 @@ impl tracks::MotionState {
                 .and_then(|k| paint.inh_scratch.get(k))
                 .copied();
             let row = built.get(&from).and_then(|&k| paint.row_dy.get(k)).copied().unwrap_or(0.0);
-            let spring = tx.motion.map(MotionSource::spring).or(nodes[i].matched.as_ref().and_then(|m| m.1)).unwrap_or(crate::tok::motion::REFLOW);
+            let flight_anim: Anim = nodes[i]
+                .matched_motion
+                .as_deref()
+                .copied()
+                .or_else(|| tx.motion.map(MotionSource::anim))
+                .or_else(|| nodes[i].matched.as_ref().and_then(|m| m.1).map(Anim::from))
+                .unwrap_or_else(|| Anim::from(crate::tok::motion::REFLOW));
             let rest_fill = tree.nodes[from_i].vis.fill;
             let fill = if scene.store().is_animating(from, P_FILL) { scene.get(from, P_FILL).unwrap_or(rest_fill) } else { rest_fill };
             let opacity = scene.get(from, prop::OPACITY);
-            let anim = LayoutAnim::new(spring).screen();
+            let anim = LayoutAnim::new(flight_anim).screen();
             if self.flying.iter().any(|f| f.0 == from) && !self.launches.launched(from) {
                 // Mid-flight toggle: `from` drew along its blended flight frame rather than its
                 // parent's full zoom, so continue from that exact drawn rect and speed.
-                let held = from_parent_inh.map_or((1.0, [0.0; 2], [0.0; 2]), |h| h.held);
-                let dxy = from_parent_inh.map_or([0.0, row], |h| [h.dx - h.cover[0], h.dy - h.cover[1] + row]);
+                let held = from_parent_inh.map_or((1.0, [0.0; 2], [0.0; 2]), |h| paint.inh_cold_of(&h).held);
+                let dxy = from_parent_inh.map_or([0.0, row], |h| {
+                    let cover = paint.inh_cold_of(&h).cover;
+                    [h.dx - cover[0], h.dy - cover[1] + row]
+                });
                 let anc_off = super::super::paint::build::pose::ancestor_scene_offset(&tree.nodes, scene, tree.nodes[from_i].parent);
                 let row_h = built.get(&from).and_then(|&k| paint.row_h.get(k)).copied().unwrap_or(-1.0);
-                let p_rect = scene.presented(from).map_or(tree.nodes[from_i].local, |p| p.rect);
-                let delta = super::super::paint::build::pose::flight_rest_delta(scene, &tree.nodes[from_i], p_rect, 1.0, row_h, held, dxy, anc_off);
+                let from_node = &tree.nodes[from_i];
+                let from_p = scene.presented(from);
+                let p_rect = from_p.map_or(from_node.local, |p| p.rect);
+                let from_own_sc = from_p.map_or(1.0, |p| p.transform.scale.x)
+                    * if from_node.scale_track { scene.get(from, P_SCALE).unwrap_or(from_node.static_scale) } else { from_node.static_scale }
+                    * if from_node.handlers.get().is_some_and(|h| h.press_scale.is_some()) { scene.get(from, P_PRESS_SCALE).unwrap_or(1.0) } else { 1.0 };
+                let delta = super::super::paint::build::pose::flight_rest_delta(scene, from_node, p_rect, from_own_sc, row_h, held, dxy, anc_off);
                 let travel = scene.get(from, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
                 let travel_vel = scene.store().sample_velocity(from, prop::TRAVEL).unwrap_or(rune_motion::Vec2::ZERO);
                 let k_t = (0.5 * (travel.x + travel.y)).clamp(0.0, 1.0);
@@ -373,14 +387,22 @@ impl tracks::MotionState {
                 scene.match_geometry_from_flight(from, to, delta, travel, travel_vel, radius_scale, anim);
             } else {
                 let (scale, anchor, anchor_to) = if self.launches.launched(from) {
-                    from_parent_inh.map_or((1.0, [0.0; 2], [0.0; 2]), |h| h.still)
+                    from_parent_inh.map_or((1.0, [0.0; 2], [0.0; 2]), |h| paint.inh_cold_of(&h).still)
                 } else {
                     built.get(&from)
                         .and_then(|&k| paint.inh_scratch.get(k))
-                        .map_or((1.0, [0.0; 2], [0.0; 2]), |h| (h.scale, h.anchor, h.anchor_to))
+                        .map_or((1.0, [0.0; 2], [0.0; 2]), |h| {
+                            let c = paint.inh_cold_of(h);
+                            (h.scale, c.anchor, c.anchor_to)
+                        })
                 };
                 let source = from_parent_inh.map_or([0.0; 2], |h| {
-                    if self.launches.launched(from) { [h.dx - h.cover[0], h.dy - h.cover[1]] } else { [h.dx, h.dy] }
+                    if self.launches.launched(from) {
+                        let cover = paint.inh_cold_of(&h).cover;
+                        [h.dx - cover[0], h.dy - cover[1]]
+                    } else {
+                        [h.dx, h.dy]
+                    }
                 });
                 let offset = rune_motion::Vec2::new(source[0], source[1] + row);
                 scene.match_geometry_scaled(
@@ -393,14 +415,25 @@ impl tracks::MotionState {
                     anim,
                 );
             }
+            for h in scene.take_handovers() {
+                let start = [h.start.x, h.start.y, h.start.w, h.start.h];
+                let from_rect = built.get(&h.from).and_then(|&k| paint.drawn.get(k).copied()).unwrap_or(start);
+                self.record_handover(tracks::RecordedHandover {
+                    from_path: tree.nodes[from_i].path.clone(),
+                    to_path: nodes[i].path.clone(),
+                    to_id: h.to,
+                    from_rect,
+                    start_rect: start,
+                });
+            }
             let live = |p: crate::live::Property| nodes[i].live.iter().any(|b| b.property == p);
             if fill != nodes[i].vis.fill && !live(crate::live::Property::Fill) {
                 scene.set(to, P_FILL, fill);
-                scene.animate(to, P_FILL, nodes[i].vis.fill, spring);
+                scene.animate(to, P_FILL, nodes[i].vis.fill, flight_anim);
             }
             if let Some(o) = opacity.filter(|&o| o != nodes[i].vis.opacity) && !live(crate::live::Property::Opacity) {
                 scene.set(to, prop::OPACITY, o);
-                scene.animate(to, prop::OPACITY, nodes[i].vis.opacity, spring);
+                scene.animate(to, prop::OPACITY, nodes[i].vis.opacity, flight_anim);
             }
             // Its content mounted with it and flies as part of what was seen, so none of it fades
             // in on its own (each fresh level under a present parent otherwise would).
@@ -410,7 +443,7 @@ impl tracks::MotionState {
             }
             self.flying.retain(|f| f.0 != to);
             self.flying.push((to, nodes[i].local));
-            self.launches.unclip(to, tx.unclipped_flights);
+            self.launches.unclip(to, tx.unclipped_flights && !nodes[i].vis.flight_in_place);
         }
     }
 
@@ -438,8 +471,12 @@ impl tracks::MotionState {
         text.set_glyph_inks(spec.color, &[]);
         // From outlines where text draws them, which a flight's zoom magnifies without blurring.
         text.set_emit(text.moving_emit());
-        for p in laid.view().pieces() {
-            text.glyphs_for_layout(p.layout, scale, [origin[0] * scale, origin[1] * scale + p.y], false, &mut paint.glyph_scratch);
+        if let Some(tab) = n.cold.get().and_then(|c| c.tabular_layout.as_deref()) {
+            text.glyphs_for_tabular(tab, [origin[0] * scale, origin[1] * scale], 1.0, false, f32::NEG_INFINITY..f32::INFINITY, &mut paint.glyph_scratch);
+        } else {
+            for p in laid.view().pieces() {
+                text.glyphs_for_layout(p.layout, scale, [origin[0] * scale, origin[1] * scale + p.y], false, &mut paint.glyph_scratch);
+            }
         }
         text.set_emit(crate::text::outline::Emit::Atlas);
         let color = spec.color;
@@ -513,8 +550,9 @@ impl tracks::MotionState {
                 .find_map(|p| built.get(&nodes[p].id).copied())
                 .and_then(|k| paint.inh_scratch.get(k))
             {
-                shift = [h.dx - h.cover[0], h.dy - h.cover[1]];
-                zoom = h.still;
+                let c = paint.inh_cold_of(h);
+                shift = [h.dx - c.cover[0], h.dy - c.cover[1]];
+                zoom = c.still;
             }
             let (k, anchor, anchor_to) = zoom;
             let at = |axis: usize| anchor[axis] + (from[axis] - anchor_to[axis]) / k - rel[axis] - shift[axis];

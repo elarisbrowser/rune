@@ -1,0 +1,1 @@
+- Window pacing: a precise wheel frame can settle into display-link coasting once its scroll motion ends, without waiting for the one-step scrolling latch to clear.

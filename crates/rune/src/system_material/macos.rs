@@ -10,7 +10,7 @@
 
 #![allow(unsafe_code)]
 
-use super::{assign, GlassLook, MaterialDraw, Mode, PresentFlag, SystemMaterial, MAX_NATIVE_MATERIALS};
+use super::{assign, visual_effect_config, GlassLook, MaterialDraw, Mode, PresentFlag, SystemMaterial, MAX_NATIVE_MATERIALS_CAP};
 use rune_motion::NodeId;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2::rc::Retained;
@@ -22,18 +22,33 @@ use std::{cell::Cell, rc::Rc};
 /// from the renderer's analytic clip by less than a device pixel.
 const CLIP_OVERLAP_PX: f32 = 1.0;
 
-/// The host view: flipped, so frames come straight from Rune's top-left points, and never hit,
-/// so clicks fall through to winit's view behind it in the hit-test order.
-fn host_class() -> Option<&'static AnyClass> {
+/// The host view: flipped, so frames come straight from Rune's top-left points, never hit by
+/// pointer events, and hidden from AppKit accessibility so backdrop effect views neither appear
+/// in VoiceOver nor capture accessibility hit tests.
+pub(super) fn host_class() -> Option<&'static AnyClass> {
     const NAME: &std::ffi::CStr = c"RuneMaterialHost";
     if let Some(class) = AnyClass::get(NAME) { return Some(class); }
     let mut builder = ClassBuilder::new(NAME, AnyClass::get(c"NSView")?)?;
     unsafe extern "C-unwind" fn flipped(_: &AnyObject, _: Sel) -> Bool { Bool::YES }
     unsafe extern "C-unwind" fn hit_test(_: &AnyObject, _: Sel, _: CGPoint) -> *mut AnyObject { std::ptr::null_mut() }
-    // SAFETY: the signatures match -[NSView isFlipped] and -[NSView hitTest:].
+    unsafe extern "C-unwind" fn is_a11y_element(_: &AnyObject, _: Sel) -> Bool { Bool::NO }
+    unsafe extern "C-unwind" fn is_a11y_ignored(_: &AnyObject, _: Sel) -> Bool { Bool::YES }
+    unsafe extern "C-unwind" fn a11y_children(_: &AnyObject, _: Sel) -> *mut AnyObject {
+        let Some(array) = AnyClass::get(c"NSArray") else { return std::ptr::null_mut() };
+        // SAFETY: `+[NSArray array]` returns an autoreleased empty NSArray.
+        unsafe { msg_send![array, array] }
+    }
+    // SAFETY: the signatures match NSView's `isFlipped`, `hitTest:`, and NSAccessibility's
+    // `isAccessibilityElement`, `accessibilityIsIgnored`, `accessibilityChildren`,
+    // `accessibilityChildrenInNavigationOrder`, and `accessibilityHitTest:`.
     unsafe {
         builder.add_method(sel!(isFlipped), flipped as unsafe extern "C-unwind" fn(_, _) -> _);
         builder.add_method(sel!(hitTest:), hit_test as unsafe extern "C-unwind" fn(_, _, _) -> _);
+        builder.add_method(sel!(isAccessibilityElement), is_a11y_element as unsafe extern "C-unwind" fn(_, _) -> _);
+        builder.add_method(sel!(accessibilityIsIgnored), is_a11y_ignored as unsafe extern "C-unwind" fn(_, _) -> _);
+        builder.add_method(sel!(accessibilityChildren), a11y_children as unsafe extern "C-unwind" fn(_, _) -> _);
+        builder.add_method(sel!(accessibilityChildrenInNavigationOrder), a11y_children as unsafe extern "C-unwind" fn(_, _) -> _);
+        builder.add_method(sel!(accessibilityHitTest:), hit_test as unsafe extern "C-unwind" fn(_, _, _) -> _);
     }
     Some(builder.register())
 }
@@ -42,11 +57,11 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
     CGRect { origin: CGPoint { x, y }, size: CGSize { width: w, height: h } }
 }
 
-struct Slot {
-    view: Retained<AnyObject>,
-    material: SystemMaterial,
+pub(super) struct Slot {
+    pub(super) view: Retained<AnyObject>,
+    pub(super) material: SystemMaterial,
     /// `NSGlassEffectView`, which rounds itself; the effect views round their layer.
-    glass: bool,
+    pub(super) glass: bool,
     /// The element it showed last, which keeps it while it stays mounted.
     owner: Option<NodeId>,
     /// Frame, corner radius and curve last set, and the alpha (`None` once hidden).
@@ -200,7 +215,7 @@ impl Materials {
     }
 
     fn sync(&mut self, draws: &[MaterialDraw], scale: f32) {
-        let draws = &draws[..draws.len().min(MAX_NATIVE_MATERIALS)];
+        let draws = &draws[..draws.len().min(MAX_NATIVE_MATERIALS_CAP)];
         if draws.is_empty() && self.slots.iter().all(|s| s.shown.is_none()) { return; }
         let Some(host) = self.host() else { return };
         let mode = self.mode;
@@ -316,6 +331,7 @@ impl Materials {
             let changed_place = at.is_none_or(|i| self.layers[i].3 != place);
             let clip = at.map(|i| self.layers[i].1.clone()).unwrap_or_else(|| {
                 // CALayerHost can expose black corners when it masks remote contents directly.
+                // SAFETY: CALayer is a valid Objective-C class and `new` returns a retained layer.
                 unsafe { msg_send![AnyClass::get(c"CALayer").expect("QuartzCore"), new] }
             });
             if changed_layer || changed_place {
@@ -444,18 +460,14 @@ pub(super) fn unwatch_live_end(token: &AnyObject) {
 }
 
 impl Mode {
-    /// The material actually shown: `Glass` falls back to the popover effect view before
-    /// macOS 26 and in legacy mode.
-    fn resolve(self, material: SystemMaterial) -> SystemMaterial {
-        match material {
-            m if m.is_glass() && (self == Mode::Legacy || AnyClass::get(c"NSGlassEffectView").is_none()) => SystemMaterial::Popover,
-            other => other,
-        }
+    /// Resolves the material, falling back from glass when unavailable or in legacy mode.
+    pub(super) fn resolve(self, material: SystemMaterial) -> SystemMaterial {
+        self.resolve_with(material, AnyClass::get(c"NSGlassEffectView").is_some())
     }
 }
 
 /// A transparent material view in `host`.
-fn make_view(material: SystemMaterial, host: &AnyObject) -> Option<Slot> {
+pub(super) fn make_view(material: SystemMaterial, host: &AnyObject) -> Option<Slot> {
     let glass = material == SystemMaterial::Glass;
     let class = AnyClass::get(if glass { c"NSGlassEffectView" } else { c"NSVisualEffectView" })?;
     // SAFETY: AppKit initializers and setters on the main thread; the view is retained by its slot.
@@ -467,10 +479,10 @@ fn make_view(material: SystemMaterial, host: &AnyObject) -> Option<Slot> {
         if glass {
             set_look(&view, GlassLook::new());
         } else {
-            // NSVisualEffectMaterialPopover, behind window, always active.
-            let _: () = msg_send![&*view, setMaterial: 6isize];
-            let _: () = msg_send![&*view, setBlendingMode: 0isize];
-            let _: () = msg_send![&*view, setState: 1isize];
+            let (ve_material, blending, state) = visual_effect_config(material);
+            let _: () = msg_send![&*view, setMaterial: ve_material];
+            let _: () = msg_send![&*view, setBlendingMode: blending];
+            let _: () = msg_send![&*view, setState: state];
             let layer: *mut AnyObject = msg_send![&*view, layer];
             if let Some(layer) = layer.as_ref() { let _: () = msg_send![layer, setMasksToBounds: true]; }
         }

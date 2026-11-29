@@ -26,7 +26,9 @@ pub mod tracked;
 
 pub use color::Color;
 pub use color::oklch;
+pub use color::oklch_wide;
 pub use color::oklcha;
+pub use color::oklcha_wide;
 pub use growth::GROWTH;
 pub use growth::StreamEdge;
 pub use growth::edge;
@@ -34,6 +36,8 @@ pub use latest::Latest;
 pub use live::Live;
 pub use live::LiveText;
 pub use live::Tween;
+pub use shape::Area;
+pub use shape::FillRule;
 pub use shape::LineCap;
 pub use shape::Path;
 pub use shape::Shape;

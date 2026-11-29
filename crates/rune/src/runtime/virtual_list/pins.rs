@@ -49,12 +49,14 @@ pub(crate) struct OffscreenText {
     pub tab_before: bool,
 }
 
-/// What the last commit collected offscreen rows under: the selection group they belong to and
-/// whether the list is inert. They are written together, so they always describe one commit.
+/// What the last commit collected offscreen rows under: the selection group they belong to,
+/// whether the list is inert and whether it sits in an `El::selection_enabled(false)` subtree.
+/// They are written together, so they always describe one commit.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Scope {
     pub group_path: Option<String>,
     pub inert: bool,
+    pub selection_off: bool,
 }
 
 /// Offscreen selection state retained on a [`crate::el::virtual_list::VirtualList`].
@@ -144,6 +146,29 @@ impl Pins {
     /// Whether row `key`'s texts are already kept.
     pub(crate) fn has_text_row(&self, key: &str) -> bool {
         self.texts().iter().any(|t| t.row_key == key)
+    }
+
+    /// Whether any offscreen pinned text holds a `Pixels` pill or inline image.
+    pub(crate) fn has_pill_images(&self) -> bool {
+        self.texts().iter().any(|t| t.spec.cold.pills.iter().any(crate::text::PillChip::has_image))
+    }
+
+    /// Drops every `Pixels` reference held in offscreen pinned text pills.
+    pub(crate) fn clear_pill_images(&mut self) {
+        if let Pins::Pinned { texts, .. } = self {
+            for t in texts {
+                if t.spec.cold.pills.iter().any(crate::text::PillChip::has_image)
+                    && let Some(cold) = t.spec.cold.get_mut_if_some()
+                {
+                    for pill in &mut cold.pills {
+                        pill.image = None;
+                        if let Some(bare) = pill.bare.as_mut() {
+                            bare.image = None;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Clears the kept texts and providers in place at the start of a commit. The vectors keep

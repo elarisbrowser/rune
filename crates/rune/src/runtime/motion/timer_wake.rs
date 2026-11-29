@@ -15,8 +15,9 @@ pub(crate) struct FrameState {
     /// When the frame being built will present; videos pull the picture for it.
     frame_target: Option<crate::time::Instant>,
     #[cfg(test)]
-    test_clock: Option<crate::Clock>,
-    /// Tooling opts in before any callbacks. Absent in ordinary app runs.
+    test_clock: Option<crate::ManualClock>,
+    /// Tooling opts in before any callbacks. Absent in ordinary app runs (and on `wasm32`).
+    #[cfg(not(target_arch = "wasm32"))]
     trace_channels: Option<HashMap<&'static str, (&'static str, f32)>>,
     #[cfg(feature = "hot")]
     hot: Option<crate::hot::Session>,
@@ -33,6 +34,9 @@ pub(crate) struct FrameState {
     pub(super) live_subscriptions: HashMap<live_latch::SourceKey, Arc<crate::live::Subscription>>,
     /// Events whose handler said `Tx::live_only`, and so didn't commit.
     pub(in crate::runtime) live_only_skips: u64,
+    /// Incremented once per frame when `latch_live` mutates an in-scene, non-secure `LiveText`
+    /// in place without a commit, so accessibility stamps notice in O(1).
+    pub(crate) live_text_gen: u64,
     last_dt: f64,
     /// Record `events` without a trace: headless runs. Live hosts turn it off.
     record_events: bool,
@@ -41,6 +45,8 @@ pub(crate) struct FrameState {
     pub(super) live_only_check: bool,
     wake_deadlines: Vec<f64>,
     timer_wake: TimerWake,
+    /// Whether the latest `frame_step` hit `frame::drain::MAX_POLL_ROUNDS`.
+    poll_capped: bool,
     pub(in crate::runtime) queue: ActionQueue,
     pub(in crate::runtime) live: live_latch::LiveLane,
 }
@@ -55,6 +61,7 @@ impl FrameState {
             pending: Tx::default(),
             wake_deadlines: Vec::new(),
             timer_wake: Default::default(),
+            poll_capped: false,
             idle_meter: Default::default(),
             last_dt: 0.0,
             frame_target: None,
@@ -64,6 +71,7 @@ impl FrameState {
             live_clock: Arc::new(()),
             live_subscriptions: HashMap::default(),
             live_only_skips: 0,
+            live_text_gen: 0,
             #[cfg(debug_assertions)]
             live_only_check: true,
             #[cfg(debug_assertions)]
@@ -72,7 +80,8 @@ impl FrameState {
             live_checks: 0,
             #[cfg(debug_assertions)]
             live_only_warnings: Vec::new(),
-            record_events: true,
+            record_events: !cfg!(target_arch = "wasm32"),
+            #[cfg(not(target_arch = "wasm32"))]
             trace_channels: None,
             #[cfg(feature = "hot")]
             hot: None,
@@ -96,39 +105,51 @@ impl FrameState {
 
     #[cfg(test)]
     #[inline]
-    pub(crate) fn set_test_clock(&mut self, clock: crate::Clock) {
+    pub(crate) fn set_test_clock(&mut self, clock: crate::ManualClock) {
         self.test_clock = Some(clock);
     }
 
     #[cfg(test)]
     #[inline]
-    pub(crate) fn test_clock_mut(&mut self) -> Option<&mut crate::Clock> {
+    pub(crate) fn test_clock_mut(&mut self) -> Option<&mut crate::ManualClock> {
         self.test_clock.as_mut()
     }
 
     #[cfg(test)]
     #[inline]
     pub(in crate::runtime) fn test_clock_now(&self) -> Option<f64> {
-        self.test_clock.as_ref().map(crate::Clock::now)
+        self.test_clock.as_ref().map(crate::ManualClock::now)
     }
 
     #[inline]
     pub(crate) fn tracing_channels(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        return false;
+        #[cfg(not(target_arch = "wasm32"))]
         self.trace_channels.is_some()
     }
 
     #[inline]
     pub(crate) fn trace_channels(&self) -> Option<&HashMap<&'static str, (&'static str, f32)>> {
+        #[cfg(target_arch = "wasm32")]
+        return None;
+        #[cfg(not(target_arch = "wasm32"))]
         self.trace_channels.as_ref()
     }
 
     #[inline]
     pub(crate) fn enable_trace_channels(&mut self, enabled: bool) {
-        self.trace_channels = enabled.then(Default::default);
+        #[cfg(target_arch = "wasm32")]
+        let _ = enabled;
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.trace_channels = enabled.then(Default::default); }
     }
 
     #[inline]
     pub(in crate::runtime) fn record_trace_channel(&mut self, name: &'static str, kind: &'static str, value: f32) {
+        #[cfg(target_arch = "wasm32")]
+        let _ = (name, kind, value);
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(channels) = &mut self.trace_channels {
             channels.insert(name, (kind, value));
         }
@@ -203,6 +224,11 @@ impl FrameState {
         !self.live_subscriptions.is_empty()
     }
 
+    #[cfg(test)]
+    pub(in crate::runtime) fn live_subscription(&self, source_id: u64) -> Option<Arc<crate::live::Subscription>> {
+        self.live_subscriptions.get(&live_latch::SourceKey(source_id)).cloned()
+    }
+
     #[inline]
     pub(in crate::runtime) fn set_last_dt(&mut self, dt: f64) {
         self.last_dt = dt;
@@ -235,9 +261,28 @@ impl FrameState {
 
     #[inline]
     pub(in crate::runtime) fn begin_frame_poll(&mut self, clock: f64) -> (bool, usize) {
+        if matches!(self.timer_wake, TimerWake::FollowUp { .. }) {
+            let polled = self.timer_wake.frame_polled(false);
+            return (polled, 0);
+        }
         let polled = self.timer_wake.frame_polled(self.wake_deadlines.first().is_some_and(|t| *t <= clock));
         let due = self.wake_deadlines.partition_point(|t| *t <= clock);
         (polled, due)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_follow_up_poll(&mut self, at: f64) {
+        self.timer_wake = self.timer_wake.step(TimerWakeEvent::FollowUp { at }).0;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_poll_capped(&mut self, capped: bool) {
+        self.poll_capped = capped;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn poll_capped(&self) -> bool {
+        self.poll_capped
     }
 
     #[inline]
@@ -274,11 +319,16 @@ pub(in crate::runtime) enum TimerWake {
     Asked { at: f64 },
     /// A frame took the poll at `polled_at` as its own.
     Taken { polled_at: f64 },
+    /// Follow-up zero-dt frame draining queued input inside the same hidden or covered wake:
+    /// `poll` already ran at `at` and newly scheduled timers stay armed for the next host wake.
+    FollowUp { at: f64 },
 }
 
 pub(in crate::runtime) enum TimerWakeEvent {
     /// A resting wake's poll ran `at` and asked for a frame.
     Asked { at: f64 },
+    /// A hidden or covered wake's follow-up frame drains queued input without re-polling.
+    FollowUp { at: f64 },
     /// A frame polls; `due`: a deadline came due since the timer's poll, so it polls again.
     Frame { due: bool },
     /// The frame asked for won't stand for its poll: the window hid or showed, or a wake asks
@@ -294,10 +344,16 @@ impl TimerWake {
     pub(in crate::runtime) fn step(self, event: TimerWakeEvent) -> (TimerWake, Option<f64>) {
         match (self, event) {
             (_, TimerWakeEvent::Asked { at }) => (TimerWake::Asked { at }, None),
+            (_, TimerWakeEvent::FollowUp { at }) => (TimerWake::FollowUp { at }, None),
             (_, TimerWakeEvent::PollAlone) => (TimerWake::Idle, None),
-            (TimerWake::Asked { at }, TimerWakeEvent::Frame { due: false }) => (TimerWake::Taken { polled_at: at }, Some(at)),
+            (TimerWake::Asked { at }, TimerWakeEvent::Frame { due: false })
+            | (TimerWake::FollowUp { at }, TimerWakeEvent::Frame { .. }) => {
+                (TimerWake::Taken { polled_at: at }, Some(at))
+            }
             (_, TimerWakeEvent::Frame { .. }) => (TimerWake::Idle, None),
-            (TimerWake::Asked { at }, TimerWakeEvent::Cancel) => (TimerWake::Idle, Some(at)),
+            (TimerWake::Asked { at } | TimerWake::FollowUp { at }, TimerWakeEvent::Cancel) => {
+                (TimerWake::Idle, Some(at))
+            }
             (state, TimerWakeEvent::Cancel) => (state, None),
         }
     }
@@ -340,6 +396,26 @@ impl RuntimeCore {
         stale
     }
 
+    /// Runs a hidden poll; if it leaves input or drag ends queued, arms `TimerWake::FollowUp`
+    /// (preserving the poll's clock and pending wakes without re-polling) and reports
+    /// `(stale, true)`. Otherwise schedules the poll's wakes and reports `(stale, false)`.
+    pub(crate) fn poll_hidden_or_arm_follow_up(&mut self, app: &mut dyn AppDriver) -> (bool, bool) {
+        let now = self.now_clock();
+        if self.frame.timer_wake.asked() && self.frame.wake_deadlines.first().is_none_or(|t| *t > now) {
+            self.cancel_timer_frame();
+            return (self.needs_commit(), self.has_pending_input() || self.drag_ends_pending());
+        }
+        let stale = self.poll_alone(app);
+        if self.has_pending_input() || self.drag_ends_pending() {
+            let polled = self.clock;
+            self.frame.set_follow_up_poll(polled);
+            return (stale, true);
+        }
+        let wakes = std::mem::take(&mut self.frame.pending.wakes);
+        self.schedule_wakes(wakes);
+        (stale, false)
+    }
+
     /// `poll_hidden`, leaving the poll's `wake_after`s in `pending`.
     fn poll_alone(&mut self, app: &mut dyn AppDriver) -> bool {
         self.frame.timer_wake = self.frame.timer_wake.step(TimerWakeEvent::PollAlone).0;
@@ -367,10 +443,16 @@ impl RuntimeCore {
             merge(&mut one, stage);
         }
         self.commit.dirty |= changed;
+        if changed && !self.live_visible() {
+            self.drop_images();
+        }
         self.frame.pending.polled_change |= changed;
         let asks_frame = one.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || one.font_smoothing.is_some_and(|m| m != self.text.smoothing) || self.changes_families(&one) || (one.blur && self.kbd.focus.path().is_some());
         self.latch_requests(app, &mut one);
         let stale = changed || one.frame_work() || patched || asks_frame || self.frame.queue.len() > queued;
+        if std::mem::take(&mut one.request_poll) {
+            one.wakes.push(std::time::Duration::ZERO);
+        }
         merge(&mut self.frame.pending, one);
         stale
     }
@@ -387,7 +469,7 @@ impl RuntimeCore {
         let stale = self.poll_alone(app);
         let steps = self.frame.pending.wakes.iter().any(|d| d.is_zero());
         // A starved fill's wake draws the frame that resumes it; the poll alone never does.
-        Some(stale || self.host.window_frame.is_some() || steps || self.commit.virtual_fill.resuming(self.clock))
+        Some(stale || self.host.window_frame.is_some() || steps || self.commit.virtual_fill.resuming(self.clock) || self.commit.virtual_items.fill_resuming(self.clock))
     }
 
     /// Whether the host asked for a frame after `resting_wake`. That frame doesn't poll again
@@ -409,6 +491,13 @@ impl RuntimeCore {
         let Some(polled) = polled else { return };
         let wakes = std::mem::take(&mut self.frame.pending.wakes);
         self.schedule_wakes_from(polled, wakes);
+    }
+
+    /// Whether user input is queued in the action queue (`ActionQueue::has_input`), as
+    /// distinguished from layout and state observers. Hosts check this before resting and
+    /// hidden wakes check it after a poll or frame so queued input never waits for a later timer.
+    pub(crate) fn has_input_waiting(&self) -> bool {
+        self.frame.queue.has_input()
     }
 
     /// Nothing but a timer asks this runtime for a frame.
@@ -438,6 +527,7 @@ impl RuntimeCore {
         else if self.live_pending() { Some("a live value") }
         else if !self.surfaces.is_empty() { Some("a native surface") }
         else if self.steps_frames() { Some("a poll that steps every frame") }
+        else if self.reveal_fps() > 0.0 && self.time_scale > 0.0 && self.motion.has_fading_reveals(&self.scene) { Some("a reveal") }
         else { None }
     }
 
@@ -447,3 +537,5 @@ impl RuntimeCore {
         self.frame.wake_deadlines.first().is_some_and(|t| *t <= self.clock)
     }
 }
+
+

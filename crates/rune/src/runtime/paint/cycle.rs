@@ -130,7 +130,7 @@ impl RuntimeCore {
             || self.poll_wake_deadline().is_some_and(|d| d <= wall)
         { return false; }
         if self.ambient.is_none() || !self.slots_hold() { return false; }
-        if self.commit.virtual_fill.resuming(wall) { return false; }
+        if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { return false; }
         // No poll: as on a window resting without a loop, the app's poll runs when its timers,
         // wakes or input ask, each of which takes an ordinary frame.
         self.clock = wall;
@@ -158,7 +158,7 @@ impl RuntimeCore {
             else if (self.wall_start.is_none() && !virtual_check) || self.reduced_motion || self.time_scale <= 0.0 || !self.live_visible() || self.tracing() { "not live" }
             else if dt < 0.0 || (!has_icons && dt > 1.0 / 30.0) { "late" }
             else if self.poll_wake_deadline().is_some_and(|d| d <= wall) { "timer due" }
-            else if self.commit.virtual_fill.resuming(wall) { "a list filling" }
+            else if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { "a list filling" }
             else if let Some(work) = self.waiting_work() { work }
             else { "" };
         if !why.is_empty() { return Err(why); }
@@ -235,7 +235,7 @@ impl RuntimeCore {
                 else if !n.a11y.hidden { "a cycle screen readers see" }
                 else if self.tree.nodes.get(i + 1).is_some_and(|m| m.parent == Some(i)) { "a cycle with children" }
                 else if n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0 { "a cycle that fades itself" }
-                else if parent.in_cache || parent.skip_paint || parent.turn != 0 { "a cycle in a layer" }
+                else if parent.in_cache() || parent.skip_paint() || parent.turn != 0 { "a cycle in a layer" }
                 else if n.handlers.get().is_some() || n.focus.get().is_some() || n.vis_flags.hit() { "a cycle that takes input" }
                 else { "a cycle paint didn't record" };
         }

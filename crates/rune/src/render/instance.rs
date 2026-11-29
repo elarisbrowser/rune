@@ -49,6 +49,22 @@ pub enum Kind {
     BackdropBlur = 13,
 }
 
+/// Which fields of an [`Instance`] carry premultiplied colour or opacity and therefore scale
+/// with enclosing layer opacity ([`Kind::opacity_fields`], [`Instance::scale_opacity`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OpacityFields {
+    /// `Instance::fill` holds premultiplied colour or opacity (`fill[3]`).
+    pub fill: bool,
+    /// `Instance::border` holds a premultiplied colour (never outline records, wrapped-image
+    /// placement rects, layer pivots, or effect marks).
+    pub border: bool,
+    /// `Instance::uv` holds a premultiplied colour (`Kind::Gradient` bottom colour).
+    pub uv: bool,
+    /// `Instance::params[3]` holds the opacity the colours already carry (`border_over` on
+    /// `Kind::Rect` and `Kind::Gradient`).
+    pub params_w: bool,
+}
+
 const _: () = {
     assert!(size_of::<Option<Kind>>() == 1);
     assert!(Kind::Radial.as_f32() < shader_consts::UBER_MAX_KIND_THRESHOLD);
@@ -75,6 +91,38 @@ impl Kind {
     #[inline]
     pub const fn as_f32(self) -> f32 {
         self as u8 as f32
+    }
+
+    /// Which fields of an [`Instance`] of this kind carry colour or opacity and scale when
+    /// flattened into an enclosing layer's opacity or animated by GPU springs
+    /// (`crates/rune-gpu/src/springs.wgsl`).
+    ///
+    /// Every variant is matched explicitly with no wildcard arm so adding a new `Kind` forces
+    /// declaring which fields are colours before it can corrupt non-colour payloads.
+    #[inline]
+    pub(crate) const fn opacity_fields(self) -> OpacityFields {
+        match self {
+            Kind::Rect => OpacityFields { fill: true, border: true, uv: false, params_w: true },
+            Kind::Gradient => OpacityFields { fill: true, border: true, uv: true, params_w: true },
+            Kind::Dashed | Kind::Radial => OpacityFields { fill: true, border: true, uv: false, params_w: false },
+            // Primitives whose only colour/alpha is `fill`: `Glyph` stores Windfoil outline
+            // record metadata in `border`, `Image` stores its wrapped placement rect in `border`
+            // and wrap mode in `params[3]`, `Layer` stores turned-layer rotation/pivot in
+            // `border`, and `Shadow`/`Inset`/`Segment`/`Triangle`/`BackdropBlur` carry no
+            // colour in `border`.
+            Kind::Shadow
+            | Kind::Glyph
+            | Kind::Inset
+            | Kind::Segment
+            | Kind::Triangle
+            | Kind::Image
+            | Kind::Layer
+            | Kind::BackdropBlur => OpacityFields { fill: true, border: false, uv: false, params_w: false },
+            // Scope sentinel (`LayerEnd`) and compositor slot (`Effect`, whose `fill[3]` is
+            // always 1, `border[0..2]` holds `EffectSite::mark`, `uv` holds `EffectSite::data`,
+            // and faded slots stay inside isolated layers).
+            Kind::LayerEnd | Kind::Effect => OpacityFields { fill: false, border: false, uv: false, params_w: false },
+        }
     }
 
     #[inline]
@@ -230,10 +278,10 @@ pub struct Instance {
     /// x0, y0, x1, y1
     pub clip: [f32; 4],
     /// Attribute 7 is Uint32x4; the instance ABI stays 128 bytes (8 × vec4).
-    /// [0] = pack2x16float(left, top), [1] = pack2x16float(right, bottom) widths; a negative
+    /// `[0]` = pack2x16float(left, top), `[1]` = pack2x16float(right, bottom) widths; a negative
     /// width ramps linearly, a positive one on smoothstep.
-    /// [2] = pack4x8unorm(clamp(inward origin→clip distance / width, 0, 1)), LTRB.
-    /// [3] = signed uniform f32 clip-radius bits or tagged mixed radii (`pack_clip_radii`).
+    /// `[2]` = pack4x8unorm(clamp(inward origin→clip distance / width, 0, 1)), LTRB.
+    /// `[3]` = signed uniform f32 clip-radius bits or tagged mixed radii (`pack_clip_radii`).
     /// The rounded rectangle is `clip`; fade widths never occupy this word.
     /// Layer records may leave all four words zero. See `pack_fade`.
     pub fade: [u32; 4],
@@ -598,9 +646,8 @@ impl Instance {
         Some([x0, y0, x1, y1])
     }
 
-    /// Pre-clip bounds for Windows damage (`window/win32/damage.rs`): `quad_bounds` plus
-    /// `Kind::Effect` (`params[2].max(0) + 1`) and `Kind::BackdropBlur` (`1`).
-    #[cfg(target_os = "windows")]
+    /// Pre-clip bounds for retained damage planning (`window/surface/damage.rs`): `quad_bounds`
+    /// plus `Kind::Effect` (`params[2].max(0) + 1`) and `Kind::BackdropBlur` (`1`).
     #[inline(always)]
     pub(crate) fn damage_quad_bounds(&self) -> Option<(f32, f32, f32, f32)> {
         self.bounds_core::<true>(0.0)
@@ -692,7 +739,7 @@ impl Instance {
         self.fade[3] = pack_clip_radii(self.clip, radii);
     }
 
-    /// Begin an isolated scope. `bounds` is a device-pixel [x,y,w,h] content bound, including
+    /// Begin an isolated scope. `bounds` is a device-pixel `[x, y, w, h]` content bound, including
     /// native surfaces. Primitive bounds (including shadow support) expand it during prepare.
     pub fn begin_layer(bounds: [f32; 4], clip: [f32; 4], spec: LayerSpec) -> Self {
         let mut instance = Self { rect: bounds, clip, fill: [0.0, 0.0, 0.0, spec.opacity.clamp(0.0, 1.0)],
@@ -713,11 +760,40 @@ impl Instance {
     pub fn end_layer() -> Self {
         Self { params: [0.0, KIND_LAYER_END, 0.0, 0.0], ..Self::zeroed() }
     }
+
+    /// The `El::effect` tag carried by a `Kind::Effect` record (`EffectSite::mark`), or `None`
+    /// for any other primitive kind.
+    #[inline]
+    pub const fn effect_mark(&self) -> Option<u32> {
+        if !matches!(self.kind(), Some(Kind::Effect)) {
+            return None;
+        }
+        Some(effect_mark(self))
+    }
+
+    /// Scales only the colour and opacity fields of this instance by `opacity`, leaving
+    /// non-colour payloads (outline glyph records, wrapped-image placement rects, layer pivots,
+    /// effect marks, wrap modes, etc.) untouched. Mirrors `crates/rune-gpu/src/springs.wgsl`.
+    #[doc(hidden)]
+    pub fn scale_opacity(&mut self, opacity: f32) {
+        if opacity == 1.0 {
+            return;
+        }
+        let Some(kind) = self.kind() else {
+            return;
+        };
+        let f = kind.opacity_fields();
+        if f.fill { self.fill = self.fill.map(|v| v * opacity); }
+        if f.border { self.border = self.border.map(|v| v * opacity); }
+        if f.uv { self.uv = self.uv.map(|v| v * opacity); }
+        if f.params_w { self.params[3] *= opacity; }
+    }
 }
 
 /// An effect slot's `El::effect` tag, from the two exact 16-bit floats in `border` (`KIND_EFFECT`).
-pub(crate) fn effect_mark(i: &Instance) -> u32 {
-    (i.border[0] as u32 & 0xFFFF) | (i.border[1] as u32 & 0xFFFF) << 16
+#[inline]
+pub(crate) const fn effect_mark(i: &Instance) -> u32 {
+    (i.border[0] as u32 & 0xFFFF) | ((i.border[1] as u32 & 0xFFFF) << 16)
 }
 
 /// Pack a 64-bit integer into four exact non-negative 16-bit integer floats (`0.0..=65535.0`).
@@ -750,8 +826,12 @@ pub(crate) fn end_layer(instances: &mut Vec<Instance>, surfaces: &mut [crate::na
         surfaces[surface_start].clip == NO_CLIP && surfaces[surface_start].fade == [0; 4]
     } else { true };
     let transfer_clip = scope.fade[3] == 0 && unmasked;
-    // A lone effect slot keeps a faded scope: the compositor's paint can't take the opacity.
-    let faded_effect = primitives == 1 && instances[start + 1].kind() == Some(Kind::Effect) && scope.fill[3] != 1.0;
+    // A lone effect slot or backdrop blur keeps a faded scope: an effect compositor can't take
+    // the opacity, and an ancestor with opacity < 1 is a backdrop root whose blur sees only that
+    // layer, as in CSS Filter Effects 2.
+    let faded_effect = primitives == 1
+        && matches!(instances[start + 1].kind(), Some(Kind::Effect | Kind::BackdropBlur))
+        && scope.fill[3] != 1.0;
     // A layer's `radii` hold its hole (`El::cutout_circle`), which only its composite can cut.
     if !faded_effect && primitives + videos <= 1 && (primitives + videos == 0 || (scope.border[1] == 0.0 && scope.radii == [0.0; 4])) && scope.params[0] == 0.0 && scope.params[2] == 0.0 && scope.params[3] == 0.0
         && (transfer_clip || (scope.clip == NO_CLIP && scope.fade == [0; 4])) {
@@ -759,28 +839,7 @@ pub(crate) fn end_layer(instances: &mut Vec<Instance>, surfaces: &mut [crate::na
         if primitives == 1 {
             let i = &mut instances[start + 1];
             if transfer_clip { i.clip = scope.clip; i.fade = scope.fade; }
-            i.fill = i.fill.map(|v| v * opacity);
-            // A glyph's `border` holds no colour (an outline glyph's names its record).
-            // A box's `params.w` is the opacity its colours carry (shader.wgsl `border_over`).
-            match i.kind() {
-                Some(Kind::Glyph) => {}
-                Some(Kind::Rect) => {
-                    i.border = i.border.map(|v| v * opacity);
-                    i.params[3] *= opacity;
-                }
-                Some(Kind::Gradient) => {
-                    i.border = i.border.map(|v| v * opacity);
-                    i.uv = i.uv.map(|v| v * opacity);
-                    i.params[3] *= opacity;
-                }
-                Some(
-                    Kind::Shadow | Kind::Inset | Kind::Segment | Kind::Triangle | Kind::Image
-                    | Kind::Layer | Kind::LayerEnd | Kind::Dashed | Kind::Radial
-                    | Kind::Effect | Kind::BackdropBlur,
-                ) | None => {
-                    i.border = i.border.map(|v| v * opacity);
-                }
-            }
+            i.scale_opacity(opacity);
         }
         if videos == 1 {
             if transfer_clip { surfaces[surface_start].clip = scope.clip; surfaces[surface_start].fade = scope.fade; }

@@ -11,11 +11,13 @@ use super::presence::{Effect, Event, Presence};
 pub(crate) struct Prewarm {
     presence: Rc<Cell<Presence>>,
     panel: Retained<NSPanel>,
+    /// A popover presents the view, so the panel never orders in.
+    hosted: bool,
 }
 impl Drop for Prewarm {
     fn drop(&mut self) {
         let effects = step(&self.presence, Event::PrewarmEnds);
-        carry_out(&self.panel, &self.presence, effects);
+        if self.hosted { hosted(&self.presence, effects) } else { carry_out(&self.panel, &self.presence, effects) }
     }
 }
 
@@ -44,6 +46,13 @@ fn carry_out(panel: &Retained<NSPanel>, presence: &Rc<Cell<Presence>>, effects: 
             Effect::Fade { alpha, over } => fade(panel, presence, alpha, over),
             Effect::ResignKey => panel.resignKeyWindow(),
         }
+    }
+}
+
+/// Shown in a popover, the panel stays ordered out and keeps its alpha: only what it draws changes.
+fn hosted(presence: &Cell<Presence>, effects: Effects<Effect>) {
+    for effect in effects {
+        if let Effect::DrawOccluded(on) = effect { presence.set(presence.get().with_draws_occluded(on)); }
     }
 }
 
@@ -95,6 +104,14 @@ fn fade(panel: &Retained<NSPanel>, presence: &Rc<Cell<Presence>>, alpha: f64, ov
 impl Panel {
     /// Reveals the panel, fading its alpha in over `fade` (instantly when zero).
     pub fn show(&self, fade: Duration) {
+        if let Some(at) = self.popover_at.get() {
+            // AppKit animates the popover; the panel stays out of sight.
+            hosted(&self.presence, step(&self.presence, Event::Show { fade: Duration::ZERO }));
+            self.refresh_monitors();
+            self.present_popover(at);
+            self.pointer.observe(&self.panel, self.wake.as_ref());
+            return;
+        }
         self.keep_view();
         let effects = step(&self.presence, Event::Show { fade });
         self.refresh_monitors();
@@ -102,16 +119,29 @@ impl Panel {
         carry_out(&self.panel, &self.presence, effects);
     }
 
+    /// Lets the hidden panel draw until the guard drops: a prewarm, or a popover's first frame
+    /// before AppKit shows it.
     pub fn prewarm(&self) -> Prewarm {
-        debug_assert!(self.options.prewarm);
+        let hosted_view = self.popover_at.get().is_some();
+        debug_assert!(self.options.prewarm || hosted_view);
         let effects = step(&self.presence, Event::PrewarmBegins);
-        carry_out(&self.panel, &self.presence, effects);
-        Prewarm { presence: self.presence.clone(), panel: self.panel.clone() }
+        if hosted_view { hosted(&self.presence, effects) } else { carry_out(&self.panel, &self.presence, effects) }
+        Prewarm { presence: self.presence.clone(), panel: self.panel.clone(), hosted: hosted_view }
     }
+
+    /// Whether the overlay opens in a popover that isn't showing yet, so its first frame must
+    /// be drawn before AppKit animates it in.
+    pub fn opens_popover(&self) -> bool { self.popover_at.get().is_some() && !self.popover_shown() }
 
     /// Hides the panel, fading its alpha out over `fade` (instantly when zero). Input stops at
     /// once; `show` restores hit-testing through `pointer.observe`.
     pub fn hide(&self, fade: Duration) {
+        if self.popover_at.get().is_some() || self.popover_shown() {
+            hosted(&self.presence, step(&self.presence, Event::Hide { fade: Duration::ZERO }));
+            self.stop_pointer();
+            if let Some(host) = &*self.popover.borrow() { host.close(); }
+            return;
+        }
         let effects = step(&self.presence, Event::Hide { fade });
         self.stop_pointer();
         carry_out(&self.panel, &self.presence, effects);

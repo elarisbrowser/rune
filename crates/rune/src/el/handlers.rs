@@ -19,6 +19,34 @@ impl El {
         }
         self
     }
+    /// [`El::on_press_tx`] for a component that doesn't read the app's state, so it works in any
+    /// app.
+    ///
+    /// Preserves [`El::on_press_tx`] activation semantics: promotes a default `"group"` role to
+    /// `"button"`, supports pointer, touch, keyboard (Space / Return), and assistive-technology
+    /// activation, and exposes [`Tx::press_point`] and [`Tx::button`].
+    ///
+    /// ```
+    /// use rune::{El, Live, Tx, el};
+    ///
+    /// let dismissed = Live::new(0.0_f32);
+    /// let d = dismissed.clone();
+    /// let _close: El = el()
+    ///     .key("dismiss")
+    ///     .size(24.0, 24.0)
+    ///     .on_press_tx_any(move |tx: &mut Tx| {
+    ///         d.set(1.0);
+    ///         tx.live_only();
+    ///     });
+    /// ```
+    #[inline]
+    pub fn on_press_tx_any(mut self, f: impl Fn(&mut Tx) + 'static) -> Self {
+        self.handlers.on_press = Some(Rc::new(move |_, tx| f(tx)));
+        if self.role == RoleTag::GROUP {
+            self.role = RoleTag::BUTTON;
+        }
+        self
+    }
     /// A press on a surface that isn't a control: a pane that clears a selection or takes
     /// keyboard routing when clicked, a scrim that closes what it covers. It runs as
     /// [`El::on_press`] does under the pointer, but the element stays what its role says (it
@@ -105,6 +133,47 @@ impl El {
         self.handlers.touch_at_once = true;
         self
     }
+    /// A finger that lands within `width` points of the window's `edge` (measured across
+    /// `[0, safe_inset + width]` using [`Runtime::set_safe_area`](crate::Runtime::set_safe_area)
+    /// or browser safe-area insets) and first moves mostly away from it, past the 8 pt touch slop,
+    /// drives this element's `f` as an [`El::on_drag`] would: `Down` where it landed, then
+    /// `Move`, then `Up` (check [`Drag::cancelled`] and [`Drag::edge`]). It wins over
+    /// everything under the finger: a child's `on_drag` or [`El::touch_drags_at_once`], a
+    /// scroll viewport's pan, a tap. A child's drag that already heard `Down` hears a cancelled
+    /// `Up`, and nothing is pressed. A first move along the edge or back toward it leaves the
+    /// touch to the content, as iOS's `UIScreenEdgePanGestureRecognizer` does. So an
+    /// [`El::touch_drags_at_once`] element inside a zone waits for the touch slop before it drags
+    /// (it still has no long press). If the element unmounts, turns inert, loses its handler, or
+    /// the gesture is cancelled by Escape, focus loss, a modal, or `cancel_pointer`, `f` hears
+    /// a cancelled `Phase::Up` just as `on_drag` does.
+    ///
+    /// One element may attach multiple edges independently (for example `Left` and `Right`),
+    /// and corners disambiguate by swipe direction. Put it on an ancestor of what's at the edge:
+    /// the app root for a drawer, an item page for a back swipe. Where several on the finger's
+    /// hit path take the same edge, the innermost wins; raised overlays and modals occlude
+    /// claimants beneath them. A mouse never starts an edge drag; once active, a second finger is
+    /// ignored while an unclaimed pending edge touch yields to a two-finger pinch/pan/rotate.
+    ///
+    /// On iOS a host defers system edge gestures with `preferredScreenEdgesDeferringSystemGestures`
+    /// (or SwiftUI `.defersSystemGestures(on:)`) and forwards `UIView.safeAreaInsets` through
+    /// [`Runtime::set_safe_area`](crate::Runtime::set_safe_area); on Android, use
+    /// `View.setSystemGestureExclusionRects` and `WindowInsets`.
+    ///
+    /// ```
+    /// # use rune::{Drag, Phase, SwipeEdge, col};
+    /// # struct App { drawer: f32 }
+    /// col().on_edge_drag(SwipeEdge::Left, 20.0, |s: &mut App, d: &mut Drag, _| {
+    ///     s.drawer = if d.phase == Phase::Up && d.cancelled() { 0.0 } else { d.dx.max(0.0) };
+    /// });
+    /// ```
+    pub fn on_edge_drag<S: 'static>(mut self, edge: SwipeEdge, width: f32, f: impl Fn(&mut S, &mut Drag, &mut Tx) + 'static) -> Self {
+        let w = if width.is_finite() { width.max(0.0) } else { 0.0 };
+        self.handlers
+            .edge_drags
+            .get_or_insert_with(Default::default)
+            .set(edge, w, Rc::new(move |s, d, tx| f(downcast::<S>(s), d, tx)));
+        self
+    }
     /// A menu button: a mouse's primary button runs [`El::on_press`] as it goes down, and that
     /// press's release runs nothing (the web's Kobalte `Menu.Trigger` opens on `pointerdown`).
     /// A press that's then cancelled or released elsewhere has already run it. A key, a screen
@@ -141,6 +210,29 @@ impl El {
     }
 }
 
+/// The window edge an [`El::on_edge_drag`] swipe starts from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SwipeEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl SwipeEdge {
+    pub(crate) const ALL: [Self; 4] = [Self::Left, Self::Right, Self::Top, Self::Bottom];
+
+    #[inline]
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Left => 0,
+            Self::Right => 1,
+            Self::Top => 2,
+            Self::Bottom => 3,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     Down,
@@ -171,10 +263,14 @@ pub struct Drag {
     /// view selects by words on 2 and lines on 3, and extends by them as the drag moves.
     pub clicks: u32,
     pub(crate) cancelled: bool,
+    /// Resolved layout flow of the dragged element (`Flow::Rtl`).
+    pub(crate) rtl: bool,
     /// The pointer in window points.
     pub(crate) window: [f32; 2],
     /// The pointer in desktop pixels, when a native window hosts the view.
     pub(crate) screen: Option<(i32, i32)>,
+    /// The window edge an [`El::on_edge_drag`] swipe started from (`None` for [`El::on_drag`]).
+    pub(crate) edge: Option<SwipeEdge>,
 }
 
 impl Drag {
@@ -182,6 +278,44 @@ impl Drag {
     /// pointer was taken away). Put back whatever the drag moved.
     pub fn cancelled(&self) -> bool {
         self.cancelled
+    }
+
+    /// Which window edge started this gesture inside [`El::on_edge_drag`], or `None` inside
+    /// [`El::on_drag`].
+    ///
+    /// ```
+    /// # use rune::{Cx, Drag, El, Env, Runtime, SwipeEdge, TouchPhase, col};
+    /// # fn view(_: &Option<SwipeEdge>, _: &mut Cx<Option<SwipeEdge>>) -> El {
+    /// #     col().size(200.0, 200.0).on_edge_drag(SwipeEdge::Left, 20.0, |s: &mut Option<SwipeEdge>, d: &mut Drag, _| {
+    /// #         *s = d.edge();
+    /// #     })
+    /// # }
+    /// let mut rt = Runtime::new(None, view, (200.0, 200.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// rt.touch(1, TouchPhase::Started, 5.0, 100.0, 0.0);
+    /// rt.touch(1, TouchPhase::Moved, 40.0, 100.0, 0.02);
+    /// rt.touch(1, TouchPhase::Ended, 40.0, 100.0, 0.04);
+    /// rt.frame(1.0 / 60.0);
+    /// assert_eq!(rt.state, Some(SwipeEdge::Left));
+    /// ```
+    pub fn edge(&self) -> Option<SwipeEdge> {
+        self.edge
+    }
+
+    /// The resolved layout direction of the dragged element (`Direction::Ltr` or
+    /// `Direction::Rtl`), matching [`El::dir`](crate::El::dir) inherited from ancestors.
+    /// `x` and `start_x` remain physical coordinates from the element's left edge; in
+    /// `Direction::Rtl`, logical start is `w - x`.
+    ///
+    /// ```no_run
+    /// # use rune::{Direction, Drag, El, el};
+    /// let _: El = el().on_drag(|_: &mut (), d: &mut Drag, _| {
+    ///     let logical_x = if d.direction() == Direction::Rtl { d.w - d.x } else { d.x };
+    ///     let _ = logical_x;
+    /// });
+    /// ```
+    pub fn direction(&self) -> crate::Direction {
+        if self.rtl { crate::Direction::Rtl } else { crate::Direction::Ltr }
     }
 
     /// The pointer in window points from the window's top-left, whatever scale the element
@@ -199,7 +333,8 @@ impl Drag {
     }
 }
 
-/// What a press on an element does to the window (`El::window_drag`, `El::no_window_drag`).
+/// What a press on an element does to the window (`El::window_drag`, `El::no_window_drag`,
+/// `El::window_resize`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum WindowDrag {
     /// Nothing of its own: a press goes to what's under it.
@@ -207,12 +342,18 @@ pub(crate) enum WindowDrag {
     None,
     /// A press moves the window, and a double press zooms it.
     Drag,
-    /// A press stays here, inside a `Drag` element, and does nothing to the window.
+    /// A press stays here, inside a `Drag` or `Resize` element, and does nothing to the window.
     NoDrag,
+    /// A press starts an OS/compositor-driven window resize from this edge or corner.
+    Resize(crate::ResizeEdge),
 }
 
+const _: () = assert!(std::mem::size_of::<WindowDrag>() == 1);
+
+pub(crate) type A11yActionFn = Rc<dyn Fn(crate::states::States<'_>, &str, accesskit::Action, &mut Tx) -> bool>;
 pub(crate) type PressFn = Rc<dyn Fn(crate::states::States<'_>, &mut Tx)>;
 pub(crate) type InputKeyFn = Rc<dyn Fn(crate::states::States<'_>, &crate::KeyEvent, &mut Tx) -> bool>;
+pub(crate) type SetValueFn = Rc<dyn Fn(crate::states::States<'_>, f64, &mut Tx)>;
 pub(crate) type StepFn = Rc<dyn Fn(crate::states::States<'_>, i32, &mut Tx)>;
 pub(crate) type StepLimitFn = Rc<dyn Fn(crate::states::States<'_>, bool, &mut Tx)>;
 
@@ -223,18 +364,28 @@ pub struct PointerPress {
     pub y: f32,
 }
 
-/// Where the pointer is, for [`El::on_pointer_move_local`] and
-/// [`El::on_secondary_press_local`]: `x` and `y` in the element's own layout points, as
-/// [`Drag`] and [`crate::WheelEvent`] give them (from its top-left as drawn, divided by any
-/// scale it draws at, so they hold on a zoomed canvas), and the same point in window points
-/// for a context menu's anchor.
+/// Where the pointer is, for [`El::on_pointer_move_local`],
+/// [`El::on_secondary_press_local`], [`El::on_any_press`], [`El::on_drop_move`],
+/// [`Tx::press_point`] and [`Tx::drop_point`]: `x`, `y`, `w` and `h` in the element's own
+/// layout points, as [`Drag`] gives them (`x` and `y` from its top-left as drawn, divided by
+/// any scale it draws at, so they hold on a zoomed canvas, and `w` and `h` as its laid-out
+/// size in the same units), the same point in window points for a context menu's anchor, and
+/// whether any mouse button is currently held down.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PointerEvent {
     pub x: f32,
     pub y: f32,
+    /// The element's width in its own layout points (same units as `x`, matching [`Drag::w`]).
+    pub w: f32,
+    /// The element's height in its own layout points (same units as `y`, matching [`Drag::h`]).
+    pub h: f32,
     pub window_x: f32,
     pub window_y: f32,
+    /// Whether any mouse button is currently held down anywhere in the window (cleared on
+    /// release and [`crate::Runtime::cancel_pointer`], including when the element under
+    /// button-down was removed before release).
+    pub pressing: bool,
 }
 
 impl PointerEvent {
@@ -246,6 +397,8 @@ impl PointerEvent {
 }
 
 pub(crate) type PointerFn = Rc<dyn Fn(crate::states::States<'_>, PointerEvent, &mut Tx)>;
+pub(crate) type PointerMotionFn = Rc<dyn Fn(crate::states::States<'_>, [f32; 2], &mut Tx)>;
+pub(crate) type AnyPressFn = Rc<dyn Fn(crate::states::States<'_>, crate::PointerButton, PointerEvent, &mut Tx)>;
 pub(crate) type DragFn = Rc<dyn Fn(crate::states::States<'_>, &mut Drag, &mut Tx)>;
 pub(crate) type DragOutFn = Rc<dyn Fn(crate::states::StatesRef<'_>) -> Option<crate::DragItem>>;
 pub(crate) type DragEndFn = Rc<dyn Fn(crate::states::States<'_>, crate::DragOutcome, &mut Tx)>;
@@ -281,8 +434,8 @@ impl El {
     /// Secondary release inside the captured element (right-click or macOS control-click), at a
     /// point in window points: a context menu's anchor. [`El::on_secondary_press_local`] gives
     /// the element's own points as well. The Menu key and Shift+F10 call it too, while this
-    /// element or one inside it is focused and no key handler took the key, at the focused
-    /// element's bottom-left.
+    /// element, one inside it, or a container naming it with [`El::active_descendant`] is
+    /// focused and no key handler took the key, at that element's bottom-left.
     pub fn on_secondary_press<S: 'static>(mut self, f: impl Fn(&mut S, PointerPress, &mut Tx) + 'static) -> Self {
         self.handlers.on_secondary_press = Some(Rc::new(move |s, p, tx| {
             f(downcast::<S>(s), p.window(), tx);
@@ -293,13 +446,131 @@ impl El {
     /// [`Drag`] gives them, so a canvas finds what was right-clicked at any zoom. Open the menu
     /// at [`PointerEvent::window`].
     ///
-    /// ```ignore
-    /// .on_secondary_press_local(|s: &mut Canvas, p, tx| {
+    /// ```
+    /// # use rune::{PointerPress, el};
+    /// # struct Canvas { menu: Option<(usize, PointerPress)> }
+    /// # impl Canvas { fn shape_at(&self, _: f32, _: f32) -> usize { 0 } }
+    /// # let _ = el()
+    /// .on_secondary_press_local(|s: &mut Canvas, p, _tx| {
     ///     s.menu = Some((s.shape_at(p.x, p.y), p.window()));
     /// })
+    /// # ;
     /// ```
     pub fn on_secondary_press_local<S: 'static>(mut self, f: impl Fn(&mut S, PointerEvent, &mut Tx) + 'static) -> Self {
         self.handlers.on_secondary_press = Some(Rc::new(move |s, p, tx| f(downcast::<S>(s), p, tx)));
+        self
+    }
+    /// Passively observes any mouse button going down anywhere in the window without consuming
+    /// the press, taking hits, or changing focus or hover (like DOM capture-phase `pointerdown`
+    /// or AppKit's `addLocalMonitorForEventsMatchingMask:`).
+    ///
+    /// Receives the [`crate::PointerButton`] and a [`PointerEvent`] with the press point and
+    /// element size in this element's own layout points (`x`, `y`, `w`, `h`) and window points
+    /// (`window_x`, `window_y`), with `pressing == true` and [`Tx::button`] set to the pressed
+    /// button. Inside or outside is the observer's choice: compare `(p.x, p.y)` against
+    /// `(p.w, p.h)` or `(p.window_x, p.window_y)` against its layout rect.
+    ///
+    /// Only a button-down that starts a new gesture fires observers: a chorded button-down while
+    /// another button or pointer capture is held is ignored. Observers run before that press's
+    /// normal target actions in reverse tree order (topmost live, allowed, non-exiting observer
+    /// first), cannot cancel or redirect the press, and are skipped when inert, exiting, or
+    /// behind an open modal (observers inside an active modal still run). Windows with no
+    /// observer pay one cached boolean check per press.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, PointerButton, PointerEvent, Runtime, col, el};
+    /// # struct App { open: bool, clicks: u32 }
+    /// # fn view(s: &App, _: &mut Cx<App>) -> El {
+    /// #     col().size(200.0, 120.0)
+    /// #         .child(el().key("btn").size(80.0, 40.0).on_press(|s: &mut App| s.clicks += 1))
+    /// #         .children(s.open.then(|| {
+    /// #             el().key("popup").absolute(100.0, 10.0).size(80.0, 60.0)
+    /// #                 .on_any_press(|s: &mut App, _btn: PointerButton, p: PointerEvent, _| {
+    /// #                     if p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h {
+    /// #                         s.open = false;
+    /// #                     }
+    /// #                 })
+    /// #         }))
+    /// # }
+    /// let mut rt = Runtime::new(App { open: true, clicks: 0 }, view, (200.0, 120.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// rt.pointer_down(20.0, 20.0);
+    /// rt.pointer_up(20.0, 20.0);
+    /// rt.frame(0.0);
+    /// assert!(!rt.state.open);
+    /// assert_eq!(rt.state.clicks, 1);
+    /// ```
+    pub fn on_any_press<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, crate::PointerButton, PointerEvent, &mut Tx) + 'static,
+    ) -> Self {
+        self.handlers.on_any_press = Some(Rc::new(move |s, btn, p, tx| f(downcast::<S>(s), btn, p, tx)));
+        self
+    }
+    /// Requests declarative pointer lock on this element for relative mouse-look (games, 3D
+    /// viewports) on desktop windows and web browsers.
+    ///
+    /// A primary mouse press whose primary target is this element captures the pointer (a press
+    /// on a child control that handles primary input or on a covering element does not). While
+    /// captured, the OS cursor is hidden whenever the window has focus, `pointer_move` and
+    /// `pointer_leave` are ignored so the runtime pointer stays at the capturing press point,
+    /// and relative mouse motion arrives as coalesced `[dx, dy]` deltas in logical points (right
+    /// and down positive). Pressing Escape (after any drag cancel), losing window/tab focus,
+    /// covering the element with a modal, disabling/marking it inert, or removing `pointer_lock`
+    /// releases the capture. Call [`Tx::live_only`] when updating only [`Live`](crate::Live)
+    /// camera values to skip view rebuilds.
+    ///
+    /// Platform behaviour:
+    /// - **Windows**: grabs with `CursorGrabMode::Locked` (1×1 clip), falling back to `Confined`;
+    ///   raw device motion (`WM_INPUT`) is divided by `scale_factor()`. If both modes fail, the
+    ///   error is logged to stderr and raw device motion still arrives.
+    /// - **macOS**: grabs with `CursorGrabMode::Locked` (`CGAssociateMouseAndMouseCursorPosition`);
+    ///   `NSEvent` deltas are already in logical points.
+    /// - **Wayland**: grabs with `CursorGrabMode::Locked` (`zwp_pointer_constraints_v1`), falling
+    ///   back to `Confined`; `zwp_relative_pointer_v1` deltas are already in logical surface units.
+    /// - **X11**: `Locked` is unsupported so it falls back to `CursorGrabMode::Confined`
+    ///   (`xcb_grab_pointer`); XInput2 `RawMotion` counts are divided by `scale_factor()`.
+    /// - **Web**: inside the primary press user gesture, calls plain `canvas.requestPointerLock()`
+    ///   synchronously so the first click never depends on an asynchronous retry; once
+    ///   `pointerlockchange` confirms the lock, upgrades in place to `{ unadjustedMovement: true }`
+    ///   where supported (caching `NotSupportedError` so the plain lock stays intact and later
+    ///   locks skip the upgrade).
+    ///   [`Cx::pointer_locked`](crate::Cx::pointer_locked) stays `false` until the browser grants
+    ///   lock (`pointerlockchange`), relative deltas come from `PointerEvent.movementX`/`movementY`
+    ///   in CSS pixels (logical points, independent of `Cx::zoom`), and browser-driven exits
+    ///   (Escape, which the browser handles without delivering a key event, or tab switch) end the
+    ///   capture via `pointerlockchange`. If the browser refuses (no gesture, Chrome's post-Escape
+    ///   cooldown, unfocused document, or `pointerlockerror`), `Cx::pointer_locked()` stays
+    ///   `false`, normal pointer input continues without getting stuck, and a later press can try
+    ///   again.
+    /// - **iOS and native overlays**: unsupported; the element never captures and
+    ///   `Cx::pointer_locked()` stays `false`.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Key, KeyEvent, Runtime, el};
+    /// # #[derive(Default)] struct Cam { yaw: f32, pitch: f32 }
+    /// # fn view(_: &Cam, _: &mut Cx<Cam>) -> El {
+    /// #     el().key("viewport").size(200.0, 200.0)
+    /// #         .pointer_lock(|s: &mut Cam, [dx, dy], _| { s.yaw += dx; s.pitch += dy; })
+    /// # }
+    /// let mut rt = Runtime::new(Cam::default(), view, (200.0, 200.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// rt.pointer_down(100.0, 100.0);
+    /// rt.pointer_motion(12.0, -3.0);
+    /// rt.frame(0.0);
+    /// assert!(rt.pointer_locked());
+    /// assert_eq!((rt.state.yaw, rt.state.pitch), (12.0, -3.0));
+    /// rt.key(KeyEvent::from(Key::Escape));
+    /// assert!(!rt.pointer_locked());
+    /// ```
+    #[track_caller]
+    pub fn pointer_lock<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, [f32; 2], &mut Tx) + 'static,
+    ) -> Self {
+        self.handlers.pointer_lock = Some(Rc::new(move |s, delta, tx| f(downcast::<S>(s), delta, tx)));
+        #[cfg(debug_assertions)]
+        { self.handlers.sites.pointer_lock = Some(std::panic::Location::caller()); }
         self
     }
 }

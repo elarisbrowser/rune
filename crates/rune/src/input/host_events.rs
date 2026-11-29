@@ -13,7 +13,7 @@ use winit::window::Window;
 
 use crate::edit::Ime;
 use crate::runtime::{AppDriver, RuntimeCore, Unhandled};
-use crate::window::{key_base, map_key_event, map_mods};
+use crate::window::{consumed_mods, key_base, map_key_event, map_mods, platform_text};
 
 /// Host-neutral key input over plain Rune types.
 pub(crate) struct KeyInput {
@@ -24,6 +24,10 @@ pub(crate) struct KeyInput {
     pub pressed: bool,
     pub repeat: bool,
     pub unhandled: Option<Unhandled>,
+    /// The platform text for the key (`PhysicalInput::Key::text`).
+    pub text: Option<String>,
+    /// The modifiers the platform spent producing `text`.
+    pub consumed_mods: crate::Mods,
 }
 
 /// Host-neutral wheel input in window points (before dividing by `rt.zoom()`).
@@ -31,6 +35,9 @@ pub(crate) struct KeyInput {
 pub(crate) struct WheelInput {
     pub dx: f32,
     pub dy: f32,
+    /// Vertical wheel ticks (notches) for line-delta wheels, independent of OS scroll-lines
+    /// scaling; `None` for pixel-precise deltas or Shift-turned horizontal wheels.
+    pub ticks: Option<f32>,
     pub mods: crate::Mods,
     pub phase: crate::GesturePhase,
     pub precise: bool,
@@ -156,6 +163,67 @@ pub(crate) fn mouse_button_core(
     action
 }
 
+/// When a web input event should activate the browser's editing proxy (`bridge.js::activate`)
+/// after its immediate frame commits.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebActivate {
+    /// Leave DOM focus alone.
+    Never,
+    /// Activate the editing proxy (or the canvas outside document mode when no field is focused).
+    Always,
+    /// Activate only when the committed frame has an editable text field focused, so a mouse
+    /// release handler that calls `Tx::focus` moves DOM focus to the proxy without disturbing
+    /// DOM focus on ordinary releases.
+    IfFieldFocused,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl WebActivate {
+    /// Resolves whether `sync_input` should call `activate()` for the post-frame runtime state.
+    /// Never steals DOM focus while a pop-up menu is open.
+    pub(crate) fn should_activate(self, rt: &RuntimeCore) -> bool {
+        if rt.popup_menu().is_some() {
+            return false;
+        }
+        match self {
+            Self::Never => false,
+            Self::Always => true,
+            Self::IfFieldFocused => rt.web_has_editable_focus(),
+        }
+    }
+}
+
+/// Returns how a web mouse button action should activate DOM focus after its immediate frame.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn web_mouse_activate(action: ButtonAction) -> WebActivate {
+    match action {
+        ButtonAction::PrimaryDown => WebActivate::Always,
+        ButtonAction::PrimaryUp => WebActivate::IfFieldFocused,
+        ButtonAction::SecondaryDown
+        | ButtonAction::SecondaryUp
+        | ButtonAction::OtherDown(_)
+        | ButtonAction::OtherUp(_) => WebActivate::Never,
+    }
+}
+
+/// Returns how a web touch release (`TouchPhase::Ended`) should activate DOM focus after its
+/// immediate frame. Lifting a finger after a long press (`ended_in_menu`) or while a pop-up menu
+/// is open leaves DOM focus alone so `[data-rune-menu]` keeps focus.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn web_touch_end_activate(rt: &RuntimeCore, document: bool, ended_in_menu: bool) -> WebActivate {
+    if ended_in_menu || rt.popup_menu().is_some() {
+        return WebActivate::Never;
+    }
+    if !document || rt.has_focus() {
+        WebActivate::Always
+    } else {
+        // Focus now lands on tap-up rather than touch-down, so in document mode check after the
+        // tap's frame commits whether it focused an editable field.
+        WebActivate::IfFieldFocused
+    }
+}
+
 /// Maps a winit touch/gesture phase to Rune's `GesturePhase`.
 pub(crate) fn gesture_phase(phase: TouchPhase) -> crate::GesturePhase {
     match phase {
@@ -165,20 +233,22 @@ pub(crate) fn gesture_phase(phase: TouchPhase) -> crate::GesturePhase {
     }
 }
 
-/// Whether the mouse message being handled is one Windows synthesized from a touch or pen
-/// (`GetMessageExtraInfo` carries `MI_WP_SIGNATURE`).
-#[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
-pub(crate) fn touch_promoted() -> bool {
-    const MI_WP_SIGNATURE: u32 = 0xFF51_5700;
-    // SAFETY: reads the calling thread's current message info; no pointers involved.
-    let info = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetMessageExtraInfo() } as u32;
-    info & 0xFFFF_FF00 == MI_WP_SIGNATURE
-}
-
-#[cfg(not(target_os = "windows"))]
+/// Returns `(drop, dirty)` for a legacy mouse event: drops it while a finger is active or when
+/// Windows promoted it from touch/pen (`MI_WP_SIGNATURE`). Pen promotion leaves touch mode when
+/// `switch_on_pen` is true without double-firing the mouse event.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn touch_promoted() -> bool { false }
+pub(crate) fn drop_touch_promoted_mouse(rt: &mut RuntimeCore, switch_on_pen: bool) -> (bool, bool) {
+    if rt.touching() { return (true, false); }
+    #[cfg(target_os = "windows")]
+    match crate::platform::win32::touch_input::current_promoted_source() {
+        crate::platform::win32::touch_input::PromotedSource::Mouse => (false, false),
+        crate::platform::win32::touch_input::PromotedSource::Touch => (true, false),
+        crate::platform::win32::touch_input::PromotedSource::Pen => {
+            (true, switch_on_pen && rt.sync_primary_pointer(crate::runtime::PrimaryPointer::Hover))
+        }
+    }
+    #[cfg(not(target_os = "windows"))] { let _ = switch_on_pen; (false, false) }
+}
 
 /// Builds a `ModifiersState` from individual shift/ctrl/alt/meta flags.
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
@@ -224,29 +294,34 @@ pub(crate) fn sync_modifiers(
     modifiers(rt, app, mods, next)
 }
 
-/// Translates a host-neutral key input into runtime physical/logical key calls, including
-/// clipboard paste read on non-physical fallback keys. Returns whether a redraw is needed.
+/// Translates a host-neutral key input into runtime physical/logical key calls. Returns whether a
+/// redraw is needed.
 pub(crate) fn keyboard_core(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,
-    clipboard: &crate::clipboard::Client,
     input: KeyInput,
 ) -> bool {
+    let logical = input.logical.filter(|ev| rt.media_keys() || !matches!(ev.key, crate::Key::Media(_)));
     if let Some(key) = input.physical {
         rt.physical_then(
             app,
-            crate::PhysicalInput::Key { key, mods: input.mods, pressed: input.pressed, repeat: input.repeat },
-            input.logical,
+            crate::PhysicalInput::Key {
+                key,
+                mods: input.mods,
+                pressed: input.pressed,
+                repeat: input.repeat,
+                text: input.text,
+                consumed_mods: input.consumed_mods,
+            },
+            logical,
             input.base,
             input.unhandled,
         )
-    } else if let Some(ev) = input.logical {
+    } else if let Some(ev) = logical {
         if !input.pressed {
             rt.key_up(app, ev)
         } else {
-            if ev.edit_command() == Some('v') && rt.accepts_paste() {
-                clipboard.read_core(rt);
-            } else if input.repeat {
+            if input.repeat {
                 rt.repeat_key(ev);
             } else {
                 rt.key(ev);
@@ -258,36 +333,41 @@ pub(crate) fn keyboard_core(
     }
 }
 
-/// Translates a non-synthetic winit `KeyboardInput` into runtime physical/logical key calls,
-/// including clipboard paste read on non-physical fallback keys. Returns whether a redraw is
-/// needed.
+/// Translates a non-synthetic winit `KeyboardInput` into runtime physical/logical key calls.
+/// Returns whether a redraw is needed.
 pub(crate) fn keyboard(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,
-    clipboard: &crate::clipboard::Client,
     event: &winit::event::KeyEvent,
     mods: ModifiersState,
     unhandled: Option<Unhandled>,
 ) -> bool {
     let pressed = event.state == ElementState::Pressed;
-    // A release's logical key only matters to `on_key_up` handlers.
-    let logical = (pressed || rt.wants_key_up()).then(|| map_key_event(event, mods)).flatten();
+    // A release's logical key only matters to `on_key_up` handlers. Media keys stay hidden
+    // unless the runtime opted in (`App::media_keys`), so opt-out apps see no new keys.
+    let logical = (pressed || rt.wants_key_up())
+        .then(|| map_key_event(event, mods))
+        .flatten()
+        .filter(|ev| rt.media_keys() || !matches!(ev.key, crate::Key::Media(_)));
     let physical = match event.physical_key {
         PhysicalKey::Code(key) => Some(key),
         PhysicalKey::Unidentified(_) => None,
     };
+    let text = platform_text(event);
+    let consumed_mods = consumed_mods(event, text.as_deref(), map_mods(mods));
     keyboard_core(
         rt,
         app,
-        clipboard,
         KeyInput {
             physical,
             logical,
-            base: key_base(event),
+            base: key_base(event, mods),
             mods: map_mods(mods),
             pressed,
             repeat: event.repeat,
             unhandled,
+            text,
+            consumed_mods,
         },
     )
 }
@@ -297,7 +377,7 @@ pub(crate) fn keyboard(
 pub(crate) fn wheel_core(rt: &mut RuntimeCore, input: WheelInput) -> WheelOutcome {
     match rt.pointer() {
         // Off macOS a trackpad pinch is a Ctrl + wheel.
-        Some((x, y)) if input.pinch && input.mods.ctrl && rt.pinch_wheel(x, y, input.dy) => WheelOutcome::Pinched,
+        Some((x, y)) if input.pinch && input.mods.ctrl && rt.pinch_wheel(x, y, input.dy, input.ticks) => WheelOutcome::Pinched,
         Some((x, y)) => {
             let zoom = rt.zoom();
             rt.wheel_event(
@@ -335,6 +415,20 @@ pub(crate) fn wheel_page_delta(rt: &RuntimeCore, dx_pages: f32, dy_pages: f32, s
     }
 }
 
+/// Whether a browser `gesturestart` (Safari/WebKit pinch or rotation) at view point `point`
+/// (falling back to the current pointer when absent) is claimed by a Rune gesture handler.
+/// Document mode and `fit_height` canvases always leave browser pinch-zoom alone.
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) fn web_gesture_start(
+    rt: &RuntimeCore,
+    point: Option<(f32, f32)>,
+    document: bool,
+    fit_height: bool,
+) -> bool {
+    if document || fit_height { return false; }
+    point.or_else(|| rt.pointer()).is_some_and(|(x, y)| rt.has_magnify_or_rotate(x, y))
+}
+
 /// Translates a browser wheel delta in window points through [`wheel_core`], applying browser
 /// policies: Ctrl+wheel only pinches outside document mode (unclaimed Ctrl+wheel stays with
 /// browser zoom), and `fit_height` canvases leave vertical wheel to the page.
@@ -342,31 +436,88 @@ pub(crate) fn wheel_page_delta(rt: &RuntimeCore, dx_pages: f32, dy_pages: f32, s
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn web_wheel(
     rt: &mut RuntimeCore,
-    dx: f32,
-    dy: f32,
-    mods: crate::Mods,
-    phase: crate::GesturePhase,
-    precise: bool,
+    input: WheelInput,
     document: bool,
     fit_height: bool,
 ) -> (bool, Option<bool>) {
     let Some((x, y)) = rt.pointer() else { return (false, None) };
     // A page's pinch is the browser's zoom; elsewhere unclaimed Ctrl+wheel stays with browser
     // zoom instead of falling through to scroll.
-    if mods.ctrl {
-        let used = !document && rt.pinch_wheel(x, y, dy);
+    if input.mods.ctrl {
+        let used = !document && rt.pinch_wheel(x, y, input.dy, input.ticks);
         return (used, Some(used));
     }
     // On a content-sized embedded canvas, vertical wheel belongs to the page unless a
     // horizontal strip is being scrolled.
-    if fit_height && dx.abs() <= dy.abs() {
+    if fit_height && input.dx.abs() <= input.dy.abs() {
         return (false, None);
     }
-    let outcome = wheel_core(
-        rt,
-        WheelInput { dx, dy, mods, phase, precise, notch: false, pinch: false },
-    );
+    let outcome = wheel_core(rt, WheelInput { pinch: false, ..input });
     (outcome != WheelOutcome::Ignored, None)
+}
+
+/// Returns whether a winit wheel delta comes from a discrete mouse-wheel notch on a platform
+/// whose browsers ease notched wheels (including Firefox's `DOM_DELTA_LINE` on web).
+///
+/// On macOS, AppKit's `hasPreciseScrollingDeltas == false` (mapped by winit to `LineDelta`)
+/// already isolates discrete physical mouse wheels from trackpads, Magic Mouse, Mighty Mouse,
+/// and smooth-scroll utilities (`PixelDelta`), while OS scroll acceleration makes those line
+/// deltas fractional; matching Chromium (`components/input/web_input_event_builders_mac.mm`
+/// and `cc/input/input_handler.cc::ShouldAnimateScroll`), every macOS `LineDelta` is a notch.
+/// On Windows and Linux, whole lines are a notched wheel while a free-spinning wheel or a
+/// precision touchpad sends fractions (the run decides, `WheelLock::notched`).
+pub(crate) fn line_delta_is_notch(delta: MouseScrollDelta, is_macos: bool, is_win_or_linux: bool) -> bool {
+    match delta {
+        MouseScrollDelta::LineDelta(_, _) if is_macos => true,
+        MouseScrollDelta::LineDelta(x, y) if is_win_or_linux => x.fract() == 0.0 && y.fract() == 0.0,
+        _ => false,
+    }
+}
+
+/// Translates a `MouseScrollDelta` with host-neutral `Mods` into runtime pinch-wheel,
+/// `WheelEvent`, or pointer-less phase begin/end notifications, scaled into view points.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn wheel_from_delta(
+    rt: &mut RuntimeCore,
+    delta: MouseScrollDelta,
+    phase: crate::GesturePhase,
+    scale: f32,
+    mods: crate::Mods,
+) -> WheelOutcome {
+    let shift = crate::runtime::SHIFT_TURNS_WHEEL && mods.shift && !mods.ctrl;
+    // In window points: a wheel turns as far on screen at any zoom, as Chromium's does,
+    // and a pinch is the same gesture whatever the zoom.
+    #[cfg(target_os = "windows")]
+    let points = rt.wheel_line().unwrap_or_else(|| rt.windows_wheel_points(delta, shift));
+    #[cfg(not(target_os = "windows"))]
+    let points = rt.wheel_line().unwrap_or(crate::runtime::LINE_POINTS);
+    let (dx, dy) = crate::runtime::wheel_delta(delta, scale, shift, points);
+    let precise = matches!(delta, MouseScrollDelta::PixelDelta(_));
+    let ticks = match delta {
+        MouseScrollDelta::LineDelta(_, y) if !shift => Some(y),
+        _ => None,
+    };
+    let notch = line_delta_is_notch(
+        delta,
+        cfg!(target_os = "macos"),
+        cfg!(any(target_os = "windows", target_os = "linux")),
+    );
+    wheel_core(
+        rt,
+        WheelInput {
+            dx,
+            dy,
+            ticks,
+            mods,
+            phase,
+            precise,
+            notch,
+            // On macOS too: Chromium hands a page Ctrl + wheel and a trackpad pinch alike, as a
+            // wheel with `ctrlKey`, so a zoom handler hears both (`MagnifyEvent::wheel` tells them
+            // apart); a real pinch still arrives as its own gesture.
+            pinch: true,
+        },
+    )
 }
 
 /// Translates a winit `MouseWheel` event into runtime pinch-wheel, `WheelEvent`, or
@@ -379,35 +530,7 @@ pub(crate) fn wheel(
     scale: f32,
     mods: ModifiersState,
 ) {
-    let shift = crate::runtime::SHIFT_TURNS_WHEEL && mods.shift_key();
-    // In window points: a wheel turns as far on screen at any zoom, as Chromium's does,
-    // and a pinch is the same gesture whatever the zoom.
-    #[cfg(target_os = "windows")]
-    let points = rt.windows_wheel_points(delta, shift);
-    #[cfg(not(target_os = "windows"))]
-    let points = crate::runtime::LINE_POINTS;
-    let (dx, dy) = crate::runtime::wheel_delta(delta, scale, shift, points);
-    let precise = matches!(delta, MouseScrollDelta::PixelDelta(_));
-    // Whole lines are a notched wheel; a free-spinning wheel or a precision touchpad
-    // sends fractions (the run decides, `WheelLock::notched`). On Linux winit gives a
-    // wheel's detents as whole lines too and a touchpad's as fractions or pixels.
-    let notch = cfg!(any(target_os = "windows", target_os = "linux"))
-        && matches!(delta, MouseScrollDelta::LineDelta(x, y) if x.fract() == 0.0 && y.fract() == 0.0);
-    let _ = wheel_core(
-        rt,
-        WheelInput {
-            dx,
-            dy,
-            mods: map_mods(mods),
-            phase,
-            precise,
-            notch,
-            // On macOS too: Chromium hands a page Ctrl + wheel and a trackpad pinch alike, as a
-            // wheel with `ctrlKey`, so a zoom handler hears both (`MagnifyEvent::wheel` tells them
-            // apart); a real pinch still arrives as its own gesture.
-            pinch: true,
-        },
-    );
+    let _ = wheel_from_delta(rt, delta, phase, scale, map_mods(mods));
 }
 
 /// Translates a winit `PinchGesture` at the current pointer; returns true when delivered.
@@ -587,6 +710,24 @@ pub(crate) fn ime_sync_step(rt: &mut RuntimeCore, ime_state: &mut ImeSync, focus
     ime_state.step(reset, area, rt.has_secure_focus(), focused, rt.window_scale())
 }
 
+/// Maps Rune's active `OptionAsAlt` mode and IME allowance to winit's macOS `OptionAsAlt`.
+#[cfg(target_os = "macos")]
+pub(crate) fn winit_option_as_alt(
+    ime_allowed: bool,
+    mode: crate::OptionAsAlt,
+) -> winit::platform::macos::OptionAsAlt {
+    use winit::platform::macos::OptionAsAlt as WinitOptionAsAlt;
+    if !ime_allowed {
+        return WinitOptionAsAlt::None;
+    }
+    match mode {
+        crate::OptionAsAlt::None => WinitOptionAsAlt::None,
+        crate::OptionAsAlt::Left => WinitOptionAsAlt::OnlyLeft,
+        crate::OptionAsAlt::Right => WinitOptionAsAlt::OnlyRight,
+        crate::OptionAsAlt::Both => WinitOptionAsAlt::Both,
+    }
+}
+
 /// Synchronizes a window's OS IME allowance, cursor area, and published text with the runtime.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn sync_ime(window: &Window, rt: &mut RuntimeCore, ime_state: &mut ImeSync, focused: bool) {
@@ -599,8 +740,8 @@ pub(crate) fn sync_ime(window: &Window, rt: &mut RuntimeCore, ime_state: &mut Im
     }
     #[cfg(target_os = "macos")]
     {
-        use winit::platform::macos::{OptionAsAlt, WindowExtMacOS};
-        let want = if ime_allowed && rt.edit.ime_option_as_alt { OptionAsAlt::Both } else { OptionAsAlt::None };
+        use winit::platform::macos::WindowExtMacOS;
+        let want = winit_option_as_alt(ime_allowed, rt.edit.ime_option_as_alt);
         if window.option_as_alt() != want {
             window.set_option_as_alt(want);
         }
@@ -614,19 +755,41 @@ pub(crate) fn sync_ime(window: &Window, rt: &mut RuntimeCore, ime_state: &mut Im
     }
 }
 
+/// Samples OS accessibility preferences (reduced motion, contrast theme, increased contrast,
+/// full keyboard access, and Linux double-click interval) onto `rt`.
+///
+/// Called on window and overlay construction and before reveal so non-activating hosts—which never
+/// receive `WindowEvent::Focused` and have no native handle to hear `WM_SETTINGCHANGE` before
+/// creation or while parked—reflect current preferences on their first draw.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn refresh_accessibility_preferences(rt: &mut RuntimeCore) {
+    rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
+    #[cfg(target_os = "linux")]
+    { rt.double_click_interval = crate::platform::preferences::double_click_interval(); }
+    let contrast = crate::platform::preferences::contrast();
+    rt.set_system_contrast(contrast);
+    rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(contrast.is_some()));
+    rt.set_system_text_scale(crate::platform::text_scale::current());
+    rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
+    rt.set_full_keyboard_access(crate::platform::preferences::full_keyboard_access());
+    #[cfg(target_os = "windows")]
+    rt.sync_windows_tablet_mode();
+}
+
 /// Refreshes OS accessibility and appearance preferences sampled on window/overlay focus changes.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn refresh_focus_preferences(
     rt: &mut RuntimeCore,
     scroll_bars_override: Option<crate::platform::scroll_bars::ScrollBars>,
 ) {
-    rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
-    rt.set_system_contrast(crate::platform::preferences::contrast());
-    rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast());
-    rt.set_full_keyboard_access(crate::platform::preferences::full_keyboard_access());
+    refresh_accessibility_preferences(rt);
     rt.set_system_scroll_bars_state(crate::platform::scroll_bars::reread().with_override(scroll_bars_override));
 }
 
 #[cfg(test)]
 #[path = "host_events_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "host_events_wheel_tests.rs"]
+mod wheel_tests;

@@ -11,6 +11,7 @@ use crate::trace::{Intent, MotionTrace, flags};
 use crate::transition::{Effect, Reveal, Transition};
 use crate::value::{Animatable, Color, Corners, MAX_LANES, Rect, Sides, Transform, Vec2, lanes};
 
+mod compact;
 mod frame;
 mod layout;
 mod phase;
@@ -93,6 +94,12 @@ impl LayoutAnim {
     }
     pub const INSTANT: LayoutAnim =
         LayoutAnim { x: Anim::INSTANT, y: Anim::INSTANT, lead: None, travel: Travel::Parent };
+
+    pub(crate) fn is_instant(&self) -> bool {
+        self.x.is_instant()
+            && self.y.is_instant()
+            && self.lead.is_none_or(|(lead, trail)| lead.is_instant() && trail.is_instant())
+    }
 }
 
 impl From<Spring> for LayoutAnim {
@@ -213,6 +220,16 @@ impl Presented {
     }
 }
 
+/// One matched-geometry handover completed by [`Scene::match_geometry`] and its siblings:
+/// `from` left the scene immediately and `to` took over from `start` toward `end`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Handover {
+    pub from: NodeId,
+    pub to: NodeId,
+    pub start: Rect,
+    pub end: Rect,
+}
+
 /// One frame's output.
 pub struct FrameOutput<'a> {
     /// Nodes whose presented values changed, parents before children.
@@ -230,6 +247,9 @@ struct Path {
     end_local: Rect,
     /// Its parent's root-space target origin as the last frame drew it.
     origin: Vec2,
+    /// Matched source rotation (radians) blended along the shortest arc into the node's own
+    /// `prop::ROTATION` as travel runs from 0 to 1. `None` for non-matched screen paths.
+    start_rotation: Option<f32>,
 }
 
 #[derive(Clone)]
@@ -319,6 +339,10 @@ pub struct Scene {
     travelling: Vec<u32>,
     trace: Option<MotionTrace>,
     intents: Vec<(NodeId, u32, f32)>,
+    /// Matched-geometry handovers completed since the last [`Scene::take_handovers`].
+    handovers: Vec<Handover>,
+    /// Per-node enter/exit curves overriding `Transition::springs` (`set_transition_motion`).
+    transition_motion: FxMap<u64, (Anim, Anim)>,
     /// `keep_flights`: landings leave motion already on its way to the same value.
     keep: bool,
 }
@@ -349,6 +373,8 @@ impl Scene {
             travelling: Vec::new(),
             trace: None,
             intents: Vec::new(),
+            handovers: Vec::new(),
+            transition_motion: FxMap::default(),
             keep: false,
         }
     }
@@ -509,6 +535,9 @@ impl Scene {
         }
         self.travelling.retain(|&x| x as usize != i);
         self.store.remove_node(id);
+        if !self.transition_motion.is_empty() {
+            self.transition_motion.remove(&id.0);
+        }
         self.index.remove(&id.0);
         let n = &mut self.nodes[i];
         n.presence = Presence::LANDED;

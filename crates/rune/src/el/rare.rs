@@ -9,11 +9,47 @@ use rune_motion::{Anim, Spring, Transition};
 use crate::cold::{Cold, Empty};
 use crate::el::{A11y, Anchor, FocusSpec, GrowthSpec, InputSpec, ScrollAxes, ScrollEdges, ScrollSpec, Sticky, WindowDrag};
 
+/// Which macOS Option key acts as Alt while an [`El::ime_cursor`](crate::El::ime_cursor) caret
+/// holds the input method ([`El::ime_option_as_alt_mode`](crate::El::ime_option_as_alt_mode)).
+///
+/// Mirrors winit's macOS `OptionAsAlt` (`None`, `OnlyLeft`, `OnlyRight`, `Both`). Ignored off
+/// macOS.
+///
+/// ```
+/// use rune::{OptionAsAlt, el};
+///
+/// let caret = el().ime_cursor().ime_option_as_alt_mode(OptionAsAlt::Left);
+/// # let _ = caret;
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OptionAsAlt {
+    /// Neither Option key acts as Alt: both compose the keyboard layout's characters and reach
+    /// the input method as usual (the default).
+    #[default]
+    None,
+    /// Only the left Option key acts as Alt; the right Option key keeps composing the layout's
+    /// characters (such as `[` or `@` on a German keyboard).
+    Left,
+    /// Only the right Option key acts as Alt; the left Option key keeps composing the layout's
+    /// characters.
+    Right,
+    /// Both Option keys act as Alt (same as `El::ime_option_as_alt(true)`).
+    Both,
+}
+
+impl From<bool> for OptionAsAlt {
+    #[inline]
+    fn from(on: bool) -> Self {
+        if on { Self::Both } else { Self::None }
+    }
+}
+
 /// Element fields most elements leave at their defaults.
 #[derive(Clone)]
 pub(crate) struct ElCold {
     pub(crate) focus: Cold<FocusSpec>,
     pub(crate) looping: Option<Box<rune_motion::LoopSpec>>,
+    pub(crate) loop_times: Option<u32>,
     pub(crate) trace_name: Option<&'static str>,
     pub(crate) trace_namespace: Option<(&'static str, &'static str)>,
     /// A role outside `RoleTag`'s table, read when the tag is `RoleTag::CUSTOM`.
@@ -21,20 +57,30 @@ pub(crate) struct ElCold {
     pub(crate) label: Option<std::borrow::Cow<'static, str>>,
     pub(crate) live: Vec<crate::live::Bound>,
     pub(crate) above: Option<Anchor>,
+    pub(crate) above_boundary: Option<String>,
     pub(crate) motion: Option<Spring>,
+    pub(crate) frame_motion: Option<Box<Anim>>,
     pub(crate) opacity_motion: Option<Box<Anim>>,
     pub(crate) lead: Option<(Spring, Spring)>,
     /// `El::animated_changes`: an ancestor's `El::instant_changes` stops here.
     pub(crate) animated_changes: bool,
-    /// `El::ime_option_as_alt`.
-    pub(crate) option_as_alt: bool,
+    /// `El::ime_option_as_alt` / `El::ime_option_as_alt_mode`.
+    pub(crate) option_as_alt: OptionAsAlt,
+    /// `El::window_resize` edge, read when `ElFlags` holds the resize tag.
+    pub(crate) window_resize: Option<crate::ResizeEdge>,
     pub(crate) transition: Option<Box<Transition>>,
+    pub(crate) transition_motion: Option<Box<(Anim, Anim)>>,
+    /// `El::enter_in_instant`: play this element's entrance transition in a `Tx::instant` commit.
+    pub(crate) enter_in_instant: bool,
     pub(crate) matched: Option<Rc<str>>,
+    pub(crate) matched_motion: Option<Box<Anim>>,
     pub(crate) scroll: Option<ScrollSpec>,
     pub(crate) scroll_axes: ScrollAxes,
     /// `El::wheel_scrolls`: the viewport a wheel over this element scrolls, in place of what it
     /// starts on.
     pub(crate) wheel_scrolls: Option<Box<str>>,
+    /// `El::bind_path`: runs during flattening once this element's full tree path is known.
+    pub(crate) on_path: Option<Rc<dyn Fn(&str, &mut crate::el::PathBind)>>,
     pub(crate) sticky: Option<Box<Sticky>>,
     pub(crate) scroll_edges: ScrollEdges,
     pub(crate) growth: Option<Box<GrowthSpec>>,
@@ -43,8 +89,16 @@ pub(crate) struct ElCold {
     pub(crate) virtual_rows: Option<Rc<crate::el::virtual_rows::RowSource>>,
     /// [`El::virtual_rows_version`](crate::El::virtual_rows_version), hashed.
     pub(crate) virtual_rows_version: Option<u64>,
+    /// [`El::virtual_rows_append_only`](crate::El::virtual_rows_append_only).
+    pub(crate) virtual_rows_append_only: bool,
+    /// [`El::virtual_overscan`](crate::El::virtual_overscan), clamped `(overscan, edge)` in viewports.
+    pub(crate) virtual_overscan: Option<(f32, f32)>,
+    /// [`El::virtual_items`](crate::El::virtual_items): app-windowed keyed item source.
+    pub(crate) virtual_items: Option<Rc<dyn crate::el::items::VirtualItems>>,
     /// The memo this element was expanded from (`El::expand_memo`) to mount virtual rows.
     pub(crate) expanded_memo: Option<Rc<crate::memo::Built>>,
+    /// Per-list flattened-slice reuse tag for a `virtual_rows` list inside a kept `region`.
+    pub(crate) virtual_flat: VirtualFlat,
     pub(crate) glide: Option<crate::growth::FoldGlide>,
     pub(crate) input: Option<Box<InputSpec>>,
     pub(crate) time_scale: f32,
@@ -55,46 +109,67 @@ pub(crate) struct ElCold {
     pub(crate) help_side: Option<crate::Side>,
     /// `El::help_open`: the tooltip shows whatever the pointer does.
     pub(crate) help_open: bool,
-    pub(crate) material: Option<crate::SystemMaterial>,
+    pub(crate) material: Option<(crate::SystemMaterial, crate::MaterialParams)>,
     /// `El::aspect_fit`'s width over height; 0 when unset.
     pub(crate) aspect_fit: f32,
     /// Outside disc: logical ascent, descent and line height; resolved with this commit's scale.
     pub(crate) list_disc: Option<[f32; 3]>,
     /// `El::level` and `El::expanded`.
     pub(crate) a11y: A11y,
+    /// `El::data`: one value per type.
+    pub(crate) data: Vec<crate::el::data::ElData>,
+    /// `El::selection_enabled`: `Some(false)` turns off the selectable texts in this subtree,
+    /// `Some(true)` turns them back on under an ancestor's `false`; `None` inherits.
+    pub(crate) selection_enabled: Option<bool>,
     #[cfg(debug_assertions)]
     pub(crate) scroll_source: Option<&'static std::panic::Location<'static>>,
     #[cfg(debug_assertions)]
     pub(crate) virtual_source: Option<&'static std::panic::Location<'static>>,
+    #[cfg(debug_assertions)]
+    pub(crate) virtual_append_source: Option<&'static std::panic::Location<'static>>,
+    #[cfg(debug_assertions)]
+    pub(crate) virtual_items_source: Option<&'static std::panic::Location<'static>>,
 }
 
 impl Empty for ElCold {
     const EMPTY: &'static Self = &ElCold {
         focus: Cold::NONE,
         looping: None,
+        loop_times: None,
         trace_name: None,
         trace_namespace: None,
         role: "group",
         label: None,
         live: Vec::new(),
         above: None,
+        above_boundary: None,
         motion: None,
+        frame_motion: None,
         opacity_motion: None,
         lead: None,
         animated_changes: false,
-        option_as_alt: false,
+        option_as_alt: OptionAsAlt::None,
+        window_resize: None,
         transition: None,
+        transition_motion: None,
+        enter_in_instant: false,
         matched: None,
+        matched_motion: None,
         scroll: None,
         scroll_axes: ScrollAxes::Y,
         wheel_scrolls: None,
+        on_path: None,
         sticky: None,
-        scroll_edges: ScrollEdges { fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0, anchor: false },
+        scroll_edges: ScrollEdges { fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0, anchor: false, no_anchor: false },
         growth: None,
         virtual_estimate: None,
         virtual_rows: None,
         virtual_rows_version: None,
+        virtual_rows_append_only: false,
+        virtual_overscan: None,
+        virtual_items: None,
         expanded_memo: None,
+        virtual_flat: VirtualFlat::None,
         glide: None,
         input: None,
         time_scale: 1.0,
@@ -106,11 +181,28 @@ impl Empty for ElCold {
         aspect_fit: 0.0,
         list_disc: None,
         a11y: A11y::EMPTY,
+        data: Vec::new(),
+        selection_enabled: None,
         #[cfg(debug_assertions)]
         scroll_source: None,
         #[cfg(debug_assertions)]
         virtual_source: None,
+        #[cfg(debug_assertions)]
+        virtual_append_source: None,
+        #[cfg(debug_assertions)]
+        virtual_items_source: None,
     };
+}
+
+/// Per-list flattened-slice reuse state for a `virtual_rows` list inside a kept `region`.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum VirtualFlat {
+    #[default]
+    None,
+    /// Record this list's flattened node slice under its `RowSource::id`.
+    Record(std::num::NonZeroU64),
+    /// Reuse the flattened node slice recorded under its `RowSource::id`.
+    Reuse(std::num::NonZeroU64),
 }
 
 /// An element's booleans and small enums, one bit (or two) each.
@@ -172,12 +264,8 @@ impl ElFlags {
     }
 
     #[inline(always)]
-    pub(crate) fn window_drag(self) -> WindowDrag {
-        match (self.0 & Self::DRAG_MASK) >> Self::DRAG_SHIFT {
-            1 => WindowDrag::Drag,
-            2 => WindowDrag::NoDrag,
-            _ => WindowDrag::None,
-        }
+    pub(crate) fn window_drag_raw(self) -> u16 {
+        (self.0 & Self::DRAG_MASK) >> Self::DRAG_SHIFT
     }
 
     #[inline(always)]
@@ -186,6 +274,7 @@ impl ElFlags {
             WindowDrag::None => 0,
             WindowDrag::Drag => 1,
             WindowDrag::NoDrag => 2,
+            WindowDrag::Resize(_) => 3,
         };
         self.0 = (self.0 & !Self::DRAG_MASK) | (bits << Self::DRAG_SHIFT);
     }
@@ -241,6 +330,18 @@ impl crate::El {
                 self.role = RoleTag::CUSTOM;
                 self.cold_mut().role = role;
             }
+        }
+    }
+
+    /// What a press on this element does to its window (`window_drag`, `no_window_drag`,
+    /// `window_resize`), reading `cold` only when the resize tag is set.
+    #[inline(always)]
+    pub(crate) fn window_drag_mode(&self) -> WindowDrag {
+        match self.flags.window_drag_raw() {
+            1 => WindowDrag::Drag,
+            2 => WindowDrag::NoDrag,
+            3 => self.cold.window_resize.map_or(WindowDrag::None, WindowDrag::Resize),
+            _ => WindowDrag::None,
         }
     }
 

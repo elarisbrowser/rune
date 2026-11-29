@@ -13,20 +13,21 @@ impl<S: 'static> App<S> {
     pub fn headless_runtime(mut self, size: (f32, f32), env: Env) -> Runtime<S> {
         let playground = self.playground.take();
         let (chrome, titlebar, borderless) = (self.chrome, self.titlebar, self.window_options.borderless);
-        let (spec, state, _, runtime) = self.into_parts(None);
-        let mut rt = crate::tooling::runtime_for(&spec, state, size, env, std::sync::Arc::new(|| {}));
+        crate::credentials::note_headless_runtime();
+        let (spec, state, _, mut runtime) = self.into_parts(None);
+        runtime.respect_user_font_smoothing = false;
+        let mut rt = crate::tooling::runtime_for_configured(&spec, state, size, env, std::sync::Arc::new(|| {}), Some(runtime));
         if let Some(playground) = playground.filter(Playground::is_enabled) {
             rt.attach_playground(Live::new(playground, &spec, false));
         }
         rt.headless_chrome(chrome, titlebar, borderless);
-        rt.configure(runtime);
         rt
     }
 }
 
 impl<S: 'static> Runtime<S> {
     /// Opens the playground at `story` (its `"Group/Name"` path, its name, or its path's
-    /// [`slug`](crate::playground::slug)), on `variant` (by number from 1, or by name) if given,
+    /// [`slug`]), on `variant` (by number from 1, or by name) if given,
     /// as `--playground NAME --variant V` and [`Tx::open_playground_at`] do. Like a handler's
     /// [`Tx::open_playground`], it applies on a frame; this one takes
     /// two that advance no time, so on return the stage is made and the steps its `'r'`

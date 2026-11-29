@@ -4,8 +4,7 @@ use super::*;
 use crate::{Cx, El, Env};
 use std::time::Duration;
 
-/// The poll's timer. The runtime follows the real clock, so it is long enough that a stalled
-/// test machine never finds a timer due that the test didn't move the clock to.
+/// The poll's timer, driven on a deterministic `ManualClock`.
 const PERIOD: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
@@ -28,34 +27,42 @@ fn poll(s: &mut App, _: f64, tx: &mut Tx) -> bool {
     s.step || s.polls == s.change_at
 }
 
+/// Installs a deterministic manual clock while keeping `wall_start` set so `Runtime` takes the
+/// windowed frame path (skipping headless `timer_step` sub-stepping). Both `now_clock()` and
+/// `wall_clock()` read `ManualClock` ahead of `wall_start`, so real wall time never drifts.
+fn install_clock<S>(rt: &mut Runtime<S>) {
+    rt.wall_start = Some(crate::time::now());
+    rt.frame.set_test_clock(crate::ManualClock::new(60.0));
+}
+
 fn runtime(app: App) -> Runtime<App> {
     let mut rt = Runtime::new(app, view, (200.0, 50.0), Env::default());
     rt.poll = Some(poll);
-    rt.wall_start = Some(crate::time::now());
+    install_clock(&mut rt);
     rt.frame(0.0);
     rt.frame(crate::frame::clock::RESUME_STEP);
     assert!(!rt.animating);
     rt
 }
 
-/// Moves the wall clock `secs` on.
+/// Moves the manual test clock `secs` on.
 fn advance<S>(rt: &mut Runtime<S>, secs: f64) {
-    rt.wall_start = rt.wall_start.map(|t| t - Duration::from_secs_f64(secs));
+    let clock = rt.frame.test_clock_mut().expect("test clock installed");
+    clock.seek(clock.now() + secs);
 }
 
-/// Moves the wall clock to just past every armed timer: the setup frames each armed one a
-/// moment apart in real time, and the later ones would otherwise outlast the poll.
+/// Moves the manual test clock to just past every armed timer.
 fn reach_timer<S>(rt: &mut Runtime<S>) {
     let due = rt.frame.wake_deadlines().last().copied().expect("a timer is armed");
-    let now = rt.wall_start.unwrap().elapsed().as_secs_f64();
-    advance(rt, (due - now).max(0.0) + 1e-4);
+    let clock = rt.frame.test_clock_mut().expect("test clock installed");
+    clock.seek(clock.now().max(due + 1e-4));
 }
 
-/// Moves the wall clock to just past the earliest armed timer.
+/// Moves the manual test clock to just past the earliest armed timer.
 fn reach_next_timer<S>(rt: &mut Runtime<S>) {
     let due = rt.wake_deadline().expect("a timer is armed");
-    let now = rt.wall_start.unwrap().elapsed().as_secs_f64();
-    advance(rt, (due - now).max(0.0) + 1e-4);
+    let clock = rt.frame.test_clock_mut().expect("test clock installed");
+    clock.seek(clock.now().max(due + 1e-4));
 }
 
 /// As the window host's `new_events`: a resting window polls first, `shell` runs what that
@@ -258,7 +265,7 @@ fn a_resting_window_polls_an_open_playground_story_and_draws_only_on_change() {
     let mut rt = crate::App::new(spec)
         .playground(crate::Playground::new().enabled(true).story(story))
         .headless_runtime((800.0, 400.0), Env::default());
-    rt.wall_start = Some(crate::time::now());
+    install_clock(&mut rt);
     rt.frame(0.0);
     rt.open_playground("Repro/Clock", None);
     rt.frame(crate::frame::clock::RESUME_STEP);
@@ -308,7 +315,7 @@ fn a_resting_window_runs_playground_play_after_steps_and_queues_pressed_keys() {
     let mut rt = crate::App::new(spec)
         .playground(playground)
         .headless_runtime((800.0, 400.0), Env::default());
-    rt.wall_start = Some(crate::time::now());
+    install_clock(&mut rt);
     rt.frame(0.0);
     rt.open_playground("Repro/Steps", None);
     rt.frame(crate::frame::clock::RESUME_STEP);
@@ -343,7 +350,7 @@ fn an_earlier_app_timer_does_not_draw_before_a_play_after_step_is_due() {
     let mut rt = crate::App::new(spec)
         .playground(crate::Playground::new().enabled(true).story(story))
         .headless_runtime((800.0, 400.0), Env::default());
-    rt.wall_start = Some(crate::time::now());
+    install_clock(&mut rt);
     rt.frame(0.0);
     rt.open_playground("Repro/Delayed", None);
     rt.frame(crate::frame::clock::RESUME_STEP);
@@ -370,4 +377,222 @@ fn an_earlier_app_timer_does_not_draw_before_a_play_after_step_is_due() {
     rt.frame(crate::frame::clock::RESUME_STEP);
     assert_eq!(rt.playground_state::<StoryClock>().unwrap().steps, 1);
     assert_eq!(rt.stats.commits, commits + 1);
+}
+
+#[derive(Default)]
+struct HandlerClockApp {
+    polls: Vec<f64>,
+    focuses: Vec<(&'static str, f64)>,
+    update_clock: Option<f64>,
+    send_tab: bool,
+    handler_wake_at: Option<f64>,
+}
+
+fn handler_clock_view(_: &HandlerClockApp, _: &mut Cx<HandlerClockApp>) -> El {
+    let button = |key: &'static str| {
+        crate::el()
+            .key(key)
+            .role("button")
+            .label(key)
+            .focusable(true)
+            .size(60.0, 24.0)
+            .on_focus_change(move |s: &mut HandlerClockApp, focused, tx: &mut Tx| {
+                if focused {
+                    s.focuses.push((key, tx.clock()));
+                    if let Some(delay) = s.handler_wake_at.take() {
+                        tx.wake_at(tx.clock() + delay);
+                    }
+                }
+            })
+    };
+    crate::col().children([button("one"), button("two"), button("three")])
+}
+
+fn handler_clock_poll(s: &mut HandlerClockApp, now: f64, tx: &mut Tx) -> bool {
+    s.polls.push(now);
+    tx.wake_after(PERIOD);
+    if std::mem::take(&mut s.send_tab) {
+        tx.send_key(crate::KeyEvent { key: crate::Key::Tab, mods: crate::Mods::default() });
+        true
+    } else {
+        false
+    }
+}
+
+fn handler_clock_runtime() -> Runtime<HandlerClockApp> {
+    let mut rt = Runtime::new(HandlerClockApp::default(), handler_clock_view, (240.0, 120.0), Env::default());
+    rt.set_tab_visits_controls(true);
+    rt.poll = Some(handler_clock_poll);
+    install_clock(&mut rt);
+    rt.frame(0.0);
+    rt.frame(crate::frame::clock::RESUME_STEP);
+    assert!(!rt.animating && rt.rests());
+    rt
+}
+
+#[test]
+fn handlers_in_a_resting_timer_s_frame_see_the_poll_s_clock() {
+    let mut rt = handler_clock_runtime();
+    let polls_before = rt.state.polls.len();
+    rt.state.send_tab = true;
+    rt.state.handler_wake_at = Some(0.5);
+    assert!(host_wake(&mut rt, |_| true), "resting poll that sends Tab asks for a frame");
+    let polled = *rt.state.polls.last().unwrap();
+    assert_eq!(rt.state.polls.len(), polls_before + 1);
+
+    // The frame arrives a fraction of a millisecond (4 ms here) after the resting poll.
+    advance(&mut rt, 0.004);
+    rt.frame(crate::frame::clock::RESUME_STEP);
+    // Zero initial re-poll before handlers, plus one same-frame follow-up poll at `polled`
+    // after the non-live_only focus handler ran.
+    assert_eq!(rt.state.polls[polls_before..], [polled, polled], "resting frame keeps the poll's clock on follow-up poll");
+    assert!(rt.clock > polled, "the runtime clock advanced to the frame's wall time");
+    assert_eq!(
+        rt.state.focuses,
+        [("one", polled)],
+        "handlers in the frame standing for a resting poll must see that poll's clock",
+    );
+    // A handler calling `tx.wake_at(tx.clock() + 0.5)` still schedules a deadline >= due.
+    let expected_due = polled + 0.5;
+    let next_due = rt.wake_deadline().expect("handler wake_at is armed");
+    assert!(next_due >= expected_due, "scheduled deadline {next_due} must reach requested {expected_due}");
+
+    // On an ordinary frame, initial poll + post-handler follow-up poll both use the frame's clock.
+    let polls_before_ordinary = rt.state.polls.len();
+    rt.key(crate::KeyEvent { key: crate::Key::Tab, mods: crate::Mods::default() });
+    advance(&mut rt, 0.01);
+    rt.frame(crate::frame::clock::RESUME_STEP);
+    let ordinary_poll = *rt.state.polls.last().unwrap();
+    assert_eq!(rt.state.polls[polls_before_ordinary..], [ordinary_poll, ordinary_poll]);
+    assert_eq!(
+        rt.state.focuses.last().copied(),
+        Some(("two", ordinary_poll)),
+        "ordinary frame handlers see that frame's poll clock",
+    );
+}
+
+#[test]
+fn an_update_after_resting_wake_cancels_the_timer_frame_so_clock_never_goes_backwards() {
+    let mut rt = handler_clock_runtime();
+    let polls_before = rt.state.polls.len();
+    rt.state.send_tab = true;
+    assert!(host_wake(&mut rt, |_| true));
+    let polled = *rt.state.polls.last().unwrap();
+
+    // An update runs between resting_wake_frame(true) and its frame at a later wall clock.
+    advance(&mut rt, 0.004);
+    rt.update(|s, tx| {
+        s.update_clock = Some(tx.clock());
+    });
+    let update_clock = rt.state.update_clock.unwrap();
+    assert!(update_clock > polled);
+
+    // The frame must run a fresh poll instead of running handlers at the older `polled` clock
+    // (plus the post-handler follow-up poll at that same fresh clock).
+    advance(&mut rt, 0.002);
+    rt.frame(crate::frame::clock::RESUME_STEP);
+    let frame_poll = *rt.state.polls.last().unwrap();
+    assert_eq!(rt.state.polls[polls_before..], [polled, frame_poll, frame_poll], "an intervening update requires a fresh poll");
+    assert!(frame_poll >= update_clock, "frame poll clock {frame_poll} must not go backwards past {update_clock}");
+    assert_eq!(rt.state.focuses, [("one", frame_poll)]);
+    // The resting poll's own timer was scheduled from `polled` when the timer frame was cancelled.
+    assert!(rt.wake_deadline().is_some_and(|d| d >= polled + PERIOD.as_secs_f64() - 1e-6));
+}
+
+#[test]
+fn playground_play_press_in_a_resting_timer_s_frame_sees_the_poll_s_clock() {
+    type Scene = (&'static str, fn(&mut HandlerClockApp));
+    static SCENES: &[Scene] = &[("Repro/Clock", |_| {})];
+    let mut spec = crate::AppSpec::new("play_clock", (800.0, 400.0), HandlerClockApp::default, handler_clock_view);
+    spec.scenes = SCENES;
+    let playground = crate::Playground::new()
+        .enabled(true)
+        .trigger("Repro/Clock", 'r', "Press Tab", |_, play| {
+            play.focus("one", true);
+            play.after(5.0, |s: &mut HandlerClockApp, play| {
+                s.polls.push(play.clock());
+                play.press(crate::Key::Tab);
+            });
+        });
+    let mut rt = crate::App::new(spec)
+        .tab_visits_controls(true)
+        .playground(playground)
+        .headless_runtime((800.0, 400.0), Env::default());
+    install_clock(&mut rt);
+    rt.frame(0.0);
+    rt.open_playground("Repro/Clock", None);
+    rt.frame(crate::frame::clock::RESUME_STEP);
+    assert!(!rt.animating && rt.rests());
+
+    assert!(host_wake(&mut rt, |_| true), "due Play::after step asks for a frame");
+    let polled = *rt.playground_state::<HandlerClockApp>().unwrap().polls.last().unwrap();
+    advance(&mut rt, 0.004);
+    rt.frame(crate::frame::clock::RESUME_STEP);
+    assert!(rt.clock > polled);
+    assert_eq!(
+        rt.playground_state::<HandlerClockApp>().unwrap().focuses.last().copied(),
+        Some(("two", polled)),
+        "handlers triggered by Play::press on a resting wake must see the resting poll's clock",
+    );
+}
+
+#[test]
+fn resting_wake_with_queued_input_refuses_to_rest_until_delivered() {
+    // Even when poll returns false, a key sent with Tx::send_key marks input waiting
+    // and keeps the runtime out of rest until a frame delivers it.
+    let mut rt = handler_clock_runtime();
+    rt.poll = Some(|s, now, tx| {
+        s.polls.push(now);
+        tx.wake_after(PERIOD);
+        if std::mem::take(&mut s.send_tab) {
+            tx.send_key(crate::KeyEvent { key: crate::Key::Tab, mods: crate::Mods::default() });
+        }
+        false
+    });
+    rt.state.send_tab = true;
+    reach_timer(&mut rt);
+    assert_eq!(rt.resting_wake(), Some(true), "a poll returning false that sends a key still asks for a frame");
+    rt.resting_wake_frame(true);
+    assert!(rt.has_input_waiting(), "queued Tab must report has_input_waiting");
+    assert!(rt.has_pending_input(), "queued Tab must report has_pending_input");
+    assert!(rt.stale(), "queued Tab must keep runtime stale");
+    assert!(!rt.rests(), "runtime must not rest while user input is queued");
+    assert_eq!(rt.resting_wake(), None, "a second wake while input is queued must draw, not poll alone");
+
+    rt.frame(crate::frame::clock::RESUME_STEP);
+    assert_eq!(rt.state.focuses.len(), 1, "frame delivered the queued Tab");
+    assert!(!rt.has_input_waiting(), "input queue drains once delivered");
+    assert!(rt.rests(), "runtime rests again after input is delivered");
+
+    // Same invariant for Playground Play::press on a resting wake.
+    type Scene = (&'static str, fn(&mut HandlerClockApp));
+    static SCENES: &[Scene] = &[("Repro/Guard", |_| {})];
+    let mut spec = crate::AppSpec::new("play_guard", (800.0, 400.0), HandlerClockApp::default, handler_clock_view);
+    spec.scenes = SCENES;
+    let playground = crate::Playground::new()
+        .enabled(true)
+        .trigger("Repro/Guard", 'r', "Press Tab", |_, play| {
+            play.focus("one", true);
+            play.after(5.0, |_: &mut HandlerClockApp, play| {
+                play.press(crate::Key::Tab);
+            });
+        });
+    let mut pg = crate::App::new(spec)
+        .tab_visits_controls(true)
+        .playground(playground)
+        .headless_runtime((800.0, 400.0), Env::default());
+    install_clock(&mut pg);
+    pg.frame(0.0);
+    pg.open_playground("Repro/Guard", None);
+    pg.frame(crate::frame::clock::RESUME_STEP);
+    assert!(pg.rests());
+
+    reach_timer(&mut pg);
+    assert_eq!(pg.resting_wake(), Some(true), "Play::press on a resting wake asks for a frame");
+    pg.resting_wake_frame(true);
+    assert!(pg.has_input_waiting(), "Play::press must report has_input_waiting");
+    assert!(!pg.rests(), "runtime must not rest while Play::press input is queued");
+    pg.frame(crate::frame::clock::RESUME_STEP);
+    assert!(!pg.has_input_waiting());
+    assert_eq!(pg.playground_state::<HandlerClockApp>().unwrap().focuses.last().map(|(k, _)| *k), Some("two"));
 }
