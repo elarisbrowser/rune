@@ -1317,6 +1317,7 @@ impl OverlayCore {
             // AppKit animates the popover in with what the view holds, so draw it first.
             self.warm_frame(app);
         }
+        #[cfg(target_os = "macos")]
         if let Some(panel) = &self.panel {
             panel.show(fade);
             return;
