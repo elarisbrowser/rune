@@ -267,8 +267,7 @@ impl Layer {
     }
 }
 
-/// Unmaps `layer`'s surface: destroying the subsurface takes its role away, so another window may
-/// take it.
+/// Unmaps `layer`'s surface and takes its role away, so another window may take it.
 fn remove(layer: &Layer) {
     if let Some(backdrop) = &layer.backdrop {
         backdrop.viewport.destroy();
@@ -276,6 +275,11 @@ fn remove(layer: &Layer) {
         backdrop.surface.destroy();
         backdrop.buffer.destroy();
     }
+    // Hyprland keeps drawing a surface whose subsurface is destroyed while it still holds a
+    // buffer, so the surface drops its buffer first. Desynchronized, the commit lands at once.
+    layer.subsurface.set_desync();
+    layer.child.attach(None, 0, 0);
+    layer.child.commit();
     layer.subsurface.destroy();
     unclaim(layer.surface.as_ptr() as usize);
 }
