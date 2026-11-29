@@ -321,6 +321,7 @@ impl Importer {
 pub struct WaylandSurface {
     surface: std::ptr::NonNull<std::ffi::c_void>,
     _keep: Arc<dyn std::any::Any + Send + Sync>,
+    resized: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 // SAFETY: a `wl_surface` proxy may be used from any thread (libwayland locks the display), and
@@ -337,7 +338,23 @@ impl WaylandSurface {
     /// surface, and stays live for as long as `keep` does.
     #[allow(unsafe_code)]
     pub unsafe fn new(surface: std::ptr::NonNull<std::ffi::c_void>, keep: Arc<dyn std::any::Any + Send + Sync>) -> Self {
-        Self { surface, _keep: keep }
+        Self { surface, _keep: keep, resized: None }
+    }
+
+    /// Calls `f` when the window sizes the surface to a new place, before it commits the size.
+    /// Some compositors (Hyprland) apply a viewport's size only together with a buffer, so `f`
+    /// attaches the newest buffer again, without committing it, for the size to take effect
+    /// without waiting for the next frame.
+    pub fn on_resize(mut self, f: impl Fn() + Send + Sync + 'static) -> Self {
+        self.resized = Some(Arc::new(f));
+        self
+    }
+
+    /// Runs the `on_resize` hook.
+    pub fn resized(&self) {
+        if let Some(f) = &self.resized {
+            f();
+        }
     }
 
     /// The `wl_surface` proxy.

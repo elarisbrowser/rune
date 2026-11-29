@@ -8,7 +8,8 @@
 //!
 //! The surface is also sized to its place, through a `wp_viewport` of Rune's, so a buffer drawn
 //! for an older size stretches to fill the hole instead of leaving part of it see-through. The
-//! app must not make a viewport of its own for the surface. The size is surface state, so while
+//! app must not make a viewport of its own for the surface, and attaches its newest buffer again
+//! when asked (`WaylandSurface::on_resize`), for compositors that size a surface only on a buffer. The size is surface state, so while
 //! the place changes the subsurface is synchronized: the new size waits in the surface's cache
 //! and the window's commit applies it together with the position and the hole. The frame after
 //! the place settles desynchronizes it again.
@@ -209,6 +210,7 @@ impl Layer {
         }
         if size != self.size {
             self.viewport.set_destination(size.0, size.1);
+            self.surface.resized();
             // Cached until the window's commit, which carries the matching hole.
             self.child.commit();
             self.size = size;
