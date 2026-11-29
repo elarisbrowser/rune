@@ -111,7 +111,7 @@ fn occlude_view(s: &OccludeState, _: &mut Cx<OccludeState>) -> El {
 #[test]
 fn sticky_header_stays_opaque_and_occludes_scrolled_rows_under_edge_fade_and_memo() {
     let scale = 2.0;
-    let gpu = Gpu::headless();
+    let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let size = ((200.0 * scale) as u32, (200.0 * scale) as u32);
     let mut render_pixels = |memoized: bool| -> Vec<u8> {
@@ -259,7 +259,7 @@ fn three_columns(s: &ThreeColumns, _: &mut Cx<ThreeColumns>) -> El {
 
 #[test]
 fn sticky_three_column_repro_orders_rows_before_opaque_or_translucent_headers() {
-    let gpu = Gpu::headless();
+    let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut differences = Vec::new();
     for alpha in [1.0, 0.5] {
@@ -319,7 +319,7 @@ fn fade_edges(s: &FadeEdges, _: &mut Cx<FadeEdges>) -> El {
 
 #[test]
 fn sticky_fade_exemption_is_continuous_on_each_axis_and_preserves_explicit_clips() {
-    let gpu = Gpu::headless();
+    let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     for edge in 0..3 {
         for fade in [0.0, 16.0] {
@@ -336,7 +336,7 @@ fn sticky_fade_exemption_is_continuous_on_each_axis_and_preserves_explicit_clips
                     rt.frame(0.0);
                     let header = find(&rt, "header");
                     if fade > 0.0 && !explicit {
-                        let fill = rt.instances.iter().find(|p| p.fill[0] == 1.0 && p.fill[1] == 0.0).unwrap();
+                        let fill = rt.instances.iter().find(|p| p.fill[0] > 0.99 && p.fill[1] == 0.0).unwrap();
                         let widths = rune::render::unpack_fade(fill.fade).0;
                         let (sticking, opposite) = match edge { 0 => (1, 3), 1 => (3, 1), _ => (0, 2) };
                         assert_eq!(widths[sticking], 0.0);
@@ -369,6 +369,7 @@ fn sticky_scroll_fade_preserves_an_intervening_explicit_clip() {
                 .child(el().w_full().h(600.0)))
     }
     let mut rt = Runtime::new((), view, (200.0, 200.0), Env::default());
+    rt.set_srgb_blend(false);
     rt.frame(0.0);
     rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 100.0));
     rt.frame(0.0);
@@ -390,6 +391,7 @@ fn sticky_header_taller_than_a_new_growth_row_keeps_its_natural_size() {
             .child(stack.child(el().key("tail").w_full().h(400.0)))
     }
     let mut rt = Runtime::new(false, view, (200.0, 200.0), Env::default());
+    rt.set_srgb_blend(false);
     rt.frame(0.0);
     rt.update(|s, tx| { *s = true; tx.scroll_to_instant("scroll", 0.0, 200.0); });
     rt.frame(1.0 / 120.0);

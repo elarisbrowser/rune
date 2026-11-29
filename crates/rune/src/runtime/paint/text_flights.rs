@@ -55,7 +55,7 @@ impl state::PaintState {
             f.clip = if reduced { actual_clip } else { clip };
             f.source_alpha = source_alpha;
             f.target_alpha = target_alpha;
-            let final_fade = n.parent.and_then(|p| self.inh_scratch.get(p)).map_or([0.0; 4], |h| h.fade.map(|v| v / s));
+            let final_fade = n.parent.and_then(|p| self.inh_scratch.get(p)).map_or([0.0; 4], |h| self.inh_cold_of(h).fade.map(|v| v / s));
             let fade = [0.0; 4];
             if source_alpha > 0.0 {
                 let source_rect = if reduced { f.source } else { current };
@@ -67,7 +67,11 @@ impl state::PaintState {
             self.glyph_scratch.clear();
             text.set_glyph_inks(spec.color, &[]);
             text.set_emit(text.moving_emit());
-            text.glyphs_for_layout(layout, s, [origin[0] * s, origin[1] * s], false, &mut self.glyph_scratch);
+            if let Some(tab) = n.cold.get().and_then(|c| c.tabular_layout.as_deref()) {
+                text.glyphs_for_tabular(tab, [origin[0] * s, origin[1] * s], 1.0, false, f32::NEG_INFINITY..f32::INFINITY, &mut self.glyph_scratch);
+            } else {
+                text.glyphs_for_layout(layout, s, [origin[0] * s, origin[1] * s], false, &mut self.glyph_scratch);
+            }
             text.set_emit(crate::text::outline::Emit::Atlas);
             for q in &self.glyph_scratch {
                 let Some(q) = glyph_or_image(q, text, images, premul(spec.color, 1.0, srgb), NO_CLIP, [0.0; 4]) else { continue };

@@ -60,6 +60,22 @@ impl Drop for Spot {
     }
 }
 
+/// Hides or shows the window's standard traffic-light buttons (`Titlebar::controls`).
+/// When hiding, drops any stored placement spot so the `-layout` hook stops repositioning them.
+pub(crate) fn set_hidden(window: &Window, hidden: bool) {
+    let Some(win) = ns_window(window) else { return };
+    if hidden {
+        SPOTS.with(|s| s.borrow_mut().remove(&(Retained::as_ptr(&win) as usize)));
+    } else if win.styleMask().contains(NSWindowStyleMask::FullScreen) {
+        return;
+    }
+    for button in [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton] {
+        if let Some(view) = win.standardWindowButton(button) {
+            view.setHidden(hidden);
+        }
+    }
+}
+
 /// Electron's `trafficLightPosition`: the titlebar container grows to the buttons' height
 /// plus twice `y`, and the buttons sit `x, y` from the top-left at AppKit's own pitch.
 pub(crate) fn place(window: &Window, (x, y): (f32, f32)) {
@@ -158,12 +174,10 @@ unsafe fn hold_object(object: &AnyObject) {
             let original = Arc::new(AtomicUsize::new(method_getImplementation(method) as usize));
             let call = original.clone();
             let block = block2::RcBlock::new(move |this: *mut AnyObject| {
-                // SAFETY: `call` holds the original `-(void)layout` IMP replaced on `class`.
-                unsafe {
-                    let imp: unsafe extern "C" fn(*mut AnyObject, Sel) = std::mem::transmute(call.load(Ordering::Acquire));
-                    imp(this, sel!(layout));
-                    after_layout(this);
-                }
+                // `call` holds the original `-(void)layout` IMP replaced on `class`.
+                let imp: unsafe extern "C" fn(*mut AnyObject, Sel) = std::mem::transmute(call.load(Ordering::Acquire));
+                imp(this, sel!(layout));
+                after_layout(this);
             });
             let imp = imp_implementationWithBlock(block2::RcBlock::as_ptr(&block).cast());
             if imp.is_null() {
@@ -175,12 +189,10 @@ unsafe fn hold_object(object: &AnyObject) {
         } else if let Some(parent) = parent {
             let types = method_getTypeEncoding(method);
             let block = block2::RcBlock::new(move |this: *mut AnyObject| {
-                // SAFETY: `this` is a live instance of `class` and `parent` implements `-layout`.
-                unsafe {
-                    if !this.is_null() {
-                        let _: () = msg_send![super(&*this, parent), layout];
-                        after_layout(this);
-                    }
+                // `this` is a live instance of `class` and `parent` implements `-layout`.
+                if !this.is_null() {
+                    let _: () = msg_send![super(&*this, parent), layout];
+                    after_layout(this);
                 }
             });
             let imp = imp_implementationWithBlock(block2::RcBlock::as_ptr(&block).cast());

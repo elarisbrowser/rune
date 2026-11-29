@@ -20,6 +20,32 @@ pub(crate) use windows::{sync, take_clauses, take_select};
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn take_direct_commit(_window: &winit::window::Window) -> Option<String> { None }
 
+/// macOS device-dependent modifier masks from IOKit's `IOLLEvent.h` (`NX_DEVICELALTKEYMASK` and
+/// `NX_DEVICERALTKEYMASK`), matching winit's `lalt_pressed` / `ralt_pressed`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) const NX_DEVICELALTKEYMASK: usize = 0x0000_0020;
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) const NX_DEVICERALTKEYMASK: usize = 0x0000_0040;
+
+/// Whether the active macOS `OptionAsAlt` mode treats the pressed Option key(s) in `flags_bits`
+/// (from `NSEvent::modifierFlags().bits()`) as Alt rather than layout-composed text.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn option_as_alt_matches(
+    mode: crate::OptionAsAlt,
+    alt_pressed: bool,
+    flags_bits: usize,
+) -> bool {
+    if !alt_pressed {
+        return false;
+    }
+    match mode {
+        crate::OptionAsAlt::None => false,
+        crate::OptionAsAlt::Left => flags_bits & NX_DEVICELALTKEYMASK != 0,
+        crate::OptionAsAlt::Right => flags_bits & NX_DEVICERALTKEYMASK != 0,
+        crate::OptionAsAlt::Both => true,
+    }
+}
+
 /// Key-down context captured while macOS `WinitView::keyDown:` runs `interpretKeyEvents:`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
@@ -141,6 +167,14 @@ pub(crate) fn cancel(window: &winit::window::Window) {
     // returns it or nil, and `discardMarkedText` takes no arguments.
     unsafe {
         let view = h.ns_view.as_ptr().cast::<objc2::runtime::AnyObject>();
+        // Nothing is marked in a view no input method is composing in. Asking the input context
+        // to drop it anyway starts AppKit's text input services for a window of the app in
+        // front: about 15,000 µs, in a new window's first frame.
+        let responds: objc2::runtime::Bool = objc2::msg_send![view, respondsToSelector: objc2::sel!(hasMarkedText)];
+        if responds.as_bool() {
+            let marked: objc2::runtime::Bool = objc2::msg_send![view, hasMarkedText];
+            if !marked.as_bool() { return; }
+        }
         let context: *mut objc2::runtime::AnyObject = objc2::msg_send![view, inputContext];
         if !context.is_null() {
             let () = objc2::msg_send![context, discardMarkedText];
@@ -152,6 +186,29 @@ pub(crate) fn cancel(window: &winit::window::Window) {
 /// web's text field does when it blurs.
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub(crate) fn cancel(_window: &winit::window::Window) {}
+
+/// Whether a Windows primary language ID (`PRIMARYLANGID(LOWORD(hkl))`) belongs to a
+/// right-to-left keyboard layout, matching Chrome's `IsRTLPrimaryLangID`
+/// (`ui/base/ime/win/input_method_win_base.cc`).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn is_rtl_primary_lang_id(lang: u16) -> bool {
+    const LANG_ARABIC: u16 = 0x01;
+    const LANG_HEBREW: u16 = 0x0d;
+    const LANG_URDU: u16 = 0x20;
+    const LANG_PERSIAN: u16 = 0x29;
+    const LANG_SYRIAC: u16 = 0x5a;
+    const LANG_UIGHUR: u16 = 0x80;
+    matches!(lang, LANG_ARABIC | LANG_HEBREW | LANG_URDU | LANG_PERSIAN | LANG_SYRIAC | LANG_UIGHUR)
+}
+
+/// Whether the system has a right-to-left keyboard layout installed (Windows only, matching
+/// Chrome's `IsRTLKeyboardLayoutInstalled`). Always false on other platforms.
+pub(crate) fn has_rtl_keyboard_layout() -> bool {
+    #[cfg(target_os = "windows")]
+    { windows::has_rtl_keyboard_layout() }
+    #[cfg(not(target_os = "windows"))]
+    { false }
+}
 
 #[cfg(test)]
 #[path = "ime_tests.rs"]

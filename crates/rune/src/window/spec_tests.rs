@@ -160,12 +160,16 @@ fn forwarded_window_spec_builders_and_map_app_configure_the_inner_app() {
     let window = WindowSpec::new("secondary", spec)
         .srgb_blend(false)
         .font_smoothing(crate::FontSmoothing::Off)
+        .wheel_glide(false)
+        .wheel_line(60.0)
+        .max_native_materials(8)
         .fit_content_height()
         .float_on_open()
         .inactive()
         .maximized(true)
         .full_screen(true)
         .modifier_keys()
+        .media_keys()
         .tab_visits_controls(true)
         .release_gpu_when_closed()
         .on_focus(|_, _, _| {})
@@ -173,32 +177,724 @@ fn forwarded_window_spec_builders_and_map_app_configure_the_inner_app() {
         .on_visibility(|_, _, _| {})
         .on_rest(|_, _| false)
         .on_ime(|_, _, _| false)
+        .on_field_menu(|_, _, _| {})
+        .on_popup_menu(|_, _, _| {})
+        .on_close_request(|_, _| crate::CloseResponse::Close)
+        .on_quit_request(|_, _| crate::QuitResponse::Quit)
         .on_close(|_, _| {})
-        .on_close_request(|_, _| false)
         .on_quit(|_, _| {})
         .turn_scope(|_| {}, |_| {})
         .on_reopen(|_, _, _| false)
         .on_open_url(|_, _, _| {})
+        .on_open_files(|_, _, _| {})
         .on_window(|_| {})
         .on_ready(|_| {})
+        .on_display_close(|| {})
         .on_frame_encoded(|_| {})
+        .on_frame_presented(|_| {})
         .on_frame_drawn(|_| {})
+        .on_frame_stage(|_| {})
+        .on_window_key(|_| {})
+        .on_window_focus(|_| {})
         .compositor(DummyCompositor)
         .dev_stats(stats)
         .map_app(|app| app.keep_running());
     assert!(!window.app.runtime.srgb_blend);
     assert_eq!(window.app.runtime.font_smoothing, crate::FontSmoothing::Off);
-    assert!(window.app.runtime.modifier_keys && window.app.runtime.tab_visits_controls);
+    assert!(!window.app.runtime.wheel_glide);
+    assert_eq!(window.app.runtime.wheel_line, Some(60.0));
+    assert_eq!(window.app.runtime.max_native_materials, 8);
+    assert!(window.app.runtime.modifier_keys && window.app.runtime.media_keys && window.app.runtime.tab_visits_controls);
     assert!(window.app.runtime.on_focus.is_some() && window.app.runtime.on_mods.is_some());
-    assert!(window.app.runtime.on_visibility.is_some() && window.app.runtime.on_ime.is_some());
+    assert!(window.app.runtime.on_visibility.is_some() && window.app.runtime.on_ime.is_some() && window.app.runtime.on_field_menu.is_some() && window.app.runtime.on_popup_menu.is_some());
     assert_eq!(window.app.runtime.dev_stats.map(|f| f()).as_deref(), Some("stats"));
     assert!(window.app.fit_content_height && window.app.float_on_open && window.app.open_inactive);
     assert!(window.app.open_as.maximizes() && window.app.open_as.full_screens());
     assert!(window.app.release_gpu && window.app.keep_running);
-    assert!(window.app.on_rest.is_some() && window.app.on_close.is_some() && window.app.on_quit.is_some());
-    assert!(window.app.on_close_request.is_some());
-    assert!(window.app.turn_scope.is_some() && window.app.on_reopen.is_some() && window.app.on_open_url.is_some());
-    assert!(window.app.on_window.is_some() && window.app.on_ready.is_some());
-    assert!(window.app.on_frame_encoded.is_some() && window.app.on_frame_drawn.is_some());
+    assert!(window.app.on_rest.is_some() && window.app.on_close_request.is_some() && window.app.on_quit_request.is_some() && window.app.on_close.is_some() && window.app.on_quit.is_some());
+    assert!(window.app.turn_scope.is_some() && window.app.on_reopen.is_some() && window.app.on_open_url.is_some() && window.app.on_open_files.is_some());
+    assert!(window.app.on_window.is_some() && window.app.on_ready.is_some() && window.app.on_display_close.is_some());
+    assert!(window.app.on_frame_encoded.is_some() && window.app.on_frame_presented.is_some() && window.app.on_frame_drawn.is_some());
+    assert!(window.app.observability.on_frame_stage.is_some() && window.app.observability.on_window_key.is_some() && window.app.observability.on_window_focus.is_some());
     assert!(window.app.compositor.is_some());
+
+    let clamped = WindowSpec::new("clamped", AppSpec::new("clamped", (100.0, 100.0), || (), |_, _| crate::el()))
+        .max_native_materials(usize::MAX);
+    assert_eq!(clamped.app.runtime.max_native_materials, 64);
+    let zero = WindowSpec::new("zero", AppSpec::new("zero", (100.0, 100.0), || (), |_, _| crate::el()))
+        .max_native_materials(0);
+    assert_eq!(zero.app.runtime.max_native_materials, 0);
+    let overlay = crate::OverlaySpec::new("notes", (300.0, 400.0), |_: &(), _| crate::el())
+        .options(crate::OverlayOptions::default())
+        .max_native_materials(10);
+    assert_eq!(overlay.runtime.max_native_materials, 10);
+    let overlay_clamped = crate::OverlaySpec::new("notes-max", (300.0, 400.0), |_: &(), _| crate::el())
+        .options(crate::OverlayOptions::default())
+        .max_native_materials(usize::MAX);
+    assert_eq!(overlay_clamped.runtime.max_native_materials, 64);
+}
+
+#[test]
+fn app_window_spec_and_overlay_reveal_fps_default_and_normalize() {
+    let spec = || AppSpec::new("chat", (640.0, 480.0), || (), |_, _| crate::el());
+    assert_eq!(App::new(spec()).runtime.reveal_fps, 0.0);
+    assert_eq!(WindowSpec::new("chat", spec()).app.runtime.reveal_fps, 0.0);
+
+    let app = App::new(spec()).reveal_fps(30.0);
+    assert_eq!(app.runtime.reveal_fps, 30.0);
+    assert_eq!(WindowSpec::from_app("chat", app).app.runtime.reveal_fps, 30.0);
+
+    assert_eq!(WindowSpec::new("chat", spec()).reveal_fps(40.0).app.runtime.reveal_fps, 40.0);
+    assert_eq!(WindowSpec::new("chat", spec()).reveal_fps(0.25).app.runtime.reveal_fps, 1.0);
+    for raw in [0.0, -0.0, -30.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(WindowSpec::new("chat", spec()).reveal_fps(raw).app.runtime.reveal_fps, 0.0);
+    }
+
+    let overlay = crate::OverlaySpec::new("stream", (320.0, 200.0), |_: &(), _| crate::el())
+        .options(crate::OverlayOptions::default())
+        .reveal_fps(30.0);
+    assert_eq!(overlay.runtime.reveal_fps, 30.0);
+    let overlay_clamped = crate::OverlaySpec::new("stream-low", (320.0, 200.0), |_: &(), _| crate::el())
+        .options(crate::OverlayOptions::default())
+        .reveal_fps(0.5);
+    assert_eq!(overlay_clamped.runtime.reveal_fps, 1.0);
+}
+
+#[test]
+fn display_work_area_falls_back_to_full_bounds_for_headless_displays() {
+    let primary = Display {
+        id: None,
+        name: Some("headless".into()),
+        position: (0, 0),
+        size: (1920, 1080),
+        scale: 1.0,
+        primary: true,
+    };
+    assert_eq!(primary.work_area(), ((0, 0), (1920, 1080)));
+
+    let secondary = Display {
+        id: None,
+        name: None,
+        position: (-1920, -240),
+        size: (2560, 1440),
+        scale: 1.5,
+        primary: false,
+    };
+    assert_eq!(secondary.work_area(), ((-1920, -240), (2560, 1440)));
+
+    let empty = Display {
+        id: None,
+        name: None,
+        position: (0, 0),
+        size: (0, 0),
+        scale: 1.0,
+        primary: false,
+    };
+    assert_eq!(empty.work_area(), ((0, 0), (0, 0)));
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn win32_rect_to_work_area_handles_all_four_edges_negative_origins_and_clamping() {
+    use crate::platform::win32::rect_to_work_area;
+    assert_eq!(rect_to_work_area(0, 0, 1920, 1032), ((0, 0), (1920, 1032)));
+    assert_eq!(rect_to_work_area(0, 48, 1920, 1080), ((0, 48), (1920, 1032)));
+    assert_eq!(rect_to_work_area(64, 0, 1920, 1080), ((64, 0), (1856, 1080)));
+    assert_eq!(rect_to_work_area(0, 0, 1856, 1080), ((0, 0), (1856, 1080)));
+    assert_eq!(rect_to_work_area(-1856, -200, 0, 832), ((-1856, -200), (1856, 1032)));
+    assert_eq!(rect_to_work_area(100, 200, 50, 150), ((100, 200), (0, 0)));
+    assert_eq!(rect_to_work_area(i32::MIN, i32::MIN, i32::MAX, i32::MAX), ((i32::MIN, i32::MIN), (u32::MAX, u32::MAX)));
+}
+
+#[test]
+fn windows_window_options_defaults_and_builders() {
+    let defaults = WindowsWindowOptions::default();
+    assert_eq!(defaults.exclude_from_capture, None);
+    assert!(!defaults.no_activate);
+    assert!(!defaults.tool_window);
+    assert_eq!(defaults.undecorated_shadow, None);
+
+    let configured = WindowsWindowOptions::default()
+        .exclude_from_capture(true)
+        .no_activate(true)
+        .tool_window(true)
+        .undecorated_shadow(true);
+    assert_eq!(configured.exclude_from_capture, Some(true));
+    assert!(configured.no_activate);
+    assert!(configured.tool_window);
+    assert_eq!(configured.undecorated_shadow, Some(true));
+
+    let cleared = configured
+        .exclude_from_capture(false)
+        .no_activate(false)
+        .tool_window(false)
+        .undecorated_shadow(false);
+    assert_eq!(cleared.exclude_from_capture, Some(false));
+    assert!(!cleared.no_activate);
+    assert!(!cleared.tool_window);
+    assert_eq!(cleared.undecorated_shadow, Some(false));
+}
+
+#[test]
+fn configured_options_chains_windows_and_macos_without_clobbering() {
+    let from_windows = WindowOptions { borderless: true, ..Default::default() }
+        .windows(WindowsWindowOptions::default().undecorated_shadow(true).tool_window(true))
+        .macos(|mac| mac.shadow(false).exclude_from_capture(true));
+    assert!(from_windows.options.borderless);
+    assert_eq!(from_windows.windows.undecorated_shadow, Some(true));
+    assert!(from_windows.windows.tool_window && !from_windows.windows.no_activate);
+    assert_eq!(from_windows.native.shadow, Some(false));
+    assert_eq!(from_windows.native.exclude_from_capture, Some(true));
+
+    let from_launcher = WindowOptions::launcher_panel()
+        .windows(|win| win.no_activate(true).exclude_from_capture(true));
+    assert!(from_launcher.native.launcher && from_launcher.native.nonactivating_panel);
+    assert!(from_launcher.windows.no_activate);
+    assert_eq!(from_launcher.windows.exclude_from_capture, Some(true));
+
+    let plain: ConfiguredWindowOptions = WindowOptions::default().into();
+    assert_eq!(plain.windows, WindowsWindowOptions::default());
+}
+
+#[test]
+fn app_and_window_spec_forward_windows_window_and_exclude_from_capture() {
+    let spec = || AppSpec::new("panel", (320.0, 200.0), || (), |_, _| crate::el());
+    let win_opts = WindowsWindowOptions::default()
+        .no_activate(true)
+        .tool_window(true)
+        .undecorated_shadow(true);
+
+    let app = App::new(spec())
+        .windows_window(win_opts.clone())
+        .exclude_from_capture(true);
+    assert_eq!(app.windows_window, win_opts);
+    assert_eq!(app.exclude_from_capture, Some(true));
+
+    let window = WindowSpec::new("panel", spec())
+        .windows_window(win_opts.clone())
+        .exclude_from_capture(true);
+    assert_eq!(window.app.windows_window, win_opts);
+    assert_eq!(window.app.exclude_from_capture, Some(true));
+
+    // Replacing WindowOptions via WindowSpec::options resets platform-specific native options
+    // (matching macos_window) while preserving portable App::exclude_from_capture.
+    let reset = window.options(WindowOptions::default());
+    assert_eq!(reset.app.windows_window, WindowsWindowOptions::default());
+    assert_eq!(reset.app.exclude_from_capture, Some(true));
+
+    let configured = WindowSpec::new("configured", spec()).configured_options(
+        WindowOptions { borderless: true, ..Default::default() }
+            .windows(win_opts.clone()),
+    );
+    assert_eq!(configured.app.windows_window, win_opts);
+    assert!(configured.options.borderless);
+}
+
+#[test]
+fn portable_exclude_from_capture_overrides_platform_options_and_falls_back_when_unset() {
+    for (portable, platform, expected) in [
+        (None, None, None),
+        (None, Some(false), Some(false)),
+        (None, Some(true), Some(true)),
+        (Some(false), None, Some(false)),
+        (Some(false), Some(false), Some(false)),
+        (Some(false), Some(true), Some(false)),
+        (Some(true), None, Some(true)),
+        (Some(true), Some(false), Some(true)),
+        (Some(true), Some(true), Some(true)),
+    ] {
+        let win = match platform {
+            Some(v) => WindowsWindowOptions::default().exclude_from_capture(v),
+            None => WindowsWindowOptions::default(),
+        };
+        assert_eq!(win.effective_exclude_from_capture(portable), expected);
+
+        let mac = match platform {
+            Some(v) => MacWindowOptions::default().exclude_from_capture(v),
+            None => MacWindowOptions::default(),
+        };
+        assert_eq!(mac.with_portable_exclude(portable).exclude_from_capture, expected);
+    }
+}
+
+#[test]
+fn app_and_window_spec_ambient_fps_default_and_normalize() {
+    use std::time::Duration;
+
+    let spec = || AppSpec::new("chat", (720.0, 540.0), || (), |_, _| crate::el());
+    assert_eq!(App::new(spec()).ambient_period, None);
+    assert_eq!(WindowSpec::new("chat", spec()).app.ambient_period, None);
+
+    let p60 = Duration::from_secs_f64(1.0 / 60.0);
+    let p30 = Duration::from_secs_f64(1.0 / 30.0);
+    let p1 = Duration::from_secs(1);
+
+    let app = App::new(spec()).ambient_fps(60.0);
+    assert_eq!(app.ambient_period, Some(p60));
+    assert_eq!(WindowSpec::from_app("chat", app).app.ambient_period, Some(p60));
+
+    assert_eq!(WindowSpec::new("chat", spec()).ambient_fps(30.0).app.ambient_period, Some(p30));
+    assert_eq!(WindowSpec::new("chat", spec()).ambient_fps(0.25).app.ambient_period, Some(p1));
+    assert_eq!(WindowSpec::new("chat", spec()).ambient_fps(1e-38).app.ambient_period, Some(p1));
+
+    // Clearing back to uncapped works after setting a positive cap.
+    for raw in [0.0, -0.0, -60.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+        let cleared = WindowSpec::new("chat", spec()).ambient_fps(60.0).ambient_fps(raw);
+        assert_eq!(cleared.app.ambient_period, None, "raw={raw:?} must clear ambient_period");
+    }
+
+    // Large finite rate yields a tiny non-zero period that never slows the display.
+    let fast = App::new(spec()).ambient_fps(10_000.0).ambient_period;
+    assert_eq!(fast, Some(Duration::from_secs_f64(1.0 / 10_000.0)));
+}
+
+#[test]
+fn app_and_window_spec_unfocused_fps_default_and_normalize() {
+    use std::time::Duration;
+
+    let spec = || AppSpec::new("chat", (720.0, 540.0), || (), |_, _| crate::el());
+    assert_eq!(App::new(spec()).unfocused_period, None);
+    assert_eq!(WindowSpec::new("chat", spec()).app.unfocused_period, None);
+
+    let p30 = Duration::from_secs_f64(1.0 / 30.0);
+    let p15 = Duration::from_secs_f64(1.0 / 15.0);
+    let p1 = Duration::from_secs(1);
+
+    let app = App::new(spec()).unfocused_fps(30.0);
+    assert_eq!(app.unfocused_period, Some(p30));
+    assert_eq!(WindowSpec::from_app("chat", app).app.unfocused_period, Some(p30));
+
+    assert_eq!(WindowSpec::new("chat", spec()).unfocused_fps(15.0).app.unfocused_period, Some(p15));
+    assert_eq!(WindowSpec::new("chat", spec()).unfocused_fps(0.25).app.unfocused_period, Some(p1));
+
+    for raw in [0.0, -0.0, -30.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+        let cleared = WindowSpec::new("chat", spec()).unfocused_fps(30.0).unfocused_fps(raw);
+        assert_eq!(cleared.app.unfocused_period, None, "raw={raw:?} must clear unfocused_period");
+    }
+}
+
+#[test]
+fn reveal_focus_skips_activation_for_no_activate_windows() {
+    use crate::window::host::lifecycle::reveal_focus;
+    use crate::window::state::Reveal;
+
+    // Ordinary window activates on Open, not on Show.
+    assert!(reveal_focus(Reveal::Open, false, false, false));
+    assert!(reveal_focus(Reveal::Open, false, true, false));
+    assert!(!reveal_focus(Reveal::Show, false, false, false));
+    // open_inactive suppresses first open only.
+    assert!(!reveal_focus(Reveal::Open, true, false, false));
+    assert!(reveal_focus(Reveal::Open, true, true, false));
+    // no_activate suppresses activation on every reveal, including subsequent opens.
+    assert!(!reveal_focus(Reveal::Open, false, false, true));
+    assert!(!reveal_focus(Reveal::Open, false, true, true));
+    assert!(!reveal_focus(Reveal::Open, true, true, true));
+    assert!(!reveal_focus(Reveal::Show, false, true, true));
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_undecorated_shadow_applies_to_attributes_and_preserves_default() {
+    let base = WindowOptions { borderless: true, ..Default::default() }
+        .attributes("panel", (320.0, 200.0), None, false);
+    let unset = WindowsWindowOptions::default().apply_attributes(base.clone());
+    assert!(format!("{unset:?}").contains("decoration_shadow: false"), "{unset:?}");
+    assert_eq!(unset.inner_size, Some(Size::Logical(LogicalSize::new(320.0, 200.0))));
+
+    let enabled = WindowsWindowOptions::default()
+        .undecorated_shadow(true)
+        .apply_attributes(base.clone());
+    assert!(format!("{enabled:?}").contains("decoration_shadow: true"), "{enabled:?}");
+    assert_eq!(enabled.inner_size, Some(Size::Logical(LogicalSize::new(320.0, 200.0))));
+
+    let disabled = WindowsWindowOptions::default()
+        .undecorated_shadow(false)
+        .apply_attributes(base);
+    assert!(format!("{disabled:?}").contains("decoration_shadow: false"), "{disabled:?}");
+}
+
+#[test]
+fn resize_edge_maps_to_winit_direction_and_default_cursors() {
+    use crate::Cursor;
+    use winit::window::ResizeDirection;
+    let cases = [
+        (ResizeEdge::North, ResizeDirection::North, Cursor::ResizeNs),
+        (ResizeEdge::South, ResizeDirection::South, Cursor::ResizeNs),
+        (ResizeEdge::East, ResizeDirection::East, Cursor::ResizeEw),
+        (ResizeEdge::West, ResizeDirection::West, Cursor::ResizeEw),
+        (ResizeEdge::NorthEast, ResizeDirection::NorthEast, Cursor::ResizeNesw),
+        (ResizeEdge::NorthWest, ResizeDirection::NorthWest, Cursor::ResizeNwse),
+        (ResizeEdge::SouthEast, ResizeDirection::SouthEast, Cursor::ResizeNwse),
+        (ResizeEdge::SouthWest, ResizeDirection::SouthWest, Cursor::ResizeNesw),
+    ];
+    for (edge, direction, cursor) in cases {
+        assert_eq!(ResizeDirection::from(edge), direction);
+        assert_eq!(edge.cursor(), cursor);
+    }
+}
+
+#[test]
+fn window_options_attributes_with_theme_sets_preferred_theme_without_changing_default() {
+    use winit::window::Theme;
+    let default_attrs = WindowOptions::default().attributes("app", (640.0, 480.0), None, true);
+    assert_eq!(default_attrs.preferred_theme, None);
+
+    let system = WindowOptions::default().attributes_with_theme(
+        "app",
+        (640.0, 480.0),
+        None,
+        true,
+        crate::ColorScheme::System.winit_theme(),
+    );
+    assert_eq!(system.preferred_theme, None);
+
+    let light = WindowOptions::default().attributes_with_theme(
+        "app",
+        (640.0, 480.0),
+        None,
+        true,
+        crate::ColorScheme::Light.winit_theme(),
+    );
+    assert_eq!(light.preferred_theme, Some(Theme::Light));
+
+    let dark = WindowOptions::default().attributes_with_theme(
+        "app",
+        (640.0, 480.0),
+        None,
+        true,
+        crate::ColorScheme::Dark.winit_theme(),
+    );
+    assert_eq!(dark.preferred_theme, Some(Theme::Dark));
+}
+
+#[test]
+fn app_and_window_spec_default_to_system_and_preserve_color_scheme() {
+    let spec = || AppSpec::new("notes", (480.0, 360.0), || (), |_, _| crate::el());
+    assert_eq!(App::new(spec()).color_scheme, crate::ColorScheme::System);
+
+    let app = App::new(spec()).color_scheme(crate::ColorScheme::Dark);
+    assert_eq!(app.color_scheme, crate::ColorScheme::Dark);
+    let from_app = WindowSpec::from_app("notes", app);
+    assert_eq!(from_app.app.color_scheme, crate::ColorScheme::Dark);
+
+    let window = WindowSpec::new("notes", spec()).color_scheme(crate::ColorScheme::Light);
+    assert_eq!(window.app.color_scheme, crate::ColorScheme::Light);
+    // Replacing WindowOptions resets platform-specific native structs while keeping portable color_scheme.
+    let reset = window.options(WindowOptions::default());
+    assert_eq!(reset.app.color_scheme, crate::ColorScheme::Light);
+}
+
+#[test]
+fn app_and_window_spec_cpu_first_default_auto_and_retain_builder_value() {
+    let spec = || AppSpec::new("plan", (640.0, 480.0), || (), |_, _| crate::el());
+    // Default is Auto on both App and WindowSpec.
+    assert_eq!(App::new(spec()).cpu_first, crate::CpuFirst::Auto);
+    assert_eq!(WindowSpec::new("plan", spec()).app.cpu_first, crate::CpuFirst::Auto);
+
+    // App::cpu_first stores Only/Off/Auto and survives WindowSpec::from_app.
+    let app_only = App::new(spec()).cpu_first(crate::CpuFirst::Only);
+    assert_eq!(app_only.cpu_first, crate::CpuFirst::Only);
+    let from_app = WindowSpec::from_app("plan", app_only);
+    assert_eq!(from_app.app.cpu_first, crate::CpuFirst::Only);
+
+    // WindowSpec::cpu_first forwards and overrides per window, and survives options() replacement.
+    let win_off = WindowSpec::new("gpu", spec()).cpu_first(crate::CpuFirst::Off);
+    assert_eq!(win_off.app.cpu_first, crate::CpuFirst::Off);
+    let reset = win_off.options(WindowOptions::default());
+    assert_eq!(reset.app.cpu_first, crate::CpuFirst::Off);
+    let back_to_auto = reset.cpu_first(crate::CpuFirst::Auto);
+    assert_eq!(back_to_auto.app.cpu_first, crate::CpuFirst::Auto);
+
+    // Literal construction of WindowOptions stays unchanged.
+    let _literal = WindowOptions {
+        min_size: None,
+        max_size: None,
+        resizable: true,
+        borderless: false,
+        transparent: false,
+        visible: true,
+        always_on_top: false,
+        click_through: false,
+        position: None,
+        physical_size: None,
+    };
+}
+
+#[test]
+fn app_and_window_spec_keyboard_dispatch_default_batched_and_retain_per_window_value() {
+    let spec = || AppSpec::new("transport", (800.0, 520.0), || (), |_, _| crate::el());
+    assert_eq!(App::new(spec()).keyboard_dispatch, crate::KeyboardDispatch::Batched);
+    assert_eq!(WindowSpec::new("main", spec()).app.keyboard_dispatch, crate::KeyboardDispatch::Batched);
+
+    let app_imm = App::new(spec()).keyboard_dispatch(crate::KeyboardDispatch::Immediate);
+    assert_eq!(app_imm.keyboard_dispatch, crate::KeyboardDispatch::Immediate);
+    let from_app = WindowSpec::from_app("main", app_imm);
+    assert_eq!(from_app.app.keyboard_dispatch, crate::KeyboardDispatch::Immediate);
+
+    let win_a = WindowSpec::new("a", spec()).keyboard_dispatch(crate::KeyboardDispatch::Immediate);
+    let win_b = WindowSpec::new("b", spec()).keyboard_dispatch(crate::KeyboardDispatch::Batched);
+    assert_eq!(win_a.app.keyboard_dispatch, crate::KeyboardDispatch::Immediate);
+    assert_eq!(win_b.app.keyboard_dispatch, crate::KeyboardDispatch::Batched);
+    let kept = win_a.options(WindowOptions::default());
+    assert_eq!(kept.app.keyboard_dispatch, crate::KeyboardDispatch::Immediate);
+    let reset = kept.keyboard_dispatch(crate::KeyboardDispatch::Batched);
+    assert_eq!(reset.app.keyboard_dispatch, crate::KeyboardDispatch::Batched);
+}
+
+#[test]
+fn app_and_window_spec_resize_sync_default_auto_and_retain_per_window_value() {
+    let spec = || AppSpec::new("settings", (620.0, 520.0), || (), |_, _| crate::el());
+    assert_eq!(App::new(spec()).resize_sync, crate::ResizeSync::Auto);
+    assert_eq!(WindowSpec::new("main", spec()).app.resize_sync, crate::ResizeSync::Auto);
+
+    // App::resize_sync stores On/Off/Auto and survives WindowSpec::from_app.
+    let app_on = App::new(spec()).resize_sync(crate::ResizeSync::On);
+    assert_eq!(app_on.resize_sync, crate::ResizeSync::On);
+    let from_app = WindowSpec::from_app("main", app_on);
+    assert_eq!(from_app.app.resize_sync, crate::ResizeSync::On);
+
+    // Two WindowSpecs in one process keep independent per-window modes and survive options().
+    let win_a = WindowSpec::new("a", spec()).resize_sync(crate::ResizeSync::On);
+    let win_b = WindowSpec::new("b", spec()).resize_sync(crate::ResizeSync::Off);
+    assert_eq!(win_a.app.resize_sync, crate::ResizeSync::On);
+    assert_eq!(win_b.app.resize_sync, crate::ResizeSync::Off);
+    let reset = win_a.options(WindowOptions::default());
+    assert_eq!(reset.app.resize_sync, crate::ResizeSync::On);
+    let back_to_auto = reset.resize_sync(crate::ResizeSync::Auto);
+    assert_eq!(back_to_auto.app.resize_sync, crate::ResizeSync::Auto);
+}
+
+#[test]
+fn mac_window_options_document_and_first_mouse_defaults_and_retention() {
+    let default = MacWindowOptions::default();
+    assert_eq!(default.accepts_first_mouse, None);
+    assert_eq!(default.represented_file, None);
+    assert!(!default.title_from_file);
+    assert!(!default.document_edited);
+    assert!(!default.show_title);
+
+    // Empty represented_file normalizes to None.
+    assert_eq!(MacWindowOptions::default().represented_file("").represented_file, None);
+
+    let opts = MacWindowOptions::default()
+        .accepts_first_mouse(false)
+        .represented_file("/tmp/rune-notes/groceries.md")
+        .title_from_file(true)
+        .document_edited(true)
+        .show_title(true);
+    assert_eq!(opts.accepts_first_mouse, Some(false));
+    assert_eq!(opts.represented_file.as_deref(), Some(std::path::Path::new("/tmp/rune-notes/groceries.md")));
+    assert!(opts.title_from_file);
+    assert!(opts.document_edited);
+    assert!(opts.show_title);
+
+    let spec = || AppSpec::new("notes", (480.0, 360.0), || (), |_, _| crate::el());
+    let app = App::new(spec()).macos_window(opts.clone());
+    assert_eq!(app.macos_window.accepts_first_mouse, Some(false));
+    assert_eq!(app.macos_window.represented_file, opts.represented_file);
+    assert!(app.macos_window.title_from_file && app.macos_window.document_edited && app.macos_window.show_title);
+
+    let from_app = WindowSpec::from_app("notes", app);
+    assert_eq!(from_app.app.macos_window.accepts_first_mouse, Some(false));
+    assert_eq!(from_app.app.macos_window.represented_file, opts.represented_file);
+
+    let via_spec = WindowSpec::new("doc", spec()).macos_window(opts.clone());
+    assert_eq!(via_spec.app.macos_window.accepts_first_mouse, Some(false));
+    assert!(via_spec.app.macos_window.show_title);
+
+    let configured = WindowSpec::new("cfg", spec()).configured_options(
+        WindowOptions::default().macos(opts.clone()),
+    );
+    assert_eq!(configured.app.macos_window.accepts_first_mouse, Some(false));
+    assert_eq!(configured.app.macos_window.represented_file, opts.represented_file);
+    assert!(configured.app.macos_window.title_from_file);
+    assert!(configured.app.macos_window.document_edited);
+    assert!(configured.app.macos_window.show_title);
+
+    // Amending launcher_panel keeps launcher behavior while setting accepts_first_mouse.
+    let amended = WindowOptions::launcher_panel().macos(|m| m.accepts_first_mouse(false));
+    assert!(amended.native.launcher && amended.native.nonactivating_panel);
+    assert_eq!(amended.native.accepts_first_mouse, Some(false));
+
+    // Runtime document overlay keeps other MacWindowOptions fields intact and applies updates/clears.
+    let updated_path = Some(std::path::PathBuf::from("/tmp/rune-notes/ideas.md"));
+    let overlaid = opts.with_runtime_document(Some(&updated_path), Some(&false));
+    assert_eq!(overlaid.represented_file, updated_path);
+    assert!(!overlaid.document_edited);
+    assert_eq!(overlaid.accepts_first_mouse, Some(false));
+    assert!(overlaid.title_from_file && overlaid.show_title);
+
+    let cleared = opts.with_runtime_document(Some(&None), None);
+    assert_eq!(cleared.represented_file, None);
+    assert!(cleared.document_edited);
+}
+
+#[test]
+fn represented_file_title_and_dir_helpers_handle_edges() {
+    use std::path::Path;
+    assert_eq!(represented_file_title(Path::new("")), None);
+    assert_eq!(represented_file_title(Path::new("/tmp/notes/groceries.md")).as_deref(), Some("groceries.md"));
+    assert_eq!(represented_file_title(Path::new("/tmp/notes/")).as_deref(), Some("notes"));
+    assert_eq!(represented_file_title(Path::new("draft.txt")).as_deref(), Some("draft.txt"));
+    assert_eq!(represented_file_title(Path::new("/")).as_deref(), Some("/"));
+    assert_eq!(represented_file_title(Path::new("/tmp/My Notes (日本語).md")).as_deref(), Some("My Notes (日本語).md"));
+
+    assert!(!represented_path_is_dir(Path::new("")));
+    assert!(!represented_path_is_dir(Path::new("/tmp/notes.md")));
+    assert!(represented_path_is_dir(Path::new("/tmp/notes/")));
+    assert!(represented_path_is_dir(Path::new("/")));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_window_options_apply_attributes_preserves_defaults_and_applies_overrides() {
+    let base = WindowOptions::default().attributes("notes", (520.0, 320.0), None, true);
+
+    // Omitted options keep winit's accepts_first_mouse = true default and hide title under full_size_content.
+    let default_full = MacWindowOptions::default().apply_attributes(base.clone(), false, true);
+    let dbg = format!("{default_full:?}");
+    assert!(dbg.contains("accepts_first_mouse: true"), "{dbg}");
+    assert!(dbg.contains("titlebar_transparent: true"), "{dbg}");
+    assert!(dbg.contains("title_hidden: true"), "{dbg}");
+    assert!(dbg.contains("fullsize_content_view: true"), "{dbg}");
+
+    // show_title(true) keeps the native title and proxy icon visible under full_size_content.
+    let shown = MacWindowOptions::default()
+        .show_title(true)
+        .apply_attributes(base.clone(), false, true);
+    let dbg = format!("{shown:?}");
+    assert!(dbg.contains("accepts_first_mouse: true"), "{dbg}");
+    assert!(dbg.contains("titlebar_transparent: true"), "{dbg}");
+    assert!(dbg.contains("title_hidden: false"), "{dbg}");
+    assert!(dbg.contains("fullsize_content_view: true"), "{dbg}");
+
+    // accepts_first_mouse(false) applies to full-size-content, standard titled, and borderless windows.
+    for (borderless, full_size_content) in [(false, true), (false, false), (true, false), (true, true)] {
+        let attrs = WindowOptions { borderless, ..Default::default() }
+            .attributes("doc", (400.0, 300.0), None, true);
+        let applied = MacWindowOptions::default()
+            .accepts_first_mouse(false)
+            .show_title(true)
+            .apply_attributes(attrs, borderless, full_size_content);
+        let dbg = format!("{applied:?}");
+        assert!(dbg.contains("accepts_first_mouse: false"), "borderless={borderless} full_size={full_size_content}: {dbg}");
+        if !borderless && full_size_content {
+            assert!(dbg.contains("fullsize_content_view: true"), "{dbg}");
+            assert!(dbg.contains("title_hidden: false"), "{dbg}");
+        } else {
+            assert!(dbg.contains("fullsize_content_view: false"), "{dbg}");
+        }
+    }
+
+    // Explicit accepts_first_mouse(true) sets true.
+    let explicit_true = MacWindowOptions::default()
+        .accepts_first_mouse(true)
+        .apply_attributes(base, false, false);
+    assert!(format!("{explicit_true:?}").contains("accepts_first_mouse: true"));
+}
+
+#[test]
+fn mac_window_options_color_space_defaults_to_srgb_and_retains_override() {
+    assert_eq!(MacColorSpace::default(), MacColorSpace::Srgb);
+    assert_eq!(MacWindowOptions::default().color_space, MacColorSpace::Srgb);
+
+    let unmanaged = MacWindowOptions::default().color_space(MacColorSpace::Unmanaged);
+    assert_eq!(unmanaged.color_space, MacColorSpace::Unmanaged);
+    assert_eq!(unmanaged.clone().color_space(MacColorSpace::Srgb).color_space, MacColorSpace::Srgb);
+
+    let spec = || AppSpec::new("color", (480.0, 360.0), || (), |_, _| crate::el());
+    let app = App::new(spec()).macos_window(unmanaged.clone());
+    assert_eq!(app.macos_window.color_space, MacColorSpace::Unmanaged);
+
+    let from_app = WindowSpec::from_app("color", app);
+    assert_eq!(from_app.app.macos_window.color_space, MacColorSpace::Unmanaged);
+
+    let via_spec = WindowSpec::new("color", spec()).macos_window(unmanaged.clone());
+    assert_eq!(via_spec.app.macos_window.color_space, MacColorSpace::Unmanaged);
+    // Replacing WindowOptions via WindowSpec::options resets MacWindowOptions back to defaults.
+    assert_eq!(via_spec.options(WindowOptions::default()).app.macos_window.color_space, MacColorSpace::Srgb);
+
+    let configured = WindowSpec::new("cfg", spec()).configured_options(
+        WindowOptions::default().macos(unmanaged.clone()),
+    );
+    assert_eq!(configured.app.macos_window.color_space, MacColorSpace::Unmanaged);
+
+    let amended = WindowOptions::launcher_panel().macos(|m| m.color_space(MacColorSpace::Unmanaged));
+    assert!(amended.native.launcher && amended.native.nonactivating_panel);
+    assert_eq!(amended.native.color_space, MacColorSpace::Unmanaged);
+
+    assert_eq!(unmanaged.with_portable_exclude(Some(true)).color_space, MacColorSpace::Unmanaged);
+    assert_eq!(unmanaged.with_runtime_document(None, Some(&true)).color_space, MacColorSpace::Unmanaged);
+}
+#[test]
+fn app_and_window_spec_frame_latency_clamps_and_retains() {
+    let spec = || AppSpec::new("panel", (488.0, 873.0), || (), |_, _| crate::el());
+    assert_eq!(App::new(spec()).frame_latency, None);
+    assert_eq!(App::new(spec()).frame_latency(0).frame_latency, Some(1));
+    assert_eq!(App::new(spec()).frame_latency(1).frame_latency, Some(1));
+    assert_eq!(App::new(spec()).frame_latency(2).frame_latency, Some(2));
+    assert_eq!(App::new(spec()).frame_latency(3).frame_latency, Some(2));
+    assert_eq!(App::new(spec()).frame_latency(u32::MAX).frame_latency, Some(2));
+
+    let from_app = WindowSpec::from_app("panel", App::new(spec()).frame_latency(1));
+    assert_eq!(from_app.app.frame_latency, Some(1));
+
+    let via_spec = WindowSpec::new("panel", spec()).frame_latency(0);
+    assert_eq!(via_spec.app.frame_latency, Some(1));
+    // Replacing WindowOptions keeps portable/window-level frame_latency intact.
+    assert_eq!(via_spec.options(WindowOptions::default()).app.frame_latency, Some(1));
+
+    assert_eq!(WindowSpec::new("panel", spec()).frame_latency(3).app.frame_latency, Some(2));
+}
+
+#[test]
+fn app_and_window_spec_wide_color_defaults_false_and_retains_opt_in() {
+    let spec = || AppSpec::new("picker", (480.0, 360.0), || (), |_, _| crate::el());
+    assert!(!App::new(spec()).wide_color);
+    assert!(App::new(spec()).wide_color(true).wide_color);
+    assert!(!App::new(spec()).wide_color(true).wide_color(false).wide_color);
+
+    let from_app = WindowSpec::from_app("picker", App::new(spec()).wide_color(true));
+    assert!(from_app.app.wide_color);
+
+    let via_spec = WindowSpec::new("picker", spec()).wide_color(true);
+    assert!(via_spec.app.wide_color);
+    assert!(via_spec.options(WindowOptions::default()).app.wide_color);
+    assert!(!WindowSpec::new("picker", spec()).wide_color(true).wide_color(false).app.wide_color);
+
+    let headless = Display { id: None, name: None, position: (0, 0), size: (1280, 800), scale: 2.0, primary: true };
+    assert!(!headless.wide_color(), "headless virtual display reports wide_color = false");
+}
+
+#[test]
+fn app_and_window_spec_vsync_defaults_true_and_retains_opt_out() {
+    let spec = || AppSpec::new("low-latency", (960.0, 640.0), || (), |_, _| crate::el());
+    assert!(App::new(spec()).vsync);
+    assert!(!App::new(spec()).vsync(false).vsync);
+    assert!(App::new(spec()).vsync(false).vsync(true).vsync);
+
+    let from_app = WindowSpec::from_app("low-latency", App::new(spec()).vsync(false));
+    assert!(!from_app.app.vsync);
+
+    let via_spec = WindowSpec::new("low-latency", spec()).vsync(false);
+    assert!(!via_spec.app.vsync);
+    // Replacing WindowOptions keeps portable/window-level vsync intact.
+    assert!(!via_spec.options(WindowOptions::default()).app.vsync);
+    assert!(WindowSpec::new("low-latency", spec()).vsync(false).vsync(true).app.vsync);
+}
+
+#[test]
+fn app_and_window_spec_resize_anchor_defaults_top_left_and_retains() {
+    use crate::ResizeAnchor;
+    let spec = || AppSpec::new("launcher", (600.0, 400.0), || (), |_, _| crate::el());
+    assert_eq!(App::new(spec()).resize_anchor, ResizeAnchor::TopLeft);
+    assert_eq!(App::new(spec()).resize_anchor(ResizeAnchor::Bottom).resize_anchor, ResizeAnchor::Bottom);
+
+    let from_app = WindowSpec::from_app("launcher", App::new(spec()).resize_anchor(ResizeAnchor::BottomRight));
+    assert_eq!(from_app.app.resize_anchor, ResizeAnchor::BottomRight);
+
+    let via_spec = WindowSpec::new("launcher", spec()).resize_anchor(ResizeAnchor::Bottom);
+    assert_eq!(via_spec.app.resize_anchor, ResizeAnchor::Bottom);
+    // Replacing WindowOptions keeps portable resize_anchor intact.
+    assert_eq!(via_spec.options(WindowOptions::default()).app.resize_anchor, ResizeAnchor::Bottom);
 }

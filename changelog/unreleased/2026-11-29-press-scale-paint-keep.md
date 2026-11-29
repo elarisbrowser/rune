@@ -1,0 +1,1 @@
+- Paint: a highlight using `press_scale_of` updates its geometry with the named control's press animation, so paint reuse no longer leaves it at a stale scale.

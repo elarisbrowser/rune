@@ -181,6 +181,12 @@ fn unit_at(text: &str, i: usize, unit: U) -> (usize, usize) {
     }
 }
 
+/// `with_trailing_space`, transcribed: on Windows a double-click's word takes the spaces after it.
+fn with_trailing_space(text: &str, (a, b): (usize, usize)) -> (usize, usize) {
+    if !cfg!(target_os = "windows") || b > text.len() || text[a..b].trim().is_empty() { return (a, b); }
+    (a, text.len() - text[b..].trim_start_matches([' ', '\t']).len())
+}
+
 /// `extend`, transcribed.
 fn extend(origin: (usize, usize), at: (usize, usize)) -> (usize, usize) {
     if at.0 < origin.0 { (origin.1, at.0) } else { (origin.0, at.1.max(origin.1)) }
@@ -371,6 +377,7 @@ impl Dev {
             _ => {
                 let unit = match clicks { 1 => U::Char, 2 => U::Word, _ => U::Paragraph };
                 let origin = unit_at(&content, at, unit);
+                let origin = if unit == U::Word { with_trailing_space(&content, origin) } else { origin };
                 (self.unit, self.origin) = (unit, origin);
                 (self.anchor, self.focus) = origin;
                 self.path = Some(path);
@@ -621,7 +628,7 @@ impl Walk {
         if ours.shift != dev.shift { return Err(format!("after {letter:?}: shift {}, dev {}", ours.shift, dev.shift)); }
         match (&ours.phase, &dev.path) {
             (Phase::Empty, None) if !dev.dragging => {}
-            (Phase::Placed(sel) | Phase::Dragging { selection: sel, .. }, Some(path)) => {
+            (Phase::Placed(sel) | Phase::Keyboard(sel) | Phase::Dragging { selection: sel, .. }, Some(path)) => {
                 let unit = match &ours.phase {
                     Phase::Dragging { unit, .. } => Some(match unit { Unit::Char => U::Char, Unit::Word => U::Word, Unit::Paragraph => U::Paragraph }),
                     _ => None,
@@ -635,7 +642,7 @@ impl Walk {
                 }
             }
             (phase, _) => {
-                let phase = match phase { Phase::Empty => "empty", Phase::Placed(_) => "placed", Phase::Dragging { .. } => "dragging" };
+                let phase = match phase { Phase::Empty => "empty", Phase::Placed(_) => "placed", Phase::Keyboard(_) => "keyboard", Phase::Armed { .. } => "armed", Phase::Dragging { .. } => "dragging" };
                 return Err(format!("after {letter:?}: {phase}, dev path {:?} dragging {}", dev.path, dev.dragging));
             }
         }

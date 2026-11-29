@@ -1,12 +1,13 @@
 //! The platform's spell checker for text fields that ask for it (`El::spellcheck`): Windows'
-//! spell checking API (`ISpellChecker`), AppKit's `NSSpellChecker` on macOS, Hunspell
-//! dictionaries a page fetches in a browser (`web.rs`), none elsewhere.
+//! spell checking API (`ISpellChecker`), AppKit's `NSSpellChecker` on macOS, installed system
+//! Hunspell dictionaries on Linux (`linux.rs`, default-on `hunspell` feature), and Hunspell
+//! dictionaries a page fetches in a browser (`web.rs`, `hunspell` feature), none elsewhere.
 //! A field's misspelled words get a red marker under them and their suggestions in its menu.
 //!
-//! Where the platform checks one language at a time (Windows), an app picks the dictionaries:
-//! [`available_languages`], [`set_languages`] and the fields' Spellcheck Languages menu
-//! (`El::on_spellcheck_languages`). A word is misspelled when every chosen dictionary says so,
-//! as Chromium's multilingual checking does. macOS picks each text's language itself.
+//! Where the platform checks one language at a time (Windows, Linux, web), an app picks the
+//! dictionaries: [`available_languages`], [`set_languages`] and the fields' Spellcheck Languages
+//! menu (`El::on_spellcheck_languages`). A word is misspelled when every chosen dictionary says
+//! so, as Chromium's multilingual checking does. macOS picks each text's language itself.
 //! Apps normally reach this crate through `rune::spell`.
 
 use std::cell::RefCell;
@@ -15,18 +16,26 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(any(test, all(any(target_os = "linux", target_arch = "wasm32"), feature = "hunspell")))]
+mod hunspell;
+#[cfg(any(test, all(target_os = "linux", feature = "hunspell")))]
+mod linux;
 #[doc(hidden)]
 pub mod pause;
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
 mod platform;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "hunspell"))]
 #[path = "web.rs"]
 mod platform;
 #[cfg(target_os = "windows")]
 #[path = "windows.rs"]
 mod platform;
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_arch = "wasm32")))]
+#[cfg(not(any(
+    target_os = "windows",
+    target_os = "macos",
+    all(any(target_os = "linux", target_arch = "wasm32"), feature = "hunspell"),
+)))]
 mod platform {
     pub(super) const OFF_THREAD: bool = false;
     pub(super) fn misspelled(_: &str) -> Vec<(usize, usize)> { Vec::new() }
@@ -38,6 +47,8 @@ mod platform {
     pub(super) fn name_in(_: &str, _: &str) -> Option<String> { None }
     pub(super) fn sort_in<T>(_: &mut [(String, T)], _: &str) -> bool { false }
 }
+#[cfg(all(target_os = "linux", feature = "hunspell"))]
+use linux as platform;
 
 /// The most suggestions a field's menu offers, as Chromium's.
 const MAX_SUGGESTIONS: usize = 5;
@@ -83,8 +94,15 @@ pub fn languages() -> Vec<String> {
 /// `spell/<tag>.dic` (`en-US`): each is fetched the first time a field checks text in it.
 #[cfg(target_arch = "wasm32")]
 pub fn set_web_dictionaries(tags: &[&str]) {
-    platform::set_tags(tags.iter().map(|t| (*t).to_owned()).collect());
-    GENERATION.fetch_add(1, Ordering::Relaxed);
+    #[cfg(feature = "hunspell")]
+    {
+        platform::set_tags(tags.iter().map(|t| (*t).to_owned()).collect());
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(not(feature = "hunspell"))]
+    {
+        let _ = tags;
+    }
 }
 
 /// Check with these dictionaries. None, or none the platform has, follows the system languages.
@@ -106,7 +124,7 @@ pub fn language_name(tag: &str) -> String {
 
 /// A language tag's name in `locale`'s language as a browser's `Intl.DisplayNames(locale)`
 /// gives it, from the platform's ICU: `en-US` in `de` is "Amerikanisches Englisch". `None`
-/// where the platform has no ICU to ask (only Windows has dictionaries to name).
+/// where the platform has no ICU to ask (only Windows provides ICU display names here).
 #[doc(hidden)]
 pub fn language_name_in(tag: &str, locale: &str) -> Option<String> {
     platform::name_in(tag, locale)
@@ -192,7 +210,7 @@ fn resolve_languages(available: &[String], chosen: &[String], preferred: &[Strin
 
 /// Filters loaded dictionaries to only those in `active`, so deselected web dictionaries stop
 /// being consulted without needing to unload them.
-#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", feature = "hunspell"))), allow(dead_code))]
 pub(crate) fn active_dicts<'a, T>(loaded: &'a [(String, T)], active: &[String]) -> Vec<&'a T> {
     loaded
         .iter()
@@ -255,11 +273,18 @@ pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake
         // macOS finds each text's language from the text, so it checks the whole of it.
         // A page fetches its dictionaries the first time it checks: until they're in, nothing is
         // marked and nothing kept, and the window asking is woken when they arrive.
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", feature = "hunspell"))]
         let ready = platform::prepare(wake);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(all(target_arch = "wasm32", feature = "hunspell")))]
         let ready = true;
-        let (found, whole) = if cfg!(any(target_os = "windows", target_arch = "wasm32")) { by_words(text, wake) } else { (platform::misspelled(text), true) };
+        let (found, whole) = if cfg!(any(
+            target_os = "windows",
+            all(any(target_os = "linux", target_arch = "wasm32"), feature = "hunspell"),
+        )) {
+            by_words(text, wake)
+        } else {
+            (platform::misspelled(text), true)
+        };
         let whole = whole && ready;
         let found = Rc::new(found);
         // A text with words still on the checker thread is put together again when they're back.
@@ -437,13 +462,25 @@ mod worker {
     }
 }
 
-/// The misspelled word of `text` at byte `at` (in it or at its end), once its words are checked.
-#[doc(hidden)]
+/// The misspelled word of `text` at UTF-8 byte offset `at` (inside the word or at its end),
+/// as a `(start, end)` byte range once its words have been checked.
+///
+/// Useful alongside `Tx::text_offset_at` or `El::field_menu` when building custom spelling UI.
+///
+/// ```
+/// assert_eq!(rune_spell::misspelled_at("", 0), None);
+/// ```
 pub fn misspelled_at(text: &str, at: usize) -> Option<(usize, usize)> {
     misspelled(text, None).iter().copied().find(|&(a, b)| a <= at && at <= b)
 }
-/// The checker's suggestions for misspelled `word`, best first.
-#[doc(hidden)]
+
+/// The platform spell checker's replacement suggestions for misspelled `word`, best first
+/// (capped at 5, matching Chromium's context menu). Returns an empty list where no checker or
+/// dictionary is available.
+///
+/// ```
+/// let _suggestions: Vec<String> = rune_spell::suggest("teh");
+/// ```
 pub fn suggest(word: &str) -> Vec<String> {
     let mut found = platform::suggest(word);
     found.retain(|s| s != word);
@@ -451,13 +488,15 @@ pub fn suggest(word: &str) -> Vec<String> {
     found
 }
 
-/// Adds `word` to the user's dictionary, so it's no longer marked anywhere.
-#[doc(hidden)]
+/// Adds `word` to the user's dictionary so the platform spell checker no longer marks it as
+/// misspelled and clears Rune's thread-local spellcheck cache.
 pub fn learn(word: &str) {
     platform::learn(word);
     CHECKED.with_borrow_mut(|(_, checked)| checked.clear());
     WORDS.with_borrow_mut(|w| *w = Words::default());
 }
 
+#[cfg(test)]
+mod linux_tests;
 #[cfg(test)]
 mod tests;

@@ -15,6 +15,7 @@ pub struct Args {
     pub scale: Option<f32>,
     pub theme: Option<String>,
     pub scroll_bars: Option<crate::ScrollBars>,
+    pub font_smoothing: Option<crate::FontSmoothing>,
     pub script: Option<PathBuf>,
     pub frames: Option<usize>,
     pub start: f64,
@@ -61,6 +62,10 @@ pub struct Args {
     pub(crate) crop_key: Option<String>,
     /// `--whole-window`: `--snap` with `--playground` takes the whole window, not just the stage.
     pub(crate) whole_window: bool,
+    /// `--settle`: run up to 3 zero-dt passes at the `--snap`/`--tree` capture frame so layout
+    /// callbacks (`on_layout`, `on_layout_tx`, `on_screen_layout`, `on_drawn_layout`,
+    /// `drawn_rect_into`, `on_visible`) deliver and re-commit before capture.
+    pub(crate) settle: bool,
     /// `--html OUT.html`: write the scene as a static page (`tooling::html`).
     pub(crate) html: Option<PathBuf>,
     /// `--html-widths 360,640,1000`: the widths `--html` lays the page out at, each the
@@ -96,12 +101,61 @@ pub(crate) fn mark_time(v: &str) -> Option<String> {
     v.strip_prefix("mark:").map(str::to_owned)
 }
 
+/// Whether this build reads Rune's developer flags from the process command line and starts
+/// interaction timing from an ambient `OTEL_EXPORTER_OTLP_ENDPOINT`. Always on in debug builds,
+/// and in release builds compiled with Rune's `tooling` (or `hot`) feature.
+#[inline]
+pub(crate) const fn dev_tooling_enabled() -> bool {
+    cfg!(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions)))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn set_extra_args(argv: Vec<String>) {
+    EXTRA.set(argv).ok();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn process_argv() -> Vec<String> {
+    decode_argv(std::env::args_os().skip(1))
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn decode_argv(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<String> {
+    args.into_iter().map(|a| a.to_string_lossy().into_owned()).collect()
+}
+
 impl Args {
+    /// Static metadata for every command-line flag Rune's tooling parser accepts in this build.
+    ///
+    /// Alias of [`crate::tooling::flags`].
+    ///
+    /// ```
+    /// use rune::tooling::{Args, flags};
+    ///
+    /// assert_eq!(Args::flags(), flags());
+    /// ```
+    pub const fn flags() -> &'static [super::flags::FlagSpec] {
+        super::flags::flags()
+    }
+
+    /// Default tooling arguments, with no flags active.
+    pub(crate) fn defaults() -> Args {
+        Args { fps: 60.0, every: 1, cols: 10, cpu_boot_threads: 6, ..Default::default() }
+    }
+
     pub fn parse() -> Args {
         #[cfg(target_arch = "wasm32")]
-        return Args::parse_from(Vec::new());
+        {
+            EXTRA.set(Vec::new()).ok();
+            Args::defaults()
+        }
         #[cfg(not(target_arch = "wasm32"))]
-        Args::parse_from(std::env::args().skip(1).collect())
+        {
+            let argv = process_argv();
+            let (args, extra) = Args::parse_process_argv(argv, dev_tooling_enabled());
+            EXTRA.set(extra).ok();
+            args
+        }
     }
 
     /// Parses `argv` (without the program name); unrecognised arguments become `extra_args`.
@@ -115,84 +169,97 @@ impl Args {
     /// set it.
     fn parse_process() -> Args {
         #[cfg(target_arch = "wasm32")]
-        return Args::parse_split(Vec::new()).0;
+        { Args::defaults() }
         #[cfg(not(target_arch = "wasm32"))]
-        Args::parse_split(std::env::args().skip(1).collect()).0
+        { Args::parse_process_argv(process_argv(), dev_tooling_enabled()).0 }
+    }
+
+    /// Splits a process command line into Rune's flags and app arguments. When `dev_tooling` is
+    /// false (a release build without Rune's `tooling` or `hot` feature), Rune parses no process
+    /// flags and leaves every argument untouched for the app (`extra_args`).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn parse_process_argv(argv: Vec<String>, dev_tooling: bool) -> (Args, Vec<String>) {
+        if dev_tooling {
+            Args::parse_split(argv)
+        } else {
+            (Args::defaults(), argv)
+        }
     }
 
     fn parse_split(argv: Vec<String>) -> (Args, Vec<String>) {
         #[cfg(feature = "hot")]
         crate::hot::enable_from_env();
-        let mut a = Args { fps: 60.0, every: 1, cols: 10, cpu_boot_threads: 6, ..Default::default() };
+        let mut a = Args::defaults();
         let mut extra = Vec::new();
         let mut i = 0;
         let val = |i: &mut usize| -> String {
             *i += 1;
             argv.get(*i).cloned().unwrap_or_else(|| die(&format!("{} needs a value", argv[*i - 1])))
         };
+        use super::flags::{FlagId, lookup_flag};
         while i < argv.len() {
-            match argv[i].as_str() {
+            match lookup_flag(argv[i].as_str()) {
                 #[cfg(feature = "hot")]
-                "--hot" => crate::hot::enable(),
+                Some(FlagId::Hot) => crate::hot::enable(),
                 #[cfg(feature = "hot")]
-                "--snap-on-patch" => a.snap_on_patch = Some(val(&mut i).into()),
+                Some(FlagId::SnapOnPatch) => a.snap_on_patch = Some(val(&mut i).into()),
                 #[cfg(feature = "hot")]
-                "--hot-control" => a.hot_control = Some(val(&mut i).into()),
-                #[cfg(not(feature = "hot"))]
-                "--hot" | "--snap-on-patch" | "--hot-control" => die("live editing requires the rune/hot feature; use scripts/rune-dev"),
-                "--snap" => a.snap = Some(val(&mut i).into()),
-                "--scene" => a.scene = Some(val(&mut i)),
-                "--playground" => a.playground = Some(crate::playground::arg(&argv, &mut i)),
-                "--variant" => a.variant = Some(val(&mut i)),
-                "--whole-window" => a.whole_window = true,
-                "--at" => {
+                Some(FlagId::HotControl) => a.hot_control = Some(val(&mut i).into()),
+                Some(FlagId::Snap) => a.snap = Some(val(&mut i).into()),
+                Some(FlagId::Scene) => a.scene = Some(val(&mut i)),
+                Some(FlagId::Playground) => a.playground = Some(crate::playground::arg(&argv, &mut i)),
+                Some(FlagId::Variant) => a.variant = Some(val(&mut i)),
+                Some(FlagId::WholeWindow) => a.whole_window = true,
+                Some(FlagId::Settle) => a.settle = true,
+                Some(FlagId::At) => {
                     let v = val(&mut i);
                     a.at_mark = mark_time(&v);
                     a.at = a.at_mark.is_none().then(|| num(&v));
                 }
-                "--size" => a.size = Some(parse_size(&val(&mut i)).unwrap_or_else(|e| die(&e))),
-                "--scale" => a.scale = Some(parse_scale(&val(&mut i)).unwrap_or_else(|e| die(&e))),
-                "--theme" => a.theme = Some(val(&mut i)),
-                "--scroll-bars" => a.scroll_bars = Some(parse_scroll_bars(&val(&mut i)).unwrap_or_else(|e| die(&e))),
-                "--script" => a.script = Some(val(&mut i).into()),
-                "--frames" => a.frames = Some(num(&val(&mut i)) as usize),
-                "--start" => {
+                Some(FlagId::Size) => a.size = Some(parse_size(&val(&mut i)).unwrap_or_else(|e| die(&e))),
+                Some(FlagId::Scale) => a.scale = Some(parse_scale(&val(&mut i)).unwrap_or_else(|e| die(&e))),
+                Some(FlagId::Theme) => a.theme = Some(val(&mut i)),
+                Some(FlagId::ScrollBars) => a.scroll_bars = Some(parse_scroll_bars(&val(&mut i)).unwrap_or_else(|e| die(&e))),
+                Some(FlagId::FontSmoothing) => a.font_smoothing = Some(parse_font_smoothing(&val(&mut i)).unwrap_or_else(|e| die(&e))),
+                Some(FlagId::Script) => a.script = Some(val(&mut i).into()),
+                Some(FlagId::Frames) => a.frames = Some(num(&val(&mut i)) as usize),
+                Some(FlagId::Start) => {
                     let v = val(&mut i);
                     a.start_mark = mark_time(&v);
                     if a.start_mark.is_none() { a.start = num(&v); }
                 }
-                "--fps" => a.fps = num(&val(&mut i)),
-                "--out" => a.out = Some(val(&mut i).into()),
-                "--video" => a.video = Some(val(&mut i).into()),
-                "--duration" => {
+                Some(FlagId::Fps) => a.fps = num(&val(&mut i)),
+                Some(FlagId::Out) => a.out = Some(val(&mut i).into()),
+                Some(FlagId::Video) => a.video = Some(val(&mut i).into()),
+                Some(FlagId::Duration) => {
                     let v = val(&mut i);
                     a.duration = Some(if v == "auto" { Length::Auto } else { Length::Seconds(num(&v)) });
                 }
-                "--keys" => {
+                Some(FlagId::Keys) => {
                     let corner = argv.get(i + 1).and_then(|v| crate::input::keycaps::Corner::parse(v));
                     if corner.is_some() { i += 1; }
                     a.keys = Some(corner.unwrap_or_default());
                 }
-                "--keys-theme" => {
+                Some(FlagId::KeysTheme) => {
                     let v = val(&mut i);
                     a.keys_theme = crate::input::keycaps::parse_theme(&v).unwrap_or_else(|| die("--keys-theme is auto, light or dark"));
                 }
-                "--pointer" => a.pointer = true,
-                "--desktop" => a.desktop = Some(val(&mut i).into()),
-                "--tree" => a.tree = Some(val(&mut i).into()),
-                "--html" => a.html = Some(val(&mut i).into()),
-                "--html-template" => a.html_template = Some(val(&mut i).into()),
-                "--html-widths" => {
+                Some(FlagId::Pointer) => a.pointer = true,
+                Some(FlagId::Desktop) => a.desktop = Some(val(&mut i).into()),
+                Some(FlagId::Tree) => a.tree = Some(val(&mut i).into()),
+                Some(FlagId::Html) => a.html = Some(val(&mut i).into()),
+                Some(FlagId::HtmlTemplate) => a.html_template = Some(val(&mut i).into()),
+                Some(FlagId::HtmlWidths) => {
                     let v = val(&mut i);
                     a.html_widths = v.split(',').map(|w| positive(w).unwrap_or_else(|| die(&format!("--html-widths is a list of widths above 0: {v}")))).collect();
                 }
-                "--trace" => a.trace = Some(val(&mut i).into()),
-                "--native" => a.native = true,
-                "--realtime" => a.realtime = true,
-                "--window-script" => a.window_script = Some(val(&mut i).into()),
-                "--trace-all" => a.trace_all = true,
-                "--strip" => a.strip = Some(val(&mut i).into()),
-                "--crop" => {
+                Some(FlagId::Trace) => a.trace = Some(val(&mut i).into()),
+                Some(FlagId::Native) => a.native = true,
+                Some(FlagId::Realtime) => a.realtime = true,
+                Some(FlagId::WindowScript) => a.window_script = Some(val(&mut i).into()),
+                Some(FlagId::TraceAll) => a.trace_all = true,
+                Some(FlagId::Strip) => a.strip = Some(val(&mut i).into()),
+                Some(FlagId::Crop) => {
                     let v = val(&mut i);
                     match v.split(',').map(|s| s.trim().parse::<f32>()).collect::<Result<Vec<_>, _>>() {
                         Ok(r) if r.len() == 4 => a.crops.push([r[0], r[1], r[2], r[3]]),
@@ -200,31 +267,43 @@ impl Args {
                         _ => a.crop_key = Some(v),
                     }
                 }
-                "--cols" => a.cols = (num(&val(&mut i)) as usize).max(1),
-                "--every" => a.every = (num(&val(&mut i)) as usize).max(1),
-                "--list-scenes" => a.list_scenes = true,
-                "--first-pixels" => a.first_pixels = true,
-                "--window" => a.window = Some(val(&mut i)),
-                "--list-windows" => a.list_windows = true,
-                "--chrome" => a.chrome_overlay = true,
-                "--cpu-boot" => a.cpu_boot = Some(val(&mut i).into()),
-                "--cpu-boot-threads" => a.cpu_boot_threads = (num(&val(&mut i)) as usize).max(1),
-                "-h" | "--help" => {
+                Some(FlagId::Cols) => a.cols = (num(&val(&mut i)) as usize).max(1),
+                Some(FlagId::Every) => a.every = (num(&val(&mut i)) as usize).max(1),
+                Some(FlagId::ListScenes) => a.list_scenes = true,
+                Some(FlagId::FirstPixels) => a.first_pixels = true,
+                Some(FlagId::Window) => a.window = Some(val(&mut i)),
+                Some(FlagId::ListWindows) => a.list_windows = true,
+                Some(FlagId::Chrome) => a.chrome_overlay = true,
+                Some(FlagId::CpuBoot) => a.cpu_boot = Some(val(&mut i).into()),
+                Some(FlagId::CpuBootThreads) => a.cpu_boot_threads = (num(&val(&mut i)) as usize).max(1),
+                Some(FlagId::Help) => {
                     eprintln!("{HELP}");
                     std::process::exit(0);
                 }
-                other => extra.push(other.to_owned()),
+                None => {
+                    #[cfg(not(feature = "hot"))]
+                    if matches!(argv[i].as_str(), "--hot" | "--snap-on-patch" | "--hot-control") {
+                        die("live editing requires the rune/hot feature; use scripts/rune-dev");
+                    }
+                    extra.push(argv[i].clone());
+                }
             }
             i += 1;
         }
-        if a.variant.is_some() && a.playground.is_none() { die("--variant needs --playground"); }
-        if a.crop_key.is_some() && a.snap.is_none() { die("--crop KEY needs --snap"); }
-        if a.whole_window && (a.playground.is_none() || a.snap.is_none()) { die("--whole-window needs --playground and --snap"); }
-        if a.cpu_boot.is_some() && a.snap.is_none() { die("--cpu-boot needs --snap"); }
-        if a.window_script.is_some() && a.headless() { die("--window-script replays in a real window: it does not combine with a headless run (--script, --snap, --tree, ...)"); }
+        a.validate().unwrap_or_else(|e| die(e));
         // Parsed here, before any window opens: an unreadable or malformed file ends the run now.
         if a.window_script.is_some() { super::read_window_script(&a); }
         (a, extra)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        if self.variant.is_some() && self.playground.is_none() { return Err("--variant needs --playground"); }
+        if self.crop_key.is_some() && self.snap.is_none() { return Err("--crop KEY needs --snap"); }
+        if self.whole_window && (self.playground.is_none() || self.snap.is_none()) { return Err("--whole-window needs --playground and --snap"); }
+        if self.settle && self.snap.is_none() && self.tree.is_none() { return Err("--settle needs --snap or --tree"); }
+        if self.cpu_boot.is_some() && self.snap.is_none() { return Err("--cpu-boot needs --snap"); }
+        if self.window_script.is_some() && self.headless() { return Err("--window-script replays in a real window: it does not combine with a headless run (--script, --snap, --tree, ...)"); }
+        Ok(())
     }
 
     pub fn headless(&self) -> bool {
@@ -269,13 +348,15 @@ pub fn without_relaunch_drops(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::Os
 /// run, a trace or a listing rather than a window, as `Args::headless` decides. Parsed from the
 /// process's arguments once, so it answers before `run` (to skip a tray, global shortcuts or
 /// network work in a scripted run, say), with `--help` and a malformed flag handled as `run`
-/// handles them. An app that passes `App::args` asks `Args::parse_from(..).headless()` instead.
+/// handles them. In a release build without Rune's `tooling` feature, process arguments are not
+/// parsed and this returns `false`. An app that passes `App::args` asks
+/// `Args::parse_from(..).headless()` instead.
 pub fn is_headless() -> bool {
     static HEADLESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *HEADLESS.get_or_init(|| Args::parse_process().headless())
 }
 
-const HELP: &str = "usage: <app> [window]
+pub(super) const HELP: &str = "usage: <app> [window]
   --snap out.png        render offscreen (no window) at --at seconds
   --scene NAME          start from a named scene (--list-scenes)
   --playground [NAME]   open App::playground at launch, at a story; headless too
@@ -287,9 +368,12 @@ const HELP: &str = "usage: <app> [window]
                         one on the stage, or anywhere in the window with --whole-window)
   --at SECONDS          virtual time of the snapshot/tree (default: end of frames or script);
                         mark:NAME or mark:NAME+0.5 for a script mark's time (also --start)
+  --settle              settle layout callbacks (and App::settle_ready) before --snap/--tree capture
   --size WxH            viewport in points      --scale N   device scale (default 2)
   --theme dark|light    system appearance
   --scroll-bars MODE    scroll bars: when-scrolling (headless default), always, automatic
+  --font-smoothing MODE font smoothing: on, off, windfoil, windfoil-chromium, windfoil-rgb,
+                        slug, hinted-gpu, hinted, direct-write, clear-type
   --script FILE.json    timestamped input, replayed headless (move/down/up/tap/drag, keys,
                         {\"focus\":false}); a key with \"repeat\":true is a held key's auto-repeat;
                         {\"type\":\"mark\",\"name\":N} marks a time;
@@ -374,5 +458,24 @@ pub(crate) fn parse_scroll_bars(v: &str) -> Result<crate::ScrollBars, String> {
         "when-scrolling" => Ok(crate::ScrollBars::WhenScrolling),
         "automatic" | "auto" => Ok(crate::ScrollBars::Automatic),
         _ => Err(format!("--scroll-bars is when-scrolling, always or automatic: {v}")),
+    }
+}
+
+pub(crate) fn parse_font_smoothing(v: &str) -> Result<crate::FontSmoothing, String> {
+    use crate::FontSmoothing;
+    match v.trim().to_ascii_lowercase().as_str() {
+        "on" => Ok(FontSmoothing::On),
+        "off" => Ok(FontSmoothing::Off),
+        "windfoil" => Ok(FontSmoothing::Windfoil),
+        "windfoil-chromium" | "windfoilchromium" => Ok(FontSmoothing::WindfoilChromium),
+        "windfoil-rgb" | "windfoilrgb" => Ok(FontSmoothing::WindfoilRgb),
+        "slug" => Ok(FontSmoothing::Slug),
+        "hinted-gpu" | "hintedgpu" => Ok(FontSmoothing::HintedGpu),
+        "hinted" => Ok(FontSmoothing::Hinted),
+        "direct-write" | "directwrite" => Ok(FontSmoothing::DirectWrite),
+        "clear-type" | "cleartype" => Ok(FontSmoothing::ClearType),
+        _ => Err(format!(
+            "--font-smoothing is on, off, windfoil, windfoil-chromium, windfoil-rgb, slug, hinted-gpu, hinted, direct-write or clear-type: {v}"
+        )),
     }
 }

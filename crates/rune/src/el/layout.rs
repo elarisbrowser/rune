@@ -89,6 +89,35 @@ impl El {
         self.style.set_width(percent(f));
         self
     }
+    /// Fit width to content without stretching across a column (CSS `width: fit-content`).
+    ///
+    /// Keeps `align-self` at `auto`, so a control hugs its content inside a stretching `col()`
+    /// while still deferring to a parent's cross-axis alignment (such as `col().items_center()`
+    /// or `row().center_y()`).
+    ///
+    /// ```
+    /// # use rune::{row, text};
+    /// # let _ =
+    /// row().w_fit().px(12.0).child(text("Badge"))
+    /// # ;
+    /// ```
+    #[inline]
+    pub fn w_fit(mut self) -> Self {
+        self.set_w_fit();
+        self
+    }
+    /// [`El::w_fit`] in place.
+    ///
+    /// ```
+    /// # use rune::row;
+    /// let mut e = row();
+    /// e.set_w_fit();
+    /// ```
+    #[inline]
+    pub fn set_w_fit(&mut self) -> &mut Self {
+        self.style.set_width(Dimension::fit_content());
+        self
+    }
     #[inline]
     pub fn h_full(mut self) -> Self {
         self.set_h_full();
@@ -98,6 +127,59 @@ impl El {
     #[inline]
     pub fn set_h_full(&mut self) -> &mut Self {
         self.style.set_height(percent(1.0));
+        self
+    }
+    /// Height as a fraction of the parent's (CSS `height: 40%` is `.h_frac(0.4)`).
+    ///
+    /// ```
+    /// # use rune::{col, el};
+    /// # let _ =
+    /// col().h(200.0).child(el().h_frac(0.4))
+    /// # ;
+    /// ```
+    #[inline]
+    pub fn h_frac(mut self, f: f32) -> Self {
+        self.set_h_frac(f);
+        self
+    }
+    /// [`El::h_frac`] in place.
+    ///
+    /// ```
+    /// # use rune::el;
+    /// let mut e = el();
+    /// e.set_h_frac(0.4);
+    /// ```
+    #[inline]
+    pub fn set_h_frac(&mut self, f: f32) -> &mut Self {
+        self.style.set_height(percent(f));
+        self
+    }
+    /// Fit height to content without stretching across a row (CSS `height: fit-content`).
+    ///
+    /// Keeps `align-self` at `auto`, so a child hugs its content height inside a stretching
+    /// `row()` while still deferring to a parent's cross-axis alignment (such as `row().center_y()`).
+    ///
+    /// ```
+    /// # use rune::{col, text};
+    /// # let _ =
+    /// col().h_fit().py(6.0).child(text("Badge"))
+    /// # ;
+    /// ```
+    #[inline]
+    pub fn h_fit(mut self) -> Self {
+        self.set_h_fit();
+        self
+    }
+    /// [`El::h_fit`] in place.
+    ///
+    /// ```
+    /// # use rune::col;
+    /// let mut e = col();
+    /// e.set_h_fit();
+    /// ```
+    #[inline]
+    pub fn set_h_fit(&mut self) -> &mut Self {
+        self.style.set_height(Dimension::fit_content());
         self
     }
     /// Take a `g` share of the free space along the parent's main axis (CSS `flex: g 1 0`).
@@ -372,6 +454,33 @@ impl El {
         self.style.set_align_self(Some(AlignSelf::STRETCH));
         self
     }
+    /// Reset this element's cross-axis alignment to defer to the parent's `align-items`
+    /// (CSS `align-self: auto`).
+    ///
+    /// ```
+    /// # use rune::el;
+    /// # let control = el();
+    /// # let _ =
+    /// control.self_start().self_auto()
+    /// # ;
+    /// ```
+    #[inline]
+    pub fn self_auto(mut self) -> Self {
+        self.set_self_auto();
+        self
+    }
+    /// [`El::self_auto`] in place.
+    ///
+    /// ```
+    /// # use rune::el;
+    /// # let mut control = el();
+    /// control.set_self_auto();
+    /// ```
+    #[inline]
+    pub fn set_self_auto(&mut self) -> &mut Self {
+        self.style.set_align_self(None);
+        self
+    }
     /// Pack children at the start of the main axis (CSS `justify-content: flex-start`).
     #[inline]
     pub fn justify_start(mut self) -> Self {
@@ -406,6 +515,9 @@ impl El {
         self.style.set_justify_content(JustifyContent::SPACE_EVENLY);
         self
     }
+    /// Minimum width in points. Preserved by [`El::shrink`] and the single-line truncation
+    /// builders in either call order; pass `.min_w(0.0)` after an earlier explicit minimum to
+    /// override it down to zero.
     #[inline]
     pub fn min_w(mut self, w: f32) -> Self {
         self.set_min_w(w);
@@ -458,10 +570,14 @@ impl El {
     /// scroll viewport inside it never gets to scroll. Put `.min_h(0.0)` on each flex column
     /// between the bounded ancestor and the viewport:
     ///
-    /// ```ignore
+    /// ```
+    /// # use rune::{ScrollSpec, col, el};
+    /// # let (header, list) = (el(), el());
+    /// # let _ =
     /// col().h_full().child(header).child(
     ///     col().grow(1.0).min_h(0.0).child(col().scroll(ScrollSpec { stick_bottom: false }).grow(1.0).child(list)),
     /// )
+    /// # ;
     /// ```
     #[inline]
     pub fn min_h(mut self, h: f32) -> Self {
@@ -531,17 +647,39 @@ impl El {
         self.style.set_pad_right(p);
         self
     }
-    /// Allow shrinking below content size along the parent's main axis.
+    /// Sets `flex-shrink: 1` and lowers an automatic `min-width` to `0`, preserving any explicit
+    /// [`El::min_w`] regardless of call order and leaving `min-height` untouched (nested vertical
+    /// flex columns still need explicit [`El::min_h`]`(0.0)`). To override an earlier explicit
+    /// minimum down to zero, call `.min_w(0.0)` after.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el, row};
+    ///
+    /// let mut rt = Runtime::new(
+    ///     (),
+    ///     |_: &(), _| row().w(100.0)
+    ///         .child(el().key("a").w(300.0).min_w(160.0).shrink())
+    ///         .child(el().key("b").w(300.0).shrink().min_w(160.0)),
+    ///     (100.0, 100.0),
+    ///     Env::new(true, 1.0),
+    /// );
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.presented("a").unwrap().0[2], 160.0);
+    /// assert_eq!(rt.presented("b").unwrap().0[2], 160.0);
+    /// ```
     #[inline]
     pub fn shrink(mut self) -> Self {
         self.set_shrink();
         self
     }
-    /// [`El::shrink`] in place.
+    /// [`El::shrink`] in place: sets `flex-shrink: 1` and lowers an automatic `min-width` to `0`
+    /// while preserving any explicit [`El::min_w`] and leaving `min-height` untouched.
     #[inline]
     pub fn set_shrink(&mut self) -> &mut Self {
         self.style.set_flex_shrink(1.0);
-        self.style.set_min_width(length(0.0));
+        if self.style.min_size().width.is_auto() {
+            self.style.set_min_width(length(0.0));
+        }
         self
     }
     /// Lay children out in `n` equal columns, each as wide as the widest child needs (CSS
@@ -549,6 +687,71 @@ impl El {
     /// Children fill the cells in order unless placed with `grid_cell`.
     pub fn equal_columns(mut self, n: usize) -> Self {
         self.style.set_equal_columns(n);
+        self
+    }
+    /// Lay children out in as many equal columns of at least `min_width` points as fit the
+    /// element's width (CSS `grid-template-columns: repeat(auto-fit, minmax(min_width, 1fr))`).
+    ///
+    /// Empty trailing tracks collapse when fewer children exist than columns that fit, so a
+    /// single row of items stretches across the full width; a non-positive or non-finite
+    /// `min_width` falls back to one full-width column (`1fr`).
+    ///
+    /// ```
+    /// # use rune::{col, el};
+    /// # let _ =
+    /// el().w_full().auto_fit_columns(240.0).gap(12.0)
+    ///     .child(col().h(60.0))
+    ///     .child(col().h(60.0))
+    /// # ;
+    /// ```
+    #[inline]
+    pub fn auto_fit_columns(mut self, min_width: f32) -> Self {
+        self.set_auto_fit_columns(min_width);
+        self
+    }
+    /// [`El::auto_fit_columns`] in place.
+    ///
+    /// ```
+    /// # use rune::el;
+    /// let mut e = el().w_full();
+    /// e.set_auto_fit_columns(240.0);
+    /// ```
+    #[inline]
+    pub fn set_auto_fit_columns(&mut self, min_width: f32) -> &mut Self {
+        self.style.set_auto_fit_columns(min_width);
+        self
+    }
+    /// Lay children out in as many equal columns of at least `min_width` points as fit the
+    /// element's width, keeping empty trailing tracks (CSS
+    /// `grid-template-columns: repeat(auto-fill, minmax(min_width, 1fr))`).
+    ///
+    /// Unlike [`El::auto_fit_columns`], when fewer children exist than columns that fit, each
+    /// child keeps one column's share instead of expanding into the unused trailing tracks. A
+    /// non-positive or non-finite `min_width` falls back to one full-width column (`1fr`).
+    ///
+    /// ```
+    /// # use rune::{col, el};
+    /// # let _ =
+    /// el().w_full().auto_fill_columns(240.0).gap(12.0)
+    ///     .child(col().h(60.0))
+    ///     .child(col().h(60.0))
+    /// # ;
+    /// ```
+    #[inline]
+    pub fn auto_fill_columns(mut self, min_width: f32) -> Self {
+        self.set_auto_fill_columns(min_width);
+        self
+    }
+    /// [`El::auto_fill_columns`] in place.
+    ///
+    /// ```
+    /// # use rune::el;
+    /// let mut e = el().w_full();
+    /// e.set_auto_fill_columns(240.0);
+    /// ```
+    #[inline]
+    pub fn set_auto_fill_columns(&mut self, min_width: f32) -> &mut Self {
+        self.style.set_auto_fill_columns(min_width);
         self
     }
     /// Place this child of an `equal_columns` element in `column` (0-based) of the first row.
@@ -588,11 +791,14 @@ impl El {
     /// text element) inside this one.
     pub fn cursor(mut self, cursor: Cursor) -> Self {
         self.handlers.cursor = Some(cursor);
+        // The app's own cursor, which `El::selection_enabled(false)` leaves alone.
+        if let Some(t) = &mut self.text && t.flags.has(crate::el::text_spec::TextFlags::SELECTABLE_CURSOR) { t.flags.set(crate::el::text_spec::TextFlags::SELECTABLE_CURSOR, false); }
         self
     }
-    /// Pressing this element moves the window, as a title bar does, and a double press zooms or
-    /// minimises it as the system's titlebar setting says. Hit targets inside it (buttons,
-    /// fields) keep their presses.
+    /// Pressing this element moves the window (or a window-backed overlay; pair with `.hit()`
+    /// under `OverlayInput::Regions`), and on ordinary non-panel windows a double press zooms or
+    /// minimises it as the system's titlebar setting says (overlays and macOS non-activating
+    /// panels ignore the double press). Hit targets inside it keep their presses.
     pub fn window_drag(mut self) -> Self {
         self.flags.set_window_drag(WindowDrag::Drag);
         self
@@ -604,6 +810,31 @@ impl El {
     /// Like any hit target, it takes presses from what lies under it.
     pub fn no_window_drag(mut self) -> Self {
         self.flags.set_window_drag(WindowDrag::NoDrag);
+        self
+    }
+    /// Pressing this element starts an interactive OS/compositor-driven window resize from
+    /// `edge` (Win32 sizing borders, X11 `_NET_WM_MOVERESIZE`, Wayland `xdg_toplevel.resize`),
+    /// for borderless windows that draw their own frame.
+    ///
+    /// While hovered, the element shows the matching resize cursor (`Cursor::ResizeNs`,
+    /// `Cursor::ResizeEw`, `Cursor::ResizeNwse`, or `Cursor::ResizeNesw`) unless an explicit
+    /// [`El::cursor`] is set on it. Interactive children, [`El::no_window_drag`], inert
+    /// subtrees, and active modals block the resize just as they block [`El::window_drag`].
+    /// Ignored on macOS, on the web, in overlays, and in headless runs (custom hosts and
+    /// headless tests observe the edge via
+    /// [`Runtime::take_resize_action`](crate::Runtime::take_resize_action)).
+    ///
+    /// ```
+    /// # use rune::{ResizeEdge, el};
+    /// # let _ =
+    /// el().pin(None, None, Some(0.0), Some(0.0))
+    ///     .size(12.0, 12.0)
+    ///     .window_resize(ResizeEdge::SouthEast)
+    /// # ;
+    /// ```
+    pub fn window_resize(mut self, edge: crate::ResizeEdge) -> Self {
+        self.flags.set_window_drag(WindowDrag::Resize(edge));
+        self.cold_mut().window_resize = Some(edge);
         self
     }
     /// The caret of an editor the app draws itself rather than with `text_input`: while this
@@ -621,9 +852,32 @@ impl El {
     /// its character) instead of the character the layout makes with Option, and the input method
     /// composes nothing for it (winit's `OptionAsAlt::Both`): a terminal's Option-as-Meta. It
     /// changes nothing elsewhere, nor while `on` is false.
-    pub fn ime_option_as_alt(mut self, on: bool) -> Self {
-        if on || !self.cold.is_empty() {
-            self.cold_mut().option_as_alt = on;
+    ///
+    /// To treat only the left or only the right Option key as Alt while leaving the other free for
+    /// layout characters, use [`Self::ime_option_as_alt_mode`].
+    pub fn ime_option_as_alt(self, on: bool) -> Self {
+        self.ime_option_as_alt_mode(crate::OptionAsAlt::from(on))
+    }
+    /// With [`Self::ime_cursor`]: on macOS, choose which Option key acts as Alt while this caret
+    /// has the input method (winit's `OptionAsAlt`: `None`, `OnlyLeft`, `OnlyRight`, `Both`).
+    ///
+    /// Any key pressed with a selected Option key arrives as the key it is on with `mods.alt`
+    /// (`Tx::key_base` its character) instead of the character the keyboard layout composes, and
+    /// the input method composes nothing for it. An unselected Option key keeps composing the
+    /// layout's characters (for example, right Option on a German layout still types `[` and `@`
+    /// while [`OptionAsAlt::Left`](crate::OptionAsAlt::Left) is active). Ignored off macOS,
+    /// ignored while `mode` is [`OptionAsAlt::None`](crate::OptionAsAlt::None), and reset to
+    /// `None` whenever a text field or another caret takes the input method.
+    ///
+    /// ```
+    /// use rune::{OptionAsAlt, el};
+    ///
+    /// let caret = el().ime_cursor().ime_option_as_alt_mode(OptionAsAlt::Left);
+    /// # let _ = caret;
+    /// ```
+    pub fn ime_option_as_alt_mode(mut self, mode: crate::OptionAsAlt) -> Self {
+        if mode != crate::OptionAsAlt::None || !self.cold.is_empty() {
+            self.cold_mut().option_as_alt = mode;
         }
         self
     }
@@ -647,11 +901,15 @@ impl El {
     /// coordinates at any zoom, and a handler that only moves a [`Live`](crate::Live) value
     /// (a crosshair) says so with [`Tx::live_only`].
     ///
-    /// ```ignore
+    /// ```
+    /// # use rune::{Live, el};
+    /// # struct Canvas { crosshair: Live<[f32; 2]> }
+    /// # let _ = el()
     /// .on_pointer_move_local(|s: &mut Canvas, p, tx| {
     ///     s.crosshair.set([p.x, p.y]);
     ///     tx.live_only();
     /// })
+    /// # ;
     /// ```
     #[track_caller]
     pub fn on_pointer_move_local<S: 'static>(mut self, f: impl Fn(&mut S, PointerEvent, &mut Tx) + 'static) -> Self {
@@ -730,6 +988,43 @@ impl El {
         self
     }
 
+    /// Track whether the pointer is still inside this element's hit bounds and inside the window
+    /// during a held press, rather than holding [`Self::on_hover_change`] active until release.
+    /// Moving a held press outside this element's clipped (and `press_scale`- /
+    /// `press_offset`-compensated) bounds, or receiving a host pointer-leave while captured,
+    /// fires `on_hover_change(false)` and retargets hover/press paint tracks off; moving back
+    /// inside before release fires `on_hover_change(true)` and restores them without ending
+    /// pointer capture or interrupting drags.
+    ///
+    /// Off by default so ancestors and drag containers keep Rune's drag-friendly retention.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, col, el};
+    /// # #[derive(Default)] struct S { inside: Vec<bool> }
+    /// # fn view(_: &S, _: &mut Cx<S>) -> El {
+    /// col().size(200.0, 100.0).child(
+    ///     el().key("btn").size(80.0, 40.0)
+    ///         .hover_tracks_bounds()
+    ///         .on_press(|_: &mut S| {})
+    ///         .on_hover_change(|s: &mut S, inside, _| s.inside.push(inside)),
+    /// )
+    /// # }
+    /// # let mut rt = Runtime::new(S::default(), view, (200.0, 100.0), Env::new(true, 1.0));
+    /// # rt.frame(0.0);
+    /// # rt.pointer_move(20.0, 20.0);
+    /// # rt.pointer_down(20.0, 20.0);
+    /// # rt.frame(0.0);
+    /// # rt.pointer_move(150.0, 20.0);
+    /// # rt.frame(0.0);
+    /// # rt.pointer_move(20.0, 20.0);
+    /// # rt.frame(0.0);
+    /// # assert_eq!(rt.state.inside, [true, false, true]);
+    /// ```
+    pub fn hover_tracks_bounds(mut self) -> Self {
+        self.handlers.hover_tracks_bounds = true;
+        self
+    }
+
     #[doc(hidden)]
     pub fn wrap_scroll_area(mut self, fallback_site: (&'static str, u32, u32)) -> (String, String, Self, Self) {
         let key = self.key.clone().unwrap_or_else(|| {
@@ -745,13 +1040,95 @@ impl El {
         let mut outer = col().key(area.clone());
         outer.style = self.style.take_box_placement();
         if let Some(c) = self.cold.get_mut_if_some() {
-            let (fit, above, transition) = (std::mem::replace(&mut c.aspect_fit, 0.0), c.above.take(), c.transition.take());
-            if fit > 0.0 || above.is_some() || transition.is_some() {
+            let (fit, above, above_boundary, transition) = (std::mem::replace(&mut c.aspect_fit, 0.0), c.above.take(), c.above_boundary.take(), c.transition.take());
+            if fit > 0.0 || above.is_some() || above_boundary.is_some() || transition.is_some() {
                 let o = outer.cold_mut();
-                (o.aspect_fit, o.above, o.transition) = (fit, above, transition);
+                (o.aspect_fit, o.above, o.above_boundary, o.transition) = (fit, above, above_boundary, transition);
             }
         }
         outer.vis.cold_mut().clip_to_content = true;
         (area, key, outer, self)
+    }
+
+    /// Runs `f` during flattening once this element's full tree path is known, merging any
+    /// handlers and overlay children `f` adds into the flattened node. Multiple calls chain in
+    /// order. For components like `rune-kit`'s `ScrollBar` whose state and targets scope by tree
+    /// path even though elements build bottom-up before ancestors' keys attach.
+    #[doc(hidden)]
+    pub fn bind_path(mut self, f: impl Fn(&str, &mut PathBind) + 'static) -> Self {
+        let cold = self.cold_mut();
+        cold.on_path = Some(match cold.on_path.take() {
+            Some(prev) => Rc::new(move |path, bind| {
+                prev(path, bind);
+                f(path, bind);
+            }),
+            None => Rc::new(f),
+        });
+        self
+    }
+}
+
+/// What [`El::bind_path`] can attach once an element's resolved tree path is known: chained
+/// pointer, hover and scroll-offset handlers, and overlay children.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct PathBind {
+    pub(crate) on_pointer_move: Option<Rc<dyn Fn(PointerEvent, &mut Tx)>>,
+    pub(crate) on_hover_change: Option<Rc<dyn Fn(bool, &mut Tx)>>,
+    pub(crate) on_scroll_offset: Option<ScrollOffsetFn>,
+    #[cfg(debug_assertions)]
+    pub(crate) pointer_move_site: Option<&'static std::panic::Location<'static>>,
+    #[cfg(debug_assertions)]
+    pub(crate) hover_change_site: Option<&'static std::panic::Location<'static>>,
+    pub(crate) children: Vec<El>,
+}
+
+impl PathBind {
+    #[track_caller]
+    pub fn on_pointer_move_any(&mut self, f: impl Fn(PointerEvent, &mut Tx) + 'static) -> &mut Self {
+        self.on_pointer_move = Some(match self.on_pointer_move.take() {
+            Some(prev) => Rc::new(move |p, tx| {
+                prev(p, tx);
+                let prev_live = std::mem::take(&mut tx.live_only);
+                f(p, tx);
+                tx.live_only &= prev_live;
+            }),
+            None => Rc::new(f),
+        });
+        #[cfg(debug_assertions)]
+        { self.pointer_move_site = Some(std::panic::Location::caller()); }
+        self
+    }
+
+    #[track_caller]
+    pub fn on_hover_change_any(&mut self, f: impl Fn(bool, &mut Tx) + 'static) -> &mut Self {
+        self.on_hover_change = Some(match self.on_hover_change.take() {
+            Some(prev) => Rc::new(move |inside, tx| {
+                prev(inside, tx);
+                let prev_live = std::mem::take(&mut tx.live_only);
+                f(inside, tx);
+                tx.live_only &= prev_live;
+            }),
+            None => Rc::new(f),
+        });
+        #[cfg(debug_assertions)]
+        { self.hover_change_site = Some(std::panic::Location::caller()); }
+        self
+    }
+
+    pub fn on_scroll_offset(&mut self, f: impl Fn(crate::ScrollPos) + 'static) -> &mut Self {
+        self.on_scroll_offset = Some(match self.on_scroll_offset.take() {
+            Some(prev) => Rc::new(move |at| {
+                prev(at);
+                f(at);
+            }),
+            None => Rc::new(f),
+        });
+        self
+    }
+
+    pub fn child(&mut self, child: El) -> &mut Self {
+        self.children.push(child);
+        self
     }
 }

@@ -34,6 +34,8 @@ pub(crate) struct ScrollTables {
     pub(super) wheel_lock: scroll_x::WheelLock,
     /// Whole notches of a mouse wheel ease where the platform's browsers do (`Runtime::set_wheel_glide`).
     wheel_glide: bool,
+    /// Optional override for window points scrolled per mouse-wheel line/notch (`None` = platform default).
+    wheel_line: Option<f32>,
 }
 
 impl ScrollTables {
@@ -49,6 +51,7 @@ impl ScrollTables {
             requests: Default::default(),
             wheel_lock: Default::default(),
             wheel_glide: true,
+            wheel_line: None,
         }
     }
 
@@ -59,8 +62,23 @@ impl ScrollTables {
     }
 
     #[inline]
+    pub(in crate::runtime) fn wheel_glide(&self) -> bool {
+        self.wheel_glide
+    }
+
+    #[inline]
     pub(in crate::runtime) fn set_wheel_glide(&mut self, on: bool) {
         self.wheel_glide = on;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn wheel_line(&self) -> Option<f32> {
+        self.wheel_line
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_wheel_line(&mut self, points: Option<f32>) {
+        self.wheel_line = points.and_then(crate::app::normalize_wheel_line);
     }
 
     #[inline]
@@ -104,8 +122,8 @@ impl ScrollTables {
     }
 
     #[inline]
-    pub(in crate::runtime) fn wheel_vertical_run(&mut self, now: f64, x: f32, y: f32, dy: f32) -> Option<NodeId> {
-        self.wheel_lock.vertical_run(now, x, y, dy)
+    pub(in crate::runtime) fn wheel_vertical_run(&mut self, now: f64, x: f32, y: f32, dy: f32, mods: crate::Mods, phased: bool) -> Option<NodeId> {
+        self.wheel_lock.vertical_run(now, x, y, dy, mods, phased)
     }
 
     #[inline]
@@ -114,8 +132,8 @@ impl ScrollTables {
     }
 
     #[inline]
-    pub(in crate::runtime) fn ran_wheel_vertical(&mut self, id: NodeId, now: f64, x: f32, y: f32, dy: f32, moved: bool, held: bool) {
-        self.wheel_lock.ran_vertical(id, now, x, y, dy, moved, held);
+    pub(in crate::runtime) fn ran_wheel_vertical(&mut self, id: NodeId, now: f64, x: f32, y: f32, dy: f32, mods: crate::Mods, phased: bool, moved: bool, held: bool) {
+        self.wheel_lock.ran_vertical(id, now, x, y, dy, mods, phased, moved, held);
     }
 
     /// A user or explicit scroll ends the holds and reveals that would pull the view back.
@@ -167,6 +185,9 @@ pub(in crate::runtime) enum Event<'a> {
     Cancel,
     /// An explicit destination wins over a reveal for its whole lifetime; holds stay.
     Destination,
+    /// `Tx::stop_scroll` on `viewport`: drop any pending reveal targeting it, leaving other
+    /// viewports' reveals and holds alone.
+    Stop { viewport: &'a str },
 }
 
 /// What placing a reveal asks of its viewport.
@@ -275,6 +296,7 @@ impl Transition for Event<'_> {
             }
             Event::Cancel => { requests.keeps.clear(); requests.reveals.clear(); }
             Event::Destination => requests.reveals.clear(),
+            Event::Stop { viewport } => requests.reveals.retain(|r| r.viewport != viewport),
         }
         Effects::none()
     }
@@ -318,9 +340,12 @@ where G: Fn(&str) -> bool, A: Fn(&str) -> bool, M: Fn(&Reveal) -> bool {
 }
 
 impl RuntimeCore {
-    /// Resolve reveals and destinations against the tree from the update that requested them.
+    /// Resolve stops, reveals and destinations against the tree from the update that requested them.
     pub(in crate::runtime) fn finish_scroll_requests(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, follow: bool) {
         let destination = !tx.scroll_bottom.is_empty() || !tx.scroll_pages.is_empty() || !tx.scroll_offsets.is_empty();
+        let stops = !tx.scroll_stops.is_empty();
+        if tx.scroll_to.is_empty() && !destination && !stops && !follow { return; }
+        if stops { self.stop_scrolls(std::mem::take(&mut tx.scroll_stops)); }
         if tx.scroll_to.is_empty() && !destination && !follow { return; }
         self.drop_scroll_holds();
         for r in tx.scroll_to.drain(..) { self.reveal_row(app, &r, tx.commit.snaps()); }

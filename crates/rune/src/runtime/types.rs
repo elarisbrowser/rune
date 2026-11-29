@@ -12,6 +12,21 @@ pub(super) enum RowLayout {
     Horizontal,
 }
 
+/// Authored placeholder preserved once `LiveText` overwrites `TextSpec::content`, so layout
+/// re-measures (window resize, memo reuse, virtual remount) keep the reserved placeholder box
+/// instead of measuring the current live string.
+#[derive(Clone)]
+pub(in crate::runtime) struct LivePlaceholder {
+    /// Cased authored placeholder string (matching `TextSpec::content` before latching).
+    pub(in crate::runtime) content: String,
+    /// Placeholder `TextSpec::shape` key at the flattened scale.
+    pub(in crate::runtime) shape: Option<(u32, u64)>,
+    /// Authored placeholder `inline_boxes` (empty when the text has no `El::inline` children).
+    pub(in crate::runtime) inline_boxes: Vec<crate::text::InlineBoxRun>,
+    /// Cached unwrapped `(scale_bits, width, height)` in logical points for `!spec.wrap`.
+    pub(in crate::runtime) single_line_size: Option<(u32, f32, f32)>,
+}
+
 /// Rarely set per-node metadata, motion overrides, accessibility, live bindings and container
 /// specs, kept behind `Cold<NodeCold>` so common nodes stay under four hundred bytes.
 #[derive(Clone)]
@@ -22,14 +37,26 @@ pub(crate) struct NodeCold {
     pub(super) live: Vec<crate::live::Bound>,
     /// The run a cell measures and draws from (see `El::advance_in`).
     pub(super) run_layout: Option<Rc<crate::text::RunLayout>>,
+    /// Verified tabular-digit glyph substitution for a single-line `LiveText` node.
+    pub(super) tabular_layout: Option<Rc<crate::text::TabularGlyphs>>,
     pub(super) live_text_seen: Option<u128>,
+    /// Authored placeholder preserved once `LiveText` overwrites `TextSpec::content`, so layout
+    /// re-measures keep the reserved placeholder size.
+    pub(super) live_placeholder: Option<Box<LivePlaceholder>>,
     pub(super) looping: Option<Box<rune_motion::LoopSpec>>,
+    pub(super) loop_times: Option<u32>,
+    pub(super) frame_motion: Option<Box<rune_motion::Anim>>,
     pub(super) opacity_motion: Option<Box<rune_motion::Anim>>,
     pub(super) lead: Option<(Spring, Spring)>,
     pub(super) transition: Option<Box<Transition>>,
+    pub(super) transition_motion: Option<Box<(rune_motion::Anim, rune_motion::Anim)>>,
+    pub(super) enter_in_instant: bool,
     /// `El::matched` id, with the element's own (not inherited) layout spring.
     pub(super) matched: Option<(Rc<str>, Option<Spring>)>,
+    pub(super) matched_motion: Option<Box<rune_motion::Anim>>,
     pub(super) above: Option<crate::el::Anchor>,
+    pub(super) above_boundary: Option<String>,
+    pub(super) resolved_anchor: Option<(crate::Side, crate::Align)>,
     pub(crate) scroll: Option<ScrollSpec>,
     pub(super) scroll_axes: crate::el::ScrollAxes,
     pub(super) scroll_edges: crate::el::ScrollEdges,
@@ -45,7 +72,7 @@ pub(crate) struct NodeCold {
     pub(super) pixel_aspect: Option<f32>,
     /// `El::aspect_fit`: the ratio and the element's own style, which the fitted size replaces.
     pub(super) aspect_fit: Option<Box<(f32, CompactStyle)>>,
-    pub(super) material: Option<crate::SystemMaterial>,
+    pub(super) material: Option<(crate::SystemMaterial, crate::MaterialParams)>,
     /// `El::help`.
     pub(crate) help: Option<String>,
     /// `El::help_when_truncated`.
@@ -54,6 +81,8 @@ pub(crate) struct NodeCold {
     pub(super) help_side: Option<crate::Side>,
     /// `El::help_open`.
     pub(super) help_open: bool,
+    /// `El::data`.
+    pub(super) data: Vec<crate::el::data::ElData>,
     #[cfg(debug_assertions)]
     pub(super) scroll_source: Option<&'static std::panic::Location<'static>>,
 }
@@ -65,16 +94,23 @@ impl crate::cold::Empty for NodeCold {
         label: None,
         live: Vec::new(),
         run_layout: None,
+        tabular_layout: None,
         live_text_seen: None,
+        live_placeholder: None,
         looping: None,
+        loop_times: None,
+        frame_motion: None,
         opacity_motion: None,
         lead: None,
         transition: None,
+        transition_motion: None,
+        enter_in_instant: false,
         matched: None,
-        above: None,
+        matched_motion: None,
+        above: None, above_boundary: None, resolved_anchor: None,
         scroll: None,
         scroll_axes: crate::el::ScrollAxes::Y,
-        scroll_edges: crate::el::ScrollEdges { fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0, anchor: false },
+        scroll_edges: crate::el::ScrollEdges { fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0, anchor: false, no_anchor: false },
         wheel_scrolls: None,
         sticky: None,
         growth: None,
@@ -87,6 +123,7 @@ impl crate::cold::Empty for NodeCold {
         help_cut: false,
         help_side: None,
         help_open: false,
+        data: Vec::new(),
         #[cfg(debug_assertions)]
         scroll_source: None,
     };
@@ -135,6 +172,8 @@ pub(crate) struct Node {
     pub(super) whole: bool,
     /// Inside an `El::inert` subtree (this element or an ancestor).
     pub(crate) inert: bool,
+    /// Inside an `El::selection_enabled(false)` subtree no `true` reopens: its texts don't select.
+    pub(crate) selection_off: bool,
     /// The direction it lays out in (`El::dir`, its own or inherited): right to left, its
     /// children's x mirror inside it and its inset's sides swap.
     pub(crate) flow: crate::el::Flow,
@@ -149,12 +188,18 @@ pub(crate) struct Node {
     pub(super) virtual_mount: bool,
     /// Built from `El::virtualize` or `El::virtual_rows`.
     pub(super) virtual_list: bool,
+    /// Built from `El::virtual_items`.
+    pub(super) virtual_items: bool,
     /// `El::selection_group`.
     pub(super) selection_group: bool,
     pub(super) window_drag: crate::el::WindowDrag,
     pub(super) ime_cursor: bool,
-    /// `El::ime_option_as_alt`.
-    pub(super) ime_option_as_alt: bool,
+    /// `El::ime_option_as_alt` / `El::ime_option_as_alt_mode`.
+    pub(super) ime_option_as_alt: crate::OptionAsAlt,
+    /// Participates in its parent's normal flow (`position != Absolute && display != None`).
+    pub(super) in_flow: bool,
+    /// Exiting in-flow child whose main-axis slot is collapsing analytically (`hold_layout`).
+    pub(super) collapsing: bool,
     /// Placeholder left in `self.nodes` after `try_reuse_memo` moves a node into the new pass.
     pub(super) moved_stub: bool,
     /// A new one each time it's built from its element; a node a region keeps keeps it
@@ -180,6 +225,13 @@ impl Node {
     pub(super) fn clear_run_layout(&mut self) {
         if self.cold.get().is_some_and(|c| c.run_layout.is_some()) {
             self.cold_mut().run_layout = None;
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear_tabular_layout(&mut self) {
+        if self.cold.get().is_some_and(|c| c.tabular_layout.is_some()) {
+            self.cold_mut().tabular_layout = None;
         }
     }
 
@@ -217,6 +269,7 @@ impl Node {
             streaming: false,
             whole: false,
             inert: false,
+            selection_off: old.selection_off,
             flow: old.flow,
             directed: old.directed,
             pin: old.pin,
@@ -224,20 +277,27 @@ impl Node {
             group_fade: old.group_fade,
             virtual_mount: false,
             virtual_list: false,
+            virtual_items: false,
             selection_group: false,
             window_drag: crate::el::WindowDrag::None,
             ime_cursor: false,
-            ime_option_as_alt: false,
+            ime_option_as_alt: crate::OptionAsAlt::None,
+            in_flow: old.in_flow,
+            collapsing: false,
             moved_stub: true,
             epoch: 0,
         }
     }
 
-    /// Its hover track's curves: its own `El::hover_motion`, else the inherited
-    /// `El::hover_motion_within` pair.
+    /// Its hover track's curves: its own explicit `El::hover_motion`, else the inherited
+    /// `El::hover_motion_within` pair, else a theme/token default (`El::token_hover_motion`).
     #[inline]
     pub(super) fn hover_motion(&self) -> Option<(Anim, Anim)> {
-        self.vis.hover_motion.as_deref().or(self.hover_within.as_deref()).copied()
+        if self.vis.hover_motion_default {
+            self.hover_within.as_deref().or(self.vis.hover_motion.as_deref()).copied()
+        } else {
+            self.vis.hover_motion.as_deref().or(self.hover_within.as_deref()).copied()
+        }
     }
 
     #[inline]
@@ -283,109 +343,6 @@ impl AnimSource {
 
     pub fn names(bits: u16) -> Vec<&'static str> {
         Self::NAMES.iter().enumerate().filter(|(i, _)| bits & (1 << i) != 0).map(|(_, n)| *n).collect()
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Inh {
-    pub(super) opacity: f32,
-    pub(super) paint_opacity: f32,
-    /// `El::stuck_fade`: how much of a stuck header's first child (its title) shows.
-    pub(super) first_fade: f32,
-    pub(super) clip: [f32; 4],
-    pub(super) fade: [f32; 4],
-    pub(super) fade_origin: [f32; 4],
-    /// Paint clips are consumed by isolation; logical clips remain for hit tests/inspection.
-    pub(super) paint_clip: [f32; 4],
-    pub(super) paint_fade: [f32; 4],
-    pub(super) paint_fade_origin: [f32; 4],
-    pub(super) rounded: Option<([f32; 4], [f32; 4])>,
-    /// Ancestors' scales, composed: a point `x` (points, with `dx`/`dy` applied) draws at
-    /// `anchor_to + (x - anchor) * scale`. The anchors differ when scales nest.
-    pub(super) scale: f32,
-    pub(super) anchor: [f32; 2],
-    pub(super) anchor_to: [f32; 2],
-    pub(super) blur: f32,
-    /// Vertical offset in points from scroll viewports and growth rows above.
-    pub(super) dy: f32,
-    /// Horizontal offset in points: a matched flight centring its scaled children.
-    pub(super) dx: f32,
-    /// The part of `dx`/`dy` from flights' covers above. A flight nested in another travels its
-    /// own root-space path, so it drops this.
-    pub(super) cover: [f32; 2],
-    /// The clip, fade and fade origin outside the nearest flight above, for a flight nested in it.
-    pub(super) outer: Option<[[f32; 4]; 3]>,
-    pub(super) mark: u32,
-    /// The nearest hover group's hover amount (0-1), for `group_*` styles.
-    pub(super) group: f32,
-    /// The nearest `El::press_color` above or here, and how far a press on it is held (0-1).
-    pub(super) pressed: f32,
-    pub(super) press_to: Option<Color>,
-    /// `opacity` with each `El::group_opacity` at its hovered level: a press where the pointer
-    /// hovers the group finds what the hover shows, before a frame has drawn it.
-    pub(super) hit_opacity: f32,
-    /// The nearest hover group's rect in points (x0, y0, x1, y1): where a pointer hovers it.
-    pub(super) group_rect: [f32; 4],
-    /// How `scale` is changing, which decides how text rasterizes under it.
-    pub(super) scale_motion: ScaleMotion,
-    /// `(scale, anchor, anchor_to)` of the ancestors whose scales hold still from the root down,
-    /// as an app-wide zoom does, stopping at the first that moves. Launches and text rasterizing
-    /// keep this part.
-    pub(super) still: (f32, [f32; 2], [f32; 2]),
-    /// `(scale, anchor, anchor_to)` of the ancestors whose scales the app holds or drives (still
-    /// or live), stopping at the first whose scale animates on its own (an entrance, press,
-    /// static scale spring or cover). Matched flights land at this scale.
-    pub(super) held: (f32, [f32; 2], [f32; 2]),
-    /// True once an ancestor above had its own animating scale so descendants stop updating `held`.
-    pub(super) held_moving: bool,
-    /// Inside an active `El::cache` scope: do not cull children against the window viewport.
-    pub(super) in_cache: bool,
-    /// Inside an elided or off-screen `El::cache` scope: skip primitive emission.
-    pub(super) skip_paint: bool,
-    /// Inside an `El::anchored` overlay whose anchor could not be resolved: suppress paint and hits.
-    pub(super) anchor_hidden: bool,
-    /// Ancestors' `El::rotate` layers, composed, as an index into `turn_scratch` plus one
-    /// (0: none): where this subtree's device pixels land. An index keeps `Inh` small.
-    pub(super) turn: u32,
-    pub(super) snap: pixel_snap::Inherit,
-}
-
-/// How a subtree's scale is changing. Text under a still scale rasterizes at its scaled size.
-/// Under a live zoom gesture it steps through logarithmic $2^{1/4}$ buckets and lands on the
-/// exact resting scale once still; under a short spring it samples its rest-size glyphs.
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum ScaleMotion {
-    #[default]
-    Still,
-    /// Bound to a live scale that is actively changing: rasterize at $2^{1/4}$ octave buckets.
-    Live,
-    Moving,
-}
-
-impl ScaleMotion {
-    /// The scale text under `sc` rasterizes at. It draws at `sc`, filtered, when they differ.
-    /// Moving text rasterizes at `rest`, the scale of its nearest still ancestor (an app's zoom,
-    /// say), so text that moves inside a zoomed window stays as crisp as at rest and doesn't
-    /// sharpen when the motion ends.
-    pub(super) fn raster(self, sc: f32, rest: f32) -> f32 {
-        let k = match self {
-            ScaleMotion::Still => sc,
-            ScaleMotion::Live => 2.0f32.powf((sc.max(1e-4).log2() * 4.0).round() * 0.25),
-            ScaleMotion::Moving => rest,
-        };
-        // A tiny or huge raster isn't worth its atlas space; sample the rest size instead.
-        if (1.0 / 16.0..=4.0).contains(&k) { k } else { 1.0 }
-    }
-}
-
-impl Default for Inh {
-    fn default() -> Self {
-        Inh { opacity: 1.0, paint_opacity: 1.0, first_fade: 1.0, clip: NO_CLIP, fade: [0.0; 4], fade_origin: NO_CLIP,
-            paint_clip: NO_CLIP, paint_fade: [0.0; 4], paint_fade_origin: NO_CLIP, rounded: None,
-            scale: 1.0, anchor: [0.0; 2], anchor_to: [0.0; 2], blur: 0.0, dy: 0.0, dx: 0.0, cover: [0.0; 2], outer: None, mark: 0, group: 0.0, pressed: 0.0, press_to: None,
-            hit_opacity: 1.0, group_rect: [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY],
-            scale_motion: ScaleMotion::Still, still: (1.0, [0.0; 2], [0.0; 2]), held: (1.0, [0.0; 2], [0.0; 2]), held_moving: false, in_cache: false, skip_paint: false, anchor_hidden: false, turn: 0,
-            snap: Default::default() }
     }
 }
 
@@ -574,6 +531,11 @@ pub enum TitlebarAction {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameStats {
+    /// View commits run since the runtime started. In debug builds, one self-check commit runs a
+    /// quarter second after the last commit on the next event whose handler called
+    /// [`Tx::live_only`](crate::Tx::live_only) unless
+    /// [`Runtime::check_live_only`](crate::Runtime::check_live_only)`(false)` was called (release
+    /// builds never check), so a test counting commits turns the check off.
     pub commits: u64,
     pub layout_nodes: usize,
     pub glyphs: usize,
@@ -599,7 +561,11 @@ pub(crate) struct TreeState {
     /// Some picture sizes a side from its image's ratio (`pixel_aspect`).
     pub(in crate::runtime) has_pixel_aspect: bool,
     pub(in crate::runtime) has_drawn_layout: bool,
+    pub(in crate::runtime) has_mount: bool,
     pub(in crate::runtime) has_key_up: bool,
+    pub(in crate::runtime) has_any_press: bool,
+    pub(in crate::runtime) has_link_hover: bool,
+    pub(in crate::runtime) has_pointer_lock: bool,
     pub(in crate::runtime) node_index: NodeIndex,
     /// The node ids the last build indexed its scratch by.
     pub(in crate::runtime) built_ids: Vec<NodeId>,
@@ -617,9 +583,11 @@ pub(crate) struct TreeState {
     /// Whether this runtime has an attached playground (`hooks.playground.is_some()`).
     pub(crate) has_playground: bool,
     pub(in crate::runtime) exit_mask: exit_mask::Mask,
-    key_index: key_index::KeyIndex,
+    pub(in crate::runtime) key_index: key_index::KeyIndex,
     /// Packed explicit piecewise-linear scroll-fade stops (`ScrollFade::stops`) for `Globals::flags[2..4]`.
     pub(in crate::runtime) fade_stops: [f32; 2],
+    /// Incremented on each `build()`, for invalidating cached hover snapshots.
+    pub(in crate::runtime) build_gen: u64,
 }
 
 impl TreeState {
@@ -637,7 +605,11 @@ impl TreeState {
             has_cache: false,
             has_pixel_aspect: false,
             has_drawn_layout: false,
+            has_mount: false,
             has_key_up: false,
+            has_any_press: false,
+            has_link_hover: false,
+            has_pointer_lock: false,
             built: false,
             has_playground: false,
             node_index: NodeIndex::default(),
@@ -650,6 +622,7 @@ impl TreeState {
             exit_mask: Default::default(),
             key_index: Default::default(),
             fade_stops: [0.0; 2],
+            build_gen: 0,
         }
     }
 

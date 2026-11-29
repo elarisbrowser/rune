@@ -29,7 +29,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use winit::window::Window;
 
-use super::{Entry, PopupItem, PopupMenu, Session, Show};
+use super::{PopupEntry, PopupItem, PopupMenu, Session, Show};
 use crate::runtime::Waker;
 
 pub(super) const SUPPORTED: bool = true;
@@ -91,7 +91,7 @@ impl Drop for TurnGuard {
 }
 
 /// A menu handed over and waiting for its posted message.
-struct Pending { show: Show, session: Rc<Session>, wake: Option<Waker> }
+struct Pending { show: Show, dark: bool, session: Rc<Session>, wake: Option<Waker> }
 
 /// A menu this thread created, destroyed with its submenus when dropped.
 struct OwnedMenu(HMENU);
@@ -107,7 +107,7 @@ impl Drop for OwnedMenu {
 /// in `session` and `wake` brings the host to read it. False when the window has no Win32
 /// handle. A session cancelled before then never opens; one whose window was hidden by then
 /// answers `None`.
-pub(super) fn show(window: &Arc<Window>, show: Show, session: Rc<Session>, wake: Option<Waker>) -> bool {
+pub(super) fn show(window: &Arc<Window>, show: Show, dark: bool, session: Rc<Session>, wake: Option<Waker>) -> bool {
     let Some(hwnd) = crate::platform::win32::hwnd(window) else { return false };
     // Each menu has its own subclass, named in its message: one handed over earlier whose
     // message hasn't come yet was cancelled, and goes when that message comes.
@@ -115,7 +115,7 @@ pub(super) fn show(window: &Arc<Window>, show: Show, session: Rc<Session>, wake:
     // SAFETY: Win32 calls on a live window owned by this thread; a subclass's data is the
     // `Pending` boxed here, taken back exactly once, by whoever removes the subclass.
     unsafe {
-        let pending = Box::into_raw(Box::new(Pending { show, session, wake }));
+        let pending = Box::into_raw(Box::new(Pending { show, dark, session, wake }));
         if SetWindowSubclass(hwnd, Some(procedure), id, pending as usize) == 0 {
             drop(Box::from_raw(pending));
             return false;
@@ -135,9 +135,6 @@ pub(super) fn stop(_: Tracking) {
     // SAFETY: ends this thread's active menu, which is this session's.
     unsafe { EndMenu() };
 }
-
-/// Menus from now on are dark or light, whatever the system's appearance.
-pub(super) fn scheme(dark: bool) { crate::platform::win32::dark_mode::menus(dark); }
 
 /// The event loop starts on this thread: menus follow the system's app mode until a window
 /// says what it draws, and ask for `turn` while they track.
@@ -228,6 +225,7 @@ fn track(hwnd: HWND, pending: &Pending, pointer: &mut Option<(f32, f32)>) -> Opt
     unsafe {
         // A close or hide in the same turn as the request, after the host handed it over.
         if IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 { return None; }
+        let _menu_theme = crate::platform::win32::dark_mode::scoped_popup_menus(pending.dark);
         let mut ids = Vec::new();
         let menu = build(&pending.show.menu, &mut ids)?;
         let (x, y, params) = placement(hwnd, &pending.show);
@@ -318,15 +316,15 @@ unsafe fn build(menu: &PopupMenu, ids: &mut Vec<String>) -> Option<OwnedMenu> {
         if hmenu.0.is_null() { return None; }
         for entry in &menu.entries {
             match entry {
-                Entry::Item(item) => {
+                PopupEntry::Item(item) => {
                     let Ok(command) = u16::try_from(ids.len() + 1) else { break };
                     let flags = MF_STRING | if item.enabled { 0 } else { MF_GRAYED } | if item.checked { MF_CHECKED } else { 0 };
                     if AppendMenuW(hmenu.0, flags, usize::from(command), wide(&label(item)).as_ptr()) != 0 {
                         ids.push(item.id.clone());
                     }
                 }
-                Entry::Separator => { AppendMenuW(hmenu.0, MF_SEPARATOR, 0, std::ptr::null()); }
-                Entry::Submenu(title, menu, enabled) => {
+                PopupEntry::Separator => { AppendMenuW(hmenu.0, MF_SEPARATOR, 0, std::ptr::null()); }
+                PopupEntry::Submenu { title, menu, enabled } => {
                     let Some(submenu) = build(menu, ids) else { continue };
                     let flags = MF_STRING | MF_POPUP | if *enabled { 0 } else { MF_GRAYED };
                     if AppendMenuW(hmenu.0, flags, submenu.0 as usize, wide(&escape(title)).as_ptr()) != 0 {

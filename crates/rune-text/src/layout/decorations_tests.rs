@@ -77,7 +77,7 @@ fn strike_decorations_per_box_metrics_when_pill_splits_a_line() {
     let origin = [0.0, 0.0];
     let text = "Big @tag small";
     let spans = [Span::new(0, 3).size(40.0)];
-    let pills = [PillChip { start: 4, end: 8, icon: None, bg: None, fg: None, bare: None }];
+    let pills = [PillChip { start: 4, end: 8, icon: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None }];
     let layout = ts.layout_blocks(text, &spans, &[], &pills, TextStyle::new(14.0, 400.0), scale, None, Alignment::Start);
     let line = layout.get(0).expect("single line");
     let (big_y, big_h) = expected_strike(&line, 0, origin[1], scale);
@@ -105,7 +105,9 @@ fn underlined_long_line_scans_items_once_and_matches_underline_edges() {
     let mut ts = TextSystem::default();
     let scale = 2.0;
     let origin = [12.5, 24.0];
-    let src = "A🦀".repeat(400);
+    // Alternating Latin and Greek scripts (both in bundled Inter) splits one span into many
+    // runs on every platform without depending on a system emoji font.
+    let src = "AΩ".repeat(400);
     let spans = [Span::new(0, src.len()).underline(Color::BLACK)];
     let layout = ts.layout_rich(&src, &spans, TextStyle::new(14.0, 400.0), scale, None);
     let line = layout.get(0).expect("single unwrapped line");
@@ -113,7 +115,7 @@ fn underlined_long_line_scans_items_once_and_matches_underline_edges() {
         .items()
         .filter(|item| matches!(item, PositionedLayoutItem::GlyphRun(_)))
         .count();
-    assert!(run_count >= 400, "alternating Latin and emoji should split into many runs (got {run_count})");
+    assert!(run_count >= 400, "alternating Latin and Greek should split into many runs (got {run_count})");
 
     let _ = super::super::underline::take_line_end_item_visits();
     let mut out = Vec::new();
@@ -596,7 +598,7 @@ fn strike_decorations_scales_linearly_with_struck_ranges_and_boxes() {
             let ps = src.len() as u32;
             src.push('p');
             let pe = src.len() as u32;
-            pills.push(PillChip { start: ps, end: pe, icon: None, bg: None, fg: None, bare: None });
+            pills.push(PillChip { start: ps, end: pe, icon: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None });
             if i + 1 < n {
                 src.push(' ');
             }
@@ -654,7 +656,7 @@ fn highlight_decorations_scales_linearly_with_boxes_and_highlights() {
             let ps = src.len() as u32;
             src.push('p');
             let pe = src.len() as u32;
-            pills.push(PillChip { start: ps, end: pe, icon: None, bg: None, fg: None, bare: None });
+            pills.push(PillChip { start: ps, end: pe, icon: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None });
             if i + 1 < n {
                 src.push(' ');
             }
@@ -837,6 +839,9 @@ fn strike_and_highlight_match_reference_for_unsorted_overlaps_bidi_and_paragraph
             spans: &p_spans,
             blocks: &[],
             pills: &[],
+            span_boxes: &[],
+        inline_boxes: &[],
+            text_indent: 0.0,
             style: TextStyle::new(14.0, 400.0),
             shape_key: None,
             wrap_anywhere: false,

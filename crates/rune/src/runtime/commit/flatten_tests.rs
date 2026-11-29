@@ -57,6 +57,7 @@ fn run_flatten<E: FlattenEl>(el: E, foreground: Option<Color>) -> (Vec<Node>, La
         old_cursor: 0,
         committing: true,
         committed: &committed,
+        committed_lists: &committed,
         pending: Vec::new(),
         reused: Vec::new(),
         taken_paths: Vec::new(),
@@ -184,13 +185,50 @@ fn cold_packing_handles_el_only_cold_meta_only_and_shared_clones() {
     assert_eq!(by_key(&owned_unique, "el-only").motion, own_spring);
     assert!(by_key(&owned_unique, "el-only").animated_changes);
     assert_eq!(by_key(&owned_unique, "el-only").time_scale, 0.5);
-    assert!(by_key(&owned_unique, "el-only").ime_option_as_alt);
+    assert_eq!(by_key(&owned_unique, "el-only").ime_option_as_alt, crate::OptionAsAlt::Both);
     assert!(!by_key(&owned_unique, "pic-only").cold.is_empty());
     assert_eq!(by_key(&owned_unique, "pic-only").pixel_aspect, Some(2.0));
     let matched = by_key(&owned_unique, "matched-motion");
     assert_eq!(matched.matched.as_ref().map(|(id, m)| (&**id, *m)), Some(("card", Some(own_spring))));
     assert_eq!(matched.label.as_deref(), Some("Card"));
     assert_eq!(matched.help.as_deref(), Some("Open card"));
+}
+
+#[test]
+fn option_as_alt_modes_flatten_consistently_and_keep_bool_signature_compatible() {
+    struct BoolFlag(bool);
+    impl From<BoolFlag> for bool {
+        fn from(f: BoolFlag) -> bool { f.0 }
+    }
+    // Existing `El::ime_option_as_alt(bool)` signature stays concrete, so both function pointers
+    // and `.into()` type inference keep compiling unchanged.
+    let legacy: fn(El, bool) -> El = El::ime_option_as_alt;
+    let tree = col().key("root").size(200.0, 120.0)
+        .child(el().key("default").size(10.0, 10.0))
+        .child(el().key("none").size(10.0, 10.0).ime_option_as_alt_mode(crate::OptionAsAlt::None))
+        .child(el().key("left").size(10.0, 10.0).ime_option_as_alt_mode(crate::OptionAsAlt::Left))
+        .child(el().key("right").size(10.0, 10.0).ime_option_as_alt_mode(crate::OptionAsAlt::Right))
+        .child(el().key("both").size(10.0, 10.0).ime_option_as_alt_mode(crate::OptionAsAlt::Both))
+        .child(el().key("cleared").size(10.0, 10.0).ime_option_as_alt_mode(crate::OptionAsAlt::Left).ime_option_as_alt_mode(crate::OptionAsAlt::None))
+        .child(legacy(el().key("legacy-true").size(10.0, 10.0), true))
+        .child(el().key("legacy-into").size(10.0, 10.0).ime_option_as_alt(BoolFlag(false).into()));
+
+    let (borrowed, taffy_borrowed) = run_flatten(&tree, None);
+    let (owned, taffy_owned) = run_flatten(tree, None);
+    assert_nodes_match(&owned, &borrowed, Some(&taffy_owned), Some(&taffy_borrowed));
+
+    let by_key = |k: &str| owned.iter().find(|n| n.key.as_deref() == Some(k)).unwrap();
+    assert_eq!(by_key("default").ime_option_as_alt, crate::OptionAsAlt::None);
+    assert_eq!(by_key("none").ime_option_as_alt, crate::OptionAsAlt::None);
+    assert_eq!(by_key("left").ime_option_as_alt, crate::OptionAsAlt::Left);
+    assert_eq!(by_key("right").ime_option_as_alt, crate::OptionAsAlt::Right);
+    assert_eq!(by_key("both").ime_option_as_alt, crate::OptionAsAlt::Both);
+    assert_eq!(by_key("cleared").ime_option_as_alt, crate::OptionAsAlt::None);
+    assert_eq!(by_key("legacy-true").ime_option_as_alt, crate::OptionAsAlt::Both);
+    assert_eq!(by_key("legacy-into").ime_option_as_alt, crate::OptionAsAlt::None);
+    assert_eq!(crate::OptionAsAlt::from(false), crate::OptionAsAlt::None);
+    assert_eq!(crate::OptionAsAlt::from(true), crate::OptionAsAlt::Both);
+    assert_eq!(crate::OptionAsAlt::default(), crate::OptionAsAlt::None);
 }
 
 #[test]
@@ -247,4 +285,64 @@ fn path_segment_encoding_is_injective_and_preserves_unambiguous_paths() {
     assert!(keyed_suffix_matches(&row_field, "rows/row/0/field"));
     assert!(crate::flight::selects("row/0/field", &row_field, Some("field")));
     assert!(!keyed_suffix_matches(&row_field, "viewport/field"));
+}
+
+#[test]
+fn text_input_color_drives_uninked_caret_placeholder_and_selection() {
+    let edit = TextEdit::new("");
+    let st = TextStyle::new(14.0, 400.0);
+    let ink = Color { r: 0.1, g: 0.15, b: 0.2, a: 1.0 };
+    let ink2 = Color { r: 0.2, g: 0.4, b: 0.1, a: 1.0 };
+    let fg = Color { r: 0.9, g: 0.9, b: 0.95, a: 1.0 };
+    let custom_caret = Color { r: 0.9, g: 0.1, b: 0.3, a: 1.0 };
+    let custom_sel = Color { r: 0.1, g: 0.5, b: 0.9, a: 0.3 };
+    let custom_ph = Color { r: 0.4, g: 0.4, b: 0.4, a: 1.0 };
+
+    let input_colors = |el: El, foreground: Option<Color>| {
+        let (nodes, _) = run_flatten(el, foreground);
+        let i = nodes[0].input.as_ref().unwrap();
+        (nodes[0].text.as_ref().unwrap().color, i.caret, i.placeholder_color, i.selection)
+    };
+
+    // Field with .color(ink) and no Cx::foreground derives caret, placeholder and selection from ink.
+    assert_eq!(
+        input_colors(text_input(&edit, st).color(ink), None),
+        (ink, ink, ink.alpha(0.4), ink.alpha(0.2)),
+    );
+
+    // Field's own .color(ink) beats Cx::foreground(fg), matching CSS caret-color: auto.
+    assert_eq!(
+        input_colors(text_input(&edit, st).color(ink), Some(fg)),
+        (ink, ink, ink.alpha(0.4), ink.alpha(0.2)),
+    );
+
+    // Uncoloured field still follows Cx::foreground(fg).
+    assert_eq!(
+        input_colors(text_input(&edit, st), Some(fg)),
+        (fg, fg, fg.alpha(0.4), fg.alpha(0.2)),
+    );
+
+    // Chaining .color updates uninked defaults to the latest colour.
+    assert_eq!(
+        input_colors(text_input(&edit, st).color(ink).color(ink2), None),
+        (ink2, ink2, ink2.alpha(0.4), ink2.alpha(0.2)),
+    );
+
+    // Explicit .caret, .placeholder and .selection_color survive .color regardless of call order.
+    assert_eq!(
+        input_colors(text_input(&edit, st).caret(custom_caret, custom_sel).color(ink), Some(fg)),
+        (ink, custom_caret, ink.alpha(0.4), custom_sel),
+    );
+    assert_eq!(
+        input_colors(text_input(&edit, st).color(ink).caret(custom_caret, custom_sel), Some(fg)),
+        (ink, custom_caret, ink.alpha(0.4), custom_sel),
+    );
+    assert_eq!(
+        input_colors(text_input(&edit, st).placeholder("Hint", custom_ph).color(ink), Some(fg)),
+        (ink, ink, custom_ph, ink.alpha(0.2)),
+    );
+    assert_eq!(
+        input_colors(text_input(&edit, st).selection_color(custom_sel).color(ink), Some(fg)),
+        (ink, ink, ink.alpha(0.4), custom_sel),
+    );
 }

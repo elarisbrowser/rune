@@ -19,7 +19,7 @@ mod tests;
 pub use drag::{TabDragMode, TabDragPhase, TabDragState, TearOutSpec};
 
 use drag::Release;
-use layout::{TabBind, TabBindCtx, TabItemCore, TabStripCore};
+use layout::{TabBind, TabBindCtx, TabBreakCore, TabItemCore, TabStripCore};
 
 /// Which way a [`TabStrip`] runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -178,13 +178,29 @@ impl Default for TabWords {
     }
 }
 
+/// Something that stands in a strip before one of its tabs and is not a tab ([`TabStrip::breaks`]):
+/// a group's header down a sidebar, a divider across a titlebar.
+pub struct TabBreak {
+    core: TabBreakCore,
+}
+
+impl TabBreak {
+    /// `el` before the tab at index `before` (the tab count: after the last tab), `length` long
+    /// along the strip: its height in a vertical strip, its width in a horizontal one, with any
+    /// margins of its own. `key` names it among the strip's breaks and stays with it while tabs
+    /// come and go, so it keeps its hover and focus.
+    pub fn new(key: impl Into<String>, before: usize, el: El, length: f32) -> Self {
+        TabBreak { core: TabBreakCore { key: key.into(), before, el, length: length.max(0.0) } }
+    }
+}
+
 /// Past this many tabs a strip builds only those near what it shows ([`TabStrip::lazy_tabs`]).
 pub const BAND_PAST: usize = 40;
 
 type Each<S> = Rc<dyn Fn(&mut S, &str, &mut Tx)>;
 type Hover<S> = Rc<dyn Fn(&mut S, &str, bool, &mut Tx)>;
 type Commit<S, T> = Rc<dyn Fn(&mut S, T, &mut Tx)>;
-type Access<S> = fn(&mut S) -> &mut TabDragState;
+type Access<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut TabDragState>;
 
 /// One tab: `TabItem::new(id, title).avatar(..).status(..)`.
 pub struct TabItem<'a, S: 'static> {
@@ -217,6 +233,13 @@ impl<'a, S: 'static> TabItem<'a, S> {
     pub fn pulse(mut self, seq: u32) -> Self { self.core.pulse_seq = seq; self }
     /// A field in place of the title while renaming in place. The tab doesn't drag meanwhile.
     pub fn editor(mut self, field: El) -> Self { self.core.editor = Some(field); self }
+    /// Lets dragging this tab move the window and double-clicking it trigger the titlebar's
+    /// double-click action (for example when it is the only tab in a custom titlebar). When
+    /// `true` and not inline-editing via [`Self::editor`], the slot attaches [`El::window_drag`]
+    /// and omits its press, double-click and tab-drag handlers while keeping its close button,
+    /// middle-click close, hover, keyboard focus and [`Self::decorate`] context menus working.
+    /// Default `false`.
+    pub fn window_drag(mut self, enabled: bool) -> Self { self.core.window_drag = enabled; self }
     /// Wraps the built tab: a context menu handler, a hover card's anchor.
     pub fn decorate(mut self, f: impl FnOnce(El, TabDensity) -> El + 'a) -> Self { self.core.wrap = Some(Box::new(f)); self }
 }
@@ -237,7 +260,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
     fn has_access(&self) -> bool { self.access.is_some() }
 
     fn bind_root_hover(&self, root: El) -> El {
-        let Some(access) = self.access else { return root };
+        let Some(access) = self.access.clone() else { return root };
         root.on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
             // Only letting go of the width lock a close left changes what the strip draws.
             if inside || !access(s).leave() {
@@ -247,7 +270,7 @@ impl<S: 'static> TabBind for TabHandlers<S> {
     }
 
     fn bind_torn_anchor(&self, place: El) -> El {
-        let Some(access) = self.access else { return place };
+        let Some(access) = self.access.clone() else { return place };
         place.on_layout_tx(move |s: &mut S, r, tx: &mut Tx| {
             access(s).report_rect(r);
             tx.live_only();
@@ -255,9 +278,9 @@ impl<S: 'static> TabBind for TabHandlers<S> {
     }
 
     fn bind_close_button(&self, button: IconButton, id: String, lock: f32) -> IconButton {
-        let (access, on_close) = (self.access, self.close.clone());
+        let (access, on_close) = (self.access.clone(), self.close.clone());
         button.on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            if let Some(a) = access.filter(|_| lock > 0.0) {
+            if let Some(a) = access.as_ref().filter(|_| lock > 0.0) {
                 a(s).width_lock = Some(lock);
             }
             if let Some(f) = &on_close {
@@ -267,22 +290,39 @@ impl<S: 'static> TabBind for TabHandlers<S> {
     }
 
     fn bind_tab(&self, mut slot: El, ctx: TabBindCtx<'_>) -> El {
-        let (access, lane, vertical, lock) = (self.access, ctx.lane, ctx.vertical, ctx.lock);
+        let (access, lane, vertical, lock) = (self.access.clone(), ctx.lane, ctx.vertical, ctx.lock);
         let (select_early, active) = (ctx.select_early, ctx.active);
         let reveal = (ctx.scroll_key.to_owned(), format!("t-{}", ctx.id));
         if let Some(close) = self.close.clone().filter(|_| ctx.closable) {
-            let id = ctx.id.to_owned();
+            let (id, access) = (ctx.id.to_owned(), access.clone());
             slot = slot.on_middle_press(move |s: &mut S, tx: &mut Tx| {
-                if let Some(a) = access.filter(|_| lock > 0.0) {
+                if let Some(a) = access.as_ref().filter(|_| lock > 0.0) {
                     a(s).width_lock = Some(lock);
                 }
                 close(s, &id, tx);
             });
         }
+        if access.is_some() || self.hover.is_some() {
+            let (id, hover, access) = (ctx.id.to_owned(), self.hover.clone(), access.clone());
+            slot = slot.on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
+                if let Some(a) = &access {
+                    a(s).set_hovered(&id, inside);
+                }
+                // The strip draws nothing from it (its hover groups do): only the app's handler can
+                // change what the view draws, and it says so.
+                match &hover {
+                    Some(f) => f(s, &id, inside, tx),
+                    None => tx.live_only(),
+                }
+            });
+        }
+        if ctx.window_drag {
+            return slot.window_drag();
+        }
         {
-            let (id, select, reveal) = (ctx.id.to_owned(), self.select.clone(), reveal.clone());
+            let (id, select, reveal, access) = (ctx.id.to_owned(), self.select.clone(), reveal.clone(), access.clone());
             slot = slot.on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                if let Some(a) = access && a(s).take_swallowed_click() {
+                if let Some(a) = &access && a(s).take_swallowed_click() {
                     tx.live_only();
                     return;
                 }
@@ -295,20 +335,6 @@ impl<S: 'static> TabBind for TabHandlers<S> {
         if let Some(f) = self.double.clone() {
             let id = ctx.id.to_owned();
             slot = slot.on_double_press_tx(move |s: &mut S, tx: &mut Tx| f(s, &id, tx));
-        }
-        if access.is_some() || self.hover.is_some() {
-            let (id, hover) = (ctx.id.to_owned(), self.hover.clone());
-            slot = slot.on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
-                if let Some(a) = access {
-                    a(s).set_hovered(&id, inside);
-                }
-                // The strip draws nothing from it (its hover groups do): only the app's handler can
-                // change what the view draws, and it says so.
-                match &hover {
-                    Some(f) => f(s, &id, inside, tx),
-                    None => tx.live_only(),
-                }
-            });
         }
         let Some(access) = access else { return slot };
 
@@ -364,6 +390,9 @@ impl<S: 'static> TabBind for TabHandlers<S> {
 /// press on a close button select nothing. Dragging 4 points along
 /// the strip reorders, Escape puts the tab back, and with [`Self::tear_out`] dragging it off
 /// the strip tears it out. A middle click closes a tab.
+///
+/// [`Self::breaks`] puts what is not a tab between the tabs (a group's header, a divider), and a
+/// drag stays between two of them.
 pub struct TabStrip<'a, S: 'static> {
     core: TabStripCore<'a>,
     handlers: TabHandlers<S>,
@@ -385,6 +414,15 @@ impl<'a, S: 'static> TabStrip<'a, S> {
     /// hundreds of tabs costs a frame what a screenful does. In place of [`Self::tabs`].
     pub fn lazy_tabs(mut self, slots: Vec<TabSlot<'a>>, mut build: impl FnMut(usize) -> TabItem<'a, S> + 'a) -> Self {
         self.core.lazy = Some((slots, Box::new(move |i| build(i).core)));
+        self
+    }
+    /// What stands between the tabs and is not one ([`TabBreak`]): each break before the tab it
+    /// names, several before one tab in the order given. A break has the strip's gap on each side
+    /// a tab or another break stands on, and takes no part in the tabs' keys or count. The tabs
+    /// between two breaks reorder only among themselves: a drag stops at a break. A horizontal
+    /// tab right after a break has no separator before it.
+    pub fn breaks(mut self, breaks: impl IntoIterator<Item = TabBreak>) -> Self {
+        self.core.breaks.extend(breaks.into_iter().map(|b| b.core));
         self
     }
     /// The selected tab, by id.
@@ -420,9 +458,9 @@ impl<'a, S: 'static> TabStrip<'a, S> {
     pub fn trailing_width(mut self, points: f32) -> Self { self.core.trailing_width = points.max(0.0); self }
     /// The strip's gestures, kept in the app's state; `access` finds them there. Without it the
     /// tabs select and close but don't drag, and closing doesn't lock their width.
-    pub fn drag_state(mut self, state: &TabDragState, access: fn(&mut S) -> &mut TabDragState) -> Self {
+    pub fn drag_state(mut self, state: &TabDragState, access: impl for<'s> Fn(&'s mut S) -> &'s mut TabDragState + 'static) -> Self {
         self.core.drag = Some(state.clone());
-        self.handlers.access = Some(access);
+        self.handlers.access = Some(Rc::new(access));
         self
     }
     /// The colour under the strip (default `bg_deep`), which a dragged tab and the close slot

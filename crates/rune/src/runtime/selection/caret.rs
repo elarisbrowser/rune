@@ -3,6 +3,32 @@
 //! is re-measured in the same commit when an edit moves it.
 use super::*;
 
+/// Snapshot of a focused field's text and caret before an `El::on_input_key` handler runs.
+pub(in crate::runtime) struct CaretFollowCheck {
+    path: String,
+    text: crate::edit::Wiped,
+    carets: Vec<crate::Caret>,
+    affinity: parley::Affinity,
+}
+
+impl CaretFollowCheck {
+    pub(in crate::runtime) fn new(path: String, edit: &crate::TextEdit) -> Self {
+        Self {
+            path,
+            text: crate::edit::Wiped(edit.text.clone()),
+            carets: edit.carets(),
+            affinity: edit.affinity,
+        }
+    }
+
+    pub(in crate::runtime) fn changed(&self, path: &str, edit: &crate::TextEdit) -> bool {
+        if self.path != path { return false; }
+        self.carets != edit.carets()
+            || self.affinity != edit.affinity
+            || self.text.as_str() != edit.text.as_str()
+    }
+}
+
 /// Text selection, links, field click/scroll, caret, IME, spellcheck and clipboard state owned by
 /// [`RuntimeCore`].
 pub(crate) struct TextInputState {
@@ -15,6 +41,11 @@ pub(crate) struct TextInputState {
     pub(super) links: links::LinkState,
     /// Multi-click and drag selection state for `text_input`.
     pub(in crate::runtime) input_click: input_click::InputClick,
+    /// Native touch selection handle drag state (`touch_ui`).
+    pub(in crate::runtime) handle_drag: super::touch_ui::HandleDrag,
+    /// Monotonic counter bumped on touch taps / field-menu opens / caret-handle releases so the
+    /// touch selection host knows when to show the 4-second caret handle.
+    pub(in crate::runtime) touch_selection_rev: u64,
     /// Sideways scroll of focused single-line fields, in points, keyed by node path.
     pub(crate) input_scroll: HashMap<String, f32>,
     /// The focused field's caret (path, window rect) the next view sees through `Cx::caret`.
@@ -23,16 +54,23 @@ pub(crate) struct TextInputState {
     pub(in crate::runtime) caret_watch: bool,
     /// An edit ran this frame: keep the caret in its scroll viewport after the commit.
     pub(in crate::runtime) caret_follow: bool,
+    /// Snapshot of the focused field before an `El::on_input_key` handler consumed a key; resolved
+    /// against the committed tree so edits and caret moves follow the caret without calling
+    /// `access` after a handler that may have removed the field.
+    pub(in crate::runtime) caret_follow_check: Option<CaretFollowCheck>,
     /// The composition `App::on_ime` currently has open.
     app_ime_comp: app_ime::AppComposition,
-    /// The `El::ime_cursor` that has the input method asks for Option as Alt (`El::ime_option_as_alt`).
-    pub(crate) ime_option_as_alt: bool,
+    /// The `El::ime_cursor` that has the input method asks for Option as Alt (`El::ime_option_as_alt` / `El::ime_option_as_alt_mode`).
+    pub(crate) ime_option_as_alt: crate::OptionAsAlt,
     /// The shell cancels native composition before enabling the new text focus.
     pub(crate) ime_reset: bool,
+    /// A finger tap landed on an editable text field since the host last polled it, so mobile
+    /// hosts can re-show a soft keyboard hidden by Back while the field kept focus.
+    pub(crate) field_tap: bool,
     /// The focused spellchecked field's word at the caret (`spell::pause`).
     pub(in crate::runtime) spell_watch: Option<crate::spell::pause::Watch>,
     /// Linux's primary selection (`runtime/input/primary_selection.rs`).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) primary: primary_selection::PrimarySelection,
     // Outer None: no read; inner None: app-level paste rather than a focused editor.
     pub(crate) paste_request: Option<Option<String>>,
@@ -40,6 +78,8 @@ pub(crate) struct TextInputState {
     pub(crate) read_requests: Vec<u64>,
     /// Their callbacks, until the clipboard answers.
     pub(in crate::runtime) clipboard_reads: Vec<(u64, crate::el::ReadFn)>,
+    /// Pending `Tx::copy_image_then` callbacks, until the clipboard worker or browser settles.
+    pub(in crate::runtime) copy_image_callbacks: Vec<(u64, crate::el::CopyImageFn)>,
     /// The plain text and pill ranges of this runtime's last copy that held pills, for web
     /// clipboard pastes where the OS worker does not own the pasteboard.
     pub(in crate::runtime) pill_copy: Option<(zeroize::Zeroizing<String>, Vec<(std::ops::Range<usize>, String)>)>,
@@ -60,19 +100,24 @@ impl TextInputState {
             sel_heard: Default::default(),
             links: Default::default(),
             input_click: Default::default(),
+            handle_drag: Default::default(),
+            touch_selection_rev: 0,
             input_scroll: HashMap::default(),
             caret: None,
             caret_watch: false,
             caret_follow: false,
+            caret_follow_check: None,
             app_ime_comp: Default::default(),
-            ime_option_as_alt: false,
+            ime_option_as_alt: crate::OptionAsAlt::None,
             ime_reset: false,
+            field_tap: false,
             spell_watch: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", test))]
             primary: Default::default(),
             paste_request: None,
             read_requests: Vec::new(),
             clipboard_reads: Vec::new(),
+            copy_image_callbacks: Vec::new(),
             pill_copy: None,
             next_clipboard_read: 0,
             clear_secret_request: false,
@@ -134,6 +179,12 @@ impl TextInputState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn take_copy_image_callback(&mut self, id: u64) -> Option<crate::el::CopyImageFn> {
+        let i = self.copy_image_callbacks.iter().position(|(k, _)| *k == id)?;
+        Some(self.copy_image_callbacks.remove(i).1)
+    }
+
+    #[inline]
     pub(in crate::runtime) fn has_pill_copy_matching(&self, text: &str, html: &str) -> bool {
         self.pill_copy.as_ref().is_some_and(|(t, pills)| {
             t.as_str() == text && {
@@ -147,6 +198,11 @@ impl TextInputState {
     #[inline]
     pub(in crate::runtime) fn set_shift(&mut self, shift: bool) {
         self.selectable.shift = shift;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn bump_touch_selection_rev(&mut self) {
+        self.touch_selection_rev = self.touch_selection_rev.wrapping_add(1);
     }
 }
 
@@ -177,61 +233,154 @@ impl RuntimeCore {
         dy
     }
 
-    /// Node `i`'s caret line `[x, y, w, h]` in window points at its laid-out place, after
-    /// scrolling and sticky shifts, if it is a focused text field.
-    pub(in crate::runtime) fn caret_rect(&self, nodes: &[Node], i: usize) -> Option<[f32; 4]> {
+    /// Text origin `[x, y]` in window points for text field `i` (focused or not) at its laid-out place,
+    /// after scrolling, sticky shifts, growth stack deltas and single-line horizontal scroll.
+    pub(in crate::runtime) fn field_text_origin(
+        &self,
+        nodes: &[Node],
+        i: usize,
+        inp: &crate::el::InputSpec,
+        spec: &crate::el::TextSpec,
+        laid: &crate::text::TextLayout,
+    ) -> [f32; 2] {
         let n = &nodes[i];
-        let (inp, spec, laid) = (n.input.as_ref()?, n.text.as_ref()?, n.text_layout.as_ref()?);
-        if !inp.edit.focused { return None; }
         let layout = laid.view();
         let s = self.env.scale;
         let t = sticky::anchored_target(nodes, &self.scroll.scrolls, i, self.viewport);
         let y = t[1] + self.stack_row_dy(nodes, i);
         let tw = text_width(layout.full_width()) / s;
         let (x0, x1) = (t[0] + n.inset[0], t[2] - n.inset[2]);
+        let (y0, y1) = (y + n.inset[1], y + (t[3] - t[1]) - n.inset[3]);
         let mut x = text_x(spec, x0, x1, tw, layout.flow());
         if inp.single_line && let Some(l) = laid.single() {
             let prev = self.edit.single_line_scroll(&n.path);
             x -= single_line_offset(prev, inp, &spec.content, l, s, (x1 - x0) * s) / s;
         }
-        let bb = layout.caret(caret_index(&inp.edit, &spec.content), inp.edit.affinity, 1.5 * s);
-        let h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 / s } else { spec.style.line_px() };
-        Some([x + bb.x0 as f32 / s, y + n.inset[1] + bb.y0 as f32 / s, 1.5, h])
+        [x, text_y(spec, y0, y1, text_height(spec, layout, s) / s)]
     }
 
-    /// After an edit, scrolls the focused field's nearest scroll viewport on each axis just far
-    /// enough to show the caret line, as a browser does for a textarea, leaving the viewport's
-    /// `El::scroll_margin` like CSS `scroll-padding`.
+    /// Node `i`'s caret line `[x, y, w, h]` in window points at its laid-out place, after
+    /// scrolling and sticky shifts, if it is a focused text field or holds the caret of a focused
+    /// `El::caret_browsing(true)` selectable text or selection group.
+    pub(in crate::runtime) fn caret_rect(&self, nodes: &[Node], i: usize) -> Option<[f32; 4]> {
+        let n = &nodes[i];
+        if let Some(inp) = n.input.as_ref() {
+            if !inp.edit.focused { return None; }
+            let (spec, laid) = (n.text.as_ref()?, n.text_layout.as_ref()?);
+            let [x, y] = self.field_text_origin(nodes, i, inp, spec, laid);
+            let s = self.env.scale;
+            let bb = laid.view().caret(caret_index(&inp.edit, &spec.content), inp.edit.affinity, 1.5 * s);
+            let h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 / s } else { spec.style.line_px() };
+            return Some([x + bb.x0 as f32 / s, y + bb.y0 as f32 / s, 1.5, h]);
+        }
+        let (fi, byte, affinity) = self.caret_browse_focus_in(nodes)?;
+        if fi != i { return None; }
+        self.caret_browse_node_rect(nodes, i, byte, affinity)
+    }
+
+    /// After an edit (or focus gain with `El::reveal_caret_on_focus(true)`), scrolls the focused
+    /// field's enclosing scroll viewports on each axis just far enough to show the caret line, as
+    /// a browser does for a textarea, leaving each viewport's `El::scroll_margin` like CSS
+    /// `scroll-padding`.
     pub(in crate::runtime) fn follow_caret(&mut self, app: &mut dyn AppDriver) {
-        let Some(i) = self.focused_index() else { return };
-        let Some(r) = self.caret_rect(&self.tree.nodes, i) else { return };
+        if self.focused_index().is_none()
+            && let Some(path) = self.kbd.focus.owned().filter(|p| self.commit.virtual_inputs.contains_key(p))
+        {
+            self.reveal_row(app, &ScrollReveal::into_view(None, path), true);
+            self.step_scroll(0.0);
+        }
+        let follow_target = |rt: &Self| -> Option<(usize, [f32; 4])> {
+            if let Some((fi, byte, affinity)) = rt.caret_browse_focus_in(&rt.tree.nodes) {
+                return rt.caret_browse_node_rect(&rt.tree.nodes, fi, byte, affinity).map(|r| (fi, r));
+            }
+            if let Some(i) = rt.focused_index()
+                && let Some(r) = rt.caret_rect(&rt.tree.nodes, i)
+            {
+                return Some((i, r));
+            }
+            let (fi, byte, affinity) = rt.selectable_focus_mounted()?;
+            rt.caret_browse_node_rect(&rt.tree.nodes, fi, byte, affinity).map(|r| (fi, r))
+        };
+        let Some((i, _)) = follow_target(self) else { return };
         let mut scrolled = false;
         for horizontal in [false, true] {
-            let Some(v) = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent.filter(|_| self.tree.nodes[p].above.is_none()))
-                .skip(1)
-                .find(|&p| self.tree.nodes[p].scroll.is_some() && self.tree.nodes[p].scroll_axes.has(horizontal)) else { continue };
-            let a = usize::from(!horizontal);
-            let start = scroll_offsets(&self.scroll.scrolls, &self.tree.nodes, v).fold(self.tree.nodes[v].target[a], |p, o| p - o[a]);
-            let view = f64::from(self.tree.nodes[v].target[a + 2] - self.tree.nodes[v].target[a]);
-            let (at, len) = (f64::from(r[a] - start), f64::from(r[a + 2]));
-            let margin = f64::from(self.tree.nodes[v].scroll_edges.margin);
-            let delta = scroll_edge::reveal(0.0, at, len, view, margin);
-            if delta == 0.0 { continue; }
-            let stick = self.tree.nodes[v].scroll.is_some_and(|s| s.stick_bottom);
-            let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[v].id) else { continue };
-            if horizontal {
-                st.x.offset = (st.x.offset + st.x.toward(-delta)).clamp(0.0, st.x.max);
-                st.x.motion = XMotion::Rest;
-            } else {
-                st.offset = (st.offset + delta).clamp(0.0, st.max);
-                st.land(stick);
-                scrolled = true;
+            let mut cur = Some(i);
+            while let Some(v) = cur.and_then(|p| self.tree.nodes[p].parent.filter(|_| self.tree.nodes[p].above.is_none())) {
+                cur = Some(v);
+                if !(self.tree.nodes[v].scroll.is_some() && self.tree.nodes[v].scroll_axes.has(horizontal)) {
+                    continue;
+                }
+                let Some((_, r)) = follow_target(self) else { return };
+                let a = usize::from(!horizontal);
+                let mut start = scroll_offsets(&self.scroll.scrolls, &self.tree.nodes, v).fold(self.tree.nodes[v].target[a], |p, o| p - o[a]);
+                let mut end = start + (self.tree.nodes[v].target[a + 2] - self.tree.nodes[v].target[a]);
+                let visible_y = self.host.visual_viewport_y.or_else(|| {
+                    let kb = self.host.keyboard_inset();
+                    (kb > 0.0).then(|| (0.0, (self.viewport.1 - kb).max(0.0)))
+                });
+                if !horizontal && let Some((vis_top, vis_bottom)) = visible_y {
+                    let zoom = self.host.zoom().max(1e-3);
+                    let clipped_start = start.max(vis_top / zoom);
+                    let clipped_end = end.min(vis_bottom / zoom);
+                    if clipped_end > clipped_start {
+                        start = clipped_start;
+                        end = clipped_end;
+                    }
+                }
+                let view = f64::from(end - start);
+                let (at, len) = (f64::from(r[a] - start), f64::from(r[a + 2]));
+                let margin = f64::from(self.tree.nodes[v].scroll_edges.margin);
+                let delta = scroll_edge::reveal(0.0, at, len, view, margin);
+                if delta == 0.0 { continue; }
+                let stick = self.tree.nodes[v].scroll.is_some_and(|s| s.stick_bottom);
+                let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[v].id) else { continue };
+                let moved = if horizontal {
+                    let before = st.x.offset;
+                    st.x.offset = (st.x.offset + st.x.toward(-delta)).clamp(0.0, st.x.max);
+                    st.x.motion = XMotion::Rest;
+                    (st.x.offset - before).abs() > 1e-6
+                } else {
+                    let before = st.offset;
+                    st.offset = (st.offset + delta).clamp(0.0, st.max);
+                    st.land(stick);
+                    let m = (st.offset - before).abs() > 1e-6;
+                    scrolled |= m;
+                    m
+                };
+                st.moved();
+                if moved { st.note_source(crate::ScrollSource::Programmatic); }
             }
-            st.moved();
         }
         if scrolled && self.virtual_window_changed() {
             self.commit_virtual_scroll(app, &Tx::default());
             self.step_scroll(0.0);
+        }
+    }
+
+    /// Updates the visible vertical band of the host's visual viewport in window points (or `None`
+    /// when the full layout viewport is visible) so `follow_caret` reveals focused fields above an
+    /// on-screen keyboard without resizing the layout viewport.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn set_visual_viewport_y(&mut self, band: Option<(f32, f32)>) {
+        self.host.visual_viewport_y = band;
+    }
+
+    /// Requests `follow_caret` on the next frame so an already-focused field scrolls into the
+    /// visible band after an on-screen keyboard shrinks the visual viewport.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn request_caret_follow(&mut self) {
+        self.edit.caret_follow = true;
+    }
+
+    /// Promotes a pending `El::on_input_key` snapshot into `caret_follow` when the committed tree's
+    /// focused field is still the same field and its text or caret changed.
+    pub(in crate::runtime) fn resolve_caret_follow(&mut self) {
+        let Some(check) = self.edit.caret_follow_check.take() else { return };
+        if let Some(path) = self.kbd.focus.path()
+            && let Some(input) = self.focused_input()
+            && check.changed(path, &input.edit)
+        {
+            self.edit.caret_follow = true;
         }
     }
 
@@ -240,6 +389,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn caret_moved(&mut self, nodes: Option<&[Node]>) -> bool {
         let nodes = nodes.unwrap_or(&self.tree.nodes);
         let next = nodes.iter().position(|n| n.input.as_ref().is_some_and(|inp| inp.edit.focused))
+            .or_else(|| self.caret_browse_focus_in(nodes).map(|(fi, _, _)| fi))
             .and_then(|i| Some((i, self.caret_rect(nodes, i)?)));
         let next = next.map(|(i, r)| (nodes[i].path.as_str(), r));
         self.edit.set_caret_if_moved(next)
@@ -249,3 +399,7 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "caret_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "focus_caret_tests.rs"]
+mod focus_tests;

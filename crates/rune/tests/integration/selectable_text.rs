@@ -32,6 +32,7 @@ fn view(s: &S, _: &mut Cx<S>) -> El {
 
 fn runtime() -> Runtime<S> {
     let mut rt = Runtime::new(S { field: TextEdit::new("field text"), presses: 0, opened: Vec::new() }, view, (500.0, 400.0), Env::new(true, 2.0));
+    rt.set_srgb_blend(false);
     rt.frame(0.0);
     rt
 }
@@ -71,7 +72,7 @@ fn drag_double_and_triple_click_select_without_moving_layout() {
     // Double-click takes the word, triple-click the whole line.
     click(&mut rt, g[11]);
     click(&mut rt, g[11]);
-    assert_eq!(rt.selected_text().as_deref(), Some("port"));
+    assert_eq!(rt.selected_text(), Some(w("port")));
     click(&mut rt, g[11]);
     assert_eq!(rt.selected_text().as_deref(), Some(CMD));
     wait(&mut rt);
@@ -139,7 +140,7 @@ fn copy_select_all_and_the_context_menu() {
     click(&mut rt, g[11]);
     click(&mut rt, g[11]);
     command(&mut rt, 'c');
-    assert_eq!(clipboard.text().as_deref().map(String::as_str), Some("port"));
+    assert_eq!(clipboard.text().as_deref().map(String::as_str), Some(w("port").as_str()));
 
     // Cmd+A selects all of the text holding the selection.
     command(&mut rt, 'a');
@@ -182,7 +183,7 @@ fn links_open_and_plain_words_select() {
     let g = glyphs(&rt, "linked");
     click(&mut rt, g[0]);
     click(&mut rt, g[0]);
-    assert_eq!(rt.selected_text().as_deref(), Some("read"));
+    assert_eq!(rt.selected_text(), Some(w("read")));
     assert_eq!(rt.state.opened, ["docs"]);
 }
 
@@ -197,7 +198,7 @@ fn bidi_text_selects_by_logical_words() {
     // Visual order: a b c, the Hebrew word (drawn right to left), d e f.
     click(&mut rt, g[5]);
     click(&mut rt, g[5]);
-    assert_eq!(rt.selected_text().as_deref(), Some("שלום"));
+    assert_eq!(rt.selected_text(), Some(w("שלום")));
     wait(&mut rt);
     let e = find(&rt, "bidi");
     drag(&mut rt, (e.rect[0] + 0.5, g[0].1), (g[9].0 + 6.0, g[9].1));
@@ -219,6 +220,11 @@ fn the_highlight_matches_a_text_fields() {
     click(&mut rt, g[1]);
     click(&mut rt, g[1]);
     let selectable = boxes(&rt, highlight());
-    assert_eq!(rt.selected_text().as_deref(), Some("opencode"));
+    assert_eq!(rt.selected_text(), Some(w("opencode")));
     assert_eq!(selectable, field, "same fill, height and corners");
+}
+
+/// A double-click's word as selected: on Windows with the space after it (`selectable::with_trailing_space`).
+fn w(word: &str) -> String {
+    if cfg!(target_os = "windows") { format!("{word} ") } else { word.to_owned() }
 }

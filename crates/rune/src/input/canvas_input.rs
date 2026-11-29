@@ -36,9 +36,13 @@ pub struct WheelEvent {
     /// Point-precise deltas (a trackpad or a free-spinning wheel), rather than the line steps of
     /// a notched mouse wheel, which an app may want to smooth.
     pub precise: bool,
-    /// Whole notches of a mouse wheel on a platform whose browsers ease them (Windows): an
-    /// unclaimed delta eases there as Chromium's does (`Runtime::set_wheel_glide`).
+    /// Whole notches of a mouse wheel on a platform whose browsers ease them (macOS, Windows,
+    /// and Linux): an unclaimed delta eases there as Chromium's does (`Runtime::set_wheel_glide`).
     pub notch: bool,
+    /// It came from a two-finger touchscreen pan rather than a mouse wheel or trackpad scroll.
+    /// Touch pan deltas reach [`El::on_wheel`] handlers only (locked to the `Began` owner) and
+    /// never fall through to scroll views.
+    pub touch: bool,
 }
 
 impl WheelEvent {
@@ -48,8 +52,29 @@ impl WheelEvent {
     pub fn at(mut self, x: f32, y: f32) -> Self { self.x = x; self.y = y; self }
     pub fn mods(mut self, mods: Mods) -> Self { self.mods = mods; self }
     pub fn phase(mut self, phase: GesturePhase) -> Self { self.phase = phase; self }
+    /// Marks this event as post-lift coasting momentum (`WheelEvent::momentum`), such as macOS
+    /// trackpad inertia.
+    ///
+    /// ```
+    /// use rune::{GesturePhase, WheelEvent};
+    ///
+    /// let ev = WheelEvent::new(0.0, -4.0).phase(GesturePhase::Moved).momentum(true);
+    /// assert!(ev.momentum);
+    /// assert!(!WheelEvent::new(0.0, -4.0).momentum);
+    /// ```
+    pub fn momentum(mut self, momentum: bool) -> Self { self.momentum = momentum; self }
     pub fn precise(mut self, precise: bool) -> Self { self.precise = precise; self }
     pub fn notch(mut self, notch: bool) -> Self { self.notch = notch; self }
+    /// Marks this event as a two-finger touchscreen pan delta (`WheelEvent::touch`).
+    ///
+    /// ```
+    /// use rune::WheelEvent;
+    ///
+    /// let ev = WheelEvent::new(12.0, -8.0).touch(true);
+    /// assert!(ev.touch);
+    /// assert!(!WheelEvent::new(12.0, -8.0).touch);
+    /// ```
+    pub fn touch(mut self, touch: bool) -> Self { self.touch = touch; self }
 }
 
 /// A pinch an [`El::on_magnify`] handler sees.
@@ -64,8 +89,9 @@ pub struct MagnifyEvent {
     pub y: f32,
     pub phase: GesturePhase,
     /// It came from Ctrl + wheel (a mouse wheel, or a two-finger scroll with Ctrl held), not a
-    /// pinch gesture: `delta` is the wheel's `dy / 200` points, so a browser's `deltaY` is
-    /// `-delta * 200`.
+    /// pinch gesture. For line-delta wheel notches, `delta` is `1.2^ticks - 1` (+0.2 per forward
+    /// notch, independent of OS scroll-lines settings, matching Chromium); for pixel-precise
+    /// deltas, `delta` is `dy / 200`.
     pub wheel: bool,
 }
 
@@ -75,6 +101,17 @@ impl MagnifyEvent {
     pub fn new(delta: f32) -> Self { Self { delta, ..Self::default() } }
     pub fn at(mut self, x: f32, y: f32) -> Self { self.x = x; self.y = y; self }
     pub fn phase(mut self, phase: GesturePhase) -> Self { self.phase = phase; self }
+    /// Marks this event as coming from Ctrl + wheel (`MagnifyEvent::wheel`) rather than a
+    /// trackpad or touchscreen pinch gesture.
+    ///
+    /// ```
+    /// use rune::MagnifyEvent;
+    ///
+    /// let ev = MagnifyEvent::new(0.2).wheel(true);
+    /// assert!(ev.wheel);
+    /// assert!(!MagnifyEvent::new(0.2).wheel);
+    /// ```
+    pub fn wheel(mut self, wheel: bool) -> Self { self.wheel = wheel; self }
 }
 
 /// A two-finger rotation an [`El::on_rotate`] handler sees.
@@ -95,7 +132,9 @@ impl RotateEvent {
 }
 
 /// A mouse button. Only `Primary` reaches `on_press` and `on_drag` unless an element opts in to
-/// others with [`El::pointer_buttons`]; `Secondary` always goes to `on_secondary_press`.
+/// others with [`El::pointer_buttons`]. `Secondary` opens `on_secondary_press` on a click within
+/// the 4 pt click slop, and also drives `on_drag` when opted in with [`El::pointer_buttons`].
+/// Non-primary, non-secondary buttons also bubble through [`El::on_button`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PointerButton {
@@ -110,14 +149,15 @@ pub enum PointerButton {
 }
 
 impl PointerButton {
-    /// Its bit in [`CanvasInput::buttons`]; none for the primary and secondary buttons.
+    /// Its bit in [`CanvasInput::buttons`]; none for the primary button.
     pub(crate) fn bit(self) -> u8 {
         match self {
-            Self::Primary | Self::Secondary => 0,
+            Self::Primary => 0,
             Self::Middle => 1,
             Self::Back => 2,
             Self::Forward => 4,
             Self::Other(_) => 8,
+            Self::Secondary => 16,
         }
     }
 }
@@ -126,6 +166,7 @@ type WheelFn = Rc<dyn Fn(crate::states::States<'_>, WheelEvent, &mut Tx) -> bool
 type MagnifyFn = Rc<dyn Fn(crate::states::States<'_>, MagnifyEvent, &mut Tx) -> bool>;
 type RotateFn = Rc<dyn Fn(crate::states::States<'_>, RotateEvent, &mut Tx) -> bool>;
 type SmartMagnifyFn = Rc<dyn Fn(crate::states::States<'_>, f32, f32, &mut Tx) -> bool>;
+type ButtonFn = Rc<dyn Fn(crate::states::States<'_>, PointerButton, &mut Tx) -> bool>;
 
 /// An element's canvas handlers, boxed: few elements have any.
 #[derive(Clone, Default)]
@@ -134,13 +175,20 @@ pub(crate) struct CanvasInput {
     pub magnify: Option<MagnifyFn>,
     pub rotate: Option<RotateFn>,
     pub smart_magnify: Option<SmartMagnifyFn>,
+    pub button: Option<ButtonFn>,
     /// [`PointerButton::bit`]s of the buttons besides the primary that press and drag it.
     pub buttons: u8,
 }
 
 impl CanvasInput {
-    /// It takes a gesture, so it hit-tests like an element with a press handler.
+    /// It takes a gesture or extra mouse button, so it registers a hit rect for gesture chaining.
     pub(crate) fn takes_gestures(&self) -> bool {
+        self.takes_pointer_gestures() || self.button.is_some()
+    }
+
+    /// Wheel or trackpad gestures that need pointer events on the canvas (excluding `on_button`,
+    /// which does not interfere with primary presses or web page text selection).
+    pub(crate) fn takes_pointer_gestures(&self) -> bool {
         self.wheel.is_some() || self.magnify.is_some() || self.rotate.is_some() || self.smart_magnify.is_some()
     }
 }
@@ -155,30 +203,153 @@ impl El {
     }
 
     /// Wheel and trackpad scrolls over this element, before any scroll view around or under
-    /// the pointer moves: return true to take the delta, false to let it scroll as usual. The
-    /// innermost handler under the pointer hears it first, up to and including the nearest
-    /// scroll view. Once a handler takes a gesture's first delta it gets the rest of that
-    /// gesture, its momentum included, wherever the pointer goes, as a scroll view keeps the
-    /// axis it locked to.
+    /// the pointer moves: return true to take the delta, false to pass it on to outer
+    /// handlers and let it scroll as usual. The innermost handler under the pointer hears it
+    /// first, bubbling through every ancestor past scroll views as a DOM `wheel` event does.
+    /// Once a handler takes a gesture's delta it gets the rest of that gesture, its momentum
+    /// included, wherever the pointer goes, until it declines or the gesture ends (or modifiers
+    /// change on an unphased wheel).
     ///
     /// A canvas pans with plain deltas and zooms with ⌘ (`mods.cmd`) or pinch
     /// ([`El::on_magnify`]). Off macOS a trackpad pinch arrives as a Ctrl + wheel, which goes
-    /// to `on_magnify` when an element here has one.
+    /// to `on_magnify` when an element here has one. On a touchscreen, two-finger midpoint
+    /// movement also reaches `on_wheel` with `WheelEvent::touch == true` and `precise == true`
+    /// (handler-only, locked to the `Began` owner, never falling through to scroll views),
+    /// emitted before [`El::on_magnify`] and [`El::on_rotate`] on the same move so pan and zoom
+    /// keep both fingers pinned to their world points.
+    ///
+    /// ```no_run
+    /// # use rune::{El, MagnifyEvent, RotateEvent, WheelEvent, el};
+    /// # struct Chart;
+    /// # impl Chart {
+    /// #     fn pan_by(&mut self, _: f32, _: f32) {}
+    /// #     fn zoom_by(&mut self, _: f32) {}
+    /// #     fn zoom_at(&mut self, _: f32, _: [f32; 2]) {}
+    /// #     fn rotate_by(&mut self, _: f32, _: [f32; 2]) {}
+    /// # }
+    /// let _: El = el()
+    ///     .on_wheel(|s: &mut Chart, e: WheelEvent, tx| {
+    ///         if e.touch || e.precise { s.pan_by(e.dx, e.dy); } else { s.zoom_by(e.dy); }
+    ///         tx.live_only(); true
+    ///     })
+    ///     .on_magnify(|s: &mut Chart, e: MagnifyEvent, tx| { s.zoom_at(1.0 + e.delta, [e.x, e.y]); tx.live_only(); true })
+    ///     .on_rotate(|s: &mut Chart, e: RotateEvent, tx| { s.rotate_by(e.degrees, [e.x, e.y]); tx.live_only(); true });
+    /// ```
     pub fn on_wheel<S: 'static>(mut self, f: impl Fn(&mut S, WheelEvent, &mut Tx) -> bool + 'static) -> Self {
         self.canvas_input().wheel = Some(Rc::new(move |s, e, tx| f(state::<S>(s), e, tx)));
         self
     }
 
-    /// Trackpad pinches over this element: return true to take one. The innermost handler
-    /// under the pointer hears it first. macOS reports pinches; on Windows, Linux and the web
-    /// a pinch (and Ctrl + mouse wheel) comes as a Ctrl + wheel delta, turned into a delta of
-    /// `-dy / 200` per point.
+    /// [`El::on_wheel`] for a component that doesn't read the app's state, so it works in any
+    /// app.
+    ///
+    /// Receives the [`WheelEvent`] in this element's own layout points and a [`Tx`]. Return `true`
+    /// to consume the delta (and own the rest of a phased gesture, including momentum), or `false`
+    /// to let outer handlers and native scroll views handle it. Also receives two-finger
+    /// touchscreen midpoint pan deltas (`WheelEvent::touch == true`).
+    ///
+    /// ```
+    /// use rune::{El, Live, Tx, WheelEvent, el};
+    ///
+    /// let paused = Live::new(0.0_f32);
+    /// let p = paused.clone();
+    /// let _strip: El = el()
+    ///     .size(200.0, 60.0)
+    ///     .on_wheel_any(move |ev: WheelEvent, tx: &mut Tx| {
+    ///         if ev.dx != 0.0 {
+    ///             p.set(1.0);
+    ///             tx.live_only();
+    ///         }
+    ///         false
+    ///     });
+    /// ```
+    pub fn on_wheel_any(mut self, f: impl Fn(WheelEvent, &mut Tx) -> bool + 'static) -> Self {
+        self.canvas_input().wheel = Some(Rc::new(move |_, e, tx| f(e, tx)));
+        self
+    }
+
+    /// Trackpad and touchscreen two-finger pinches over this element: return `true` to take one.
+    /// The innermost handler under the pointer (or fingers' midpoint) hears it first. Phased
+    /// non-wheel pinches (`Began` / `Moved` / `Ended` from macOS trackpads and touchscreens, with
+    /// `MagnifyEvent::wheel == false`) lock the accepting `Began` handler until `Ended` even if
+    /// the pointer or midpoint drifts outside its bounds. Ctrl + wheel also reaches `on_magnify`
+    /// (with `MagnifyEvent::wheel == true`), using `1.2^ticks - 1` for line-delta notches and
+    /// `dy / 200` for pixel-precise deltas.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, MagnifyEvent, Runtime, TouchPhase, el};
+    /// # fn view(_: &f32, _: &mut Cx<f32>) -> El {
+    /// #     el().size(200.0, 200.0).on_magnify(|zoom: &mut f32, e: MagnifyEvent, tx| {
+    /// #         *zoom *= 1.0 + e.delta;
+    /// #         tx.live_only();
+    /// #         true
+    /// #     })
+    /// # }
+    /// let mut rt = Runtime::new(1.0f32, view, (200.0, 200.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// rt.touch(1, TouchPhase::Started, 60.0, 100.0, 0.0);
+    /// rt.touch(2, TouchPhase::Started, 140.0, 100.0, 0.01);
+    /// rt.touch(2, TouchPhase::Moved, 180.0, 100.0, 0.02);
+    /// rt.touch(2, TouchPhase::Ended, 180.0, 100.0, 0.03);
+    /// rt.touch(1, TouchPhase::Ended, 60.0, 100.0, 0.04);
+    /// rt.frame(1.0 / 60.0);
+    /// assert!(rt.state > 1.0);
+    /// ```
     pub fn on_magnify<S: 'static>(mut self, f: impl Fn(&mut S, MagnifyEvent, &mut Tx) -> bool + 'static) -> Self {
         self.canvas_input().magnify = Some(Rc::new(move |s, e, tx| f(state::<S>(s), e, tx)));
         self
     }
 
-    /// Two-finger trackpad rotation over this element (macOS): return true to take it.
+    /// [`El::on_magnify`] for a component that doesn't read the app's state, so it works in any
+    /// app.
+    ///
+    /// Receives the [`MagnifyEvent`] in this element's own layout points and a [`Tx`]. Return
+    /// `true` to consume the pinch (locking a phased trackpad or touchscreen pinch until `Ended`),
+    /// or `false` to pass it to outer handlers. Also receives Ctrl + wheel zooms
+    /// (`MagnifyEvent::wheel == true`).
+    ///
+    /// ```
+    /// use rune::{El, Live, MagnifyEvent, Tx, el};
+    ///
+    /// let zoom = Live::new(1.0_f32);
+    /// let z = zoom.clone();
+    /// let _canvas: El = el()
+    ///     .size(200.0, 200.0)
+    ///     .on_magnify_any(move |ev: MagnifyEvent, tx: &mut Tx| {
+    ///         z.set((z.get() * (1.0 + ev.delta)).clamp(0.25, 4.0));
+    ///         tx.live_only();
+    ///         true
+    ///     });
+    /// ```
+    pub fn on_magnify_any(mut self, f: impl Fn(MagnifyEvent, &mut Tx) -> bool + 'static) -> Self {
+        self.canvas_input().magnify = Some(Rc::new(move |_, e, tx| f(e, tx)));
+        self
+    }
+
+    /// Two-finger trackpad (macOS) and touchscreen rotation over this element: return `true` to
+    /// take it. Degrees are positive counterclockwise. Phased rotations (`Began` / `Moved` /
+    /// `Ended`) lock the accepting `Began` handler until `Ended` even if the pointer or midpoint
+    /// leaves its bounds; touchscreen rotation activates after an 8° angular slop with at least
+    /// 16 pt between the fingers (slop subtracted on activation).
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, GesturePhase, RotateEvent, Runtime, TouchPhase, el};
+    /// # fn view(_: &f32, _: &mut Cx<f32>) -> El {
+    /// #     el().size(200.0, 200.0).on_rotate(|angle: &mut f32, e: RotateEvent, tx| {
+    /// #         if e.phase == GesturePhase::Moved { *angle += e.degrees; tx.live_only(); }
+    /// #         true
+    /// #     })
+    /// # }
+    /// let mut rt = Runtime::new(0.0f32, view, (200.0, 200.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// rt.touch(1, TouchPhase::Started, 100.0, 100.0, 0.0);
+    /// rt.touch(2, TouchPhase::Started, 180.0, 100.0, 0.01);
+    /// rt.touch(2, TouchPhase::Moved, 156.57, 43.43, 0.02); // 45 deg CCW
+    /// rt.touch(2, TouchPhase::Ended, 156.57, 43.43, 0.03);
+    /// rt.touch(1, TouchPhase::Ended, 100.0, 100.0, 0.04);
+    /// rt.frame(1.0 / 60.0);
+    /// assert!(rt.state > 30.0);
+    /// ```
     pub fn on_rotate<S: 'static>(mut self, f: impl Fn(&mut S, RotateEvent, &mut Tx) -> bool + 'static) -> Self {
         self.canvas_input().rotate = Some(Rc::new(move |s, e, tx| f(state::<S>(s), e, tx)));
         self
@@ -192,11 +363,51 @@ impl El {
     }
 
     /// Mouse buttons besides the primary that press and drag this element: its `on_press` and
-    /// `on_drag` hear them too, and [`Tx::button`] says which. A middle-button drag pans a
-    /// canvas this way. The secondary button keeps opening `on_secondary_press`.
+    /// `on_drag` hear `Middle`, `Back`, `Forward` and `Other`, and [`Tx::button`] says which.
+    /// Including [`PointerButton::Secondary`] lets a right-button drag drive `on_drag` (with
+    /// [`Tx::button`] returning `Secondary`): a right-click that stays within the 4 pt click slop
+    /// still opens `on_secondary_press` (on this element or a child), while a right-drag past the
+    /// slop suppresses context menus and does not invoke `on_press`.
+    ///
+    /// ```no_run
+    /// # use rune::{Drag, El, PointerButton, el};
+    /// # struct Canvas { pan: [f32; 2] }
+    /// let _: El = el()
+    ///     .pointer_buttons([PointerButton::Secondary])
+    ///     .on_drag(|c: &mut Canvas, d: &mut Drag, tx| {
+    ///         if tx.button() == PointerButton::Secondary {
+    ///             c.pan = [d.dx, d.dy];
+    ///         }
+    ///     });
+    /// ```
     pub fn pointer_buttons(mut self, buttons: impl IntoIterator<Item = PointerButton>) -> Self {
         let bits = buttons.into_iter().fold(0, |bits, b| bits | b.bit());
         self.canvas_input().buttons |= bits;
+        self
+    }
+
+    /// Extra mouse buttons (`Middle`, `Back`, `Forward`, `Other(n)`) pressed over this element,
+    /// without making the element a primary press target: return `true` to consume the button, or
+    /// `false` to bubble it to outer `on_button` handlers up to the root or open modal.
+    ///
+    /// Runs on button down when no element under the pointer claimed the button via
+    /// [`El::pointer_buttons`], a middle-clicked link, or [`El::on_middle_press`]. For
+    /// [`PointerButton::Middle`], platform autoscroll starts only if every handler returns `false`.
+    /// Primary and secondary buttons never reach `on_button`, and registering it does not affect
+    /// primary clicks, empty-click focus blur, titlebar double-clicks, press cursors, or text
+    /// selection.
+    ///
+    /// ```no_run
+    /// # use rune::{El, PointerButton, el};
+    /// # struct App { page: i32 }
+    /// let _: El = el().on_button(|app: &mut App, button, _| match button {
+    ///     PointerButton::Back => { app.page -= 1; true }
+    ///     PointerButton::Forward => { app.page += 1; true }
+    ///     _ => false,
+    /// });
+    /// ```
+    pub fn on_button<S: 'static>(mut self, f: impl Fn(&mut S, PointerButton, &mut Tx) -> bool + 'static) -> Self {
+        self.canvas_input().button = Some(Rc::new(move |s, b, tx| f(state::<S>(s), b, tx)));
         self
     }
 
@@ -214,7 +425,13 @@ impl El {
 impl Tx {
     /// In `on_press` and `on_drag`, the button that drove it, which is
     /// [`PointerButton::Primary`] unless the element opted in to others with
-    /// [`El::pointer_buttons`]; in `on_link`, `Middle` for a middle click on the link; in
-    /// [`El::on_middle_press`], `Middle`. Other handlers see `Primary`.
+    /// [`El::pointer_buttons`] (including `Secondary` for `on_drag`); in `on_link`, `Middle` for
+    /// a middle click on the link; in [`El::on_middle_press`], `Middle`; in [`El::on_button`],
+    /// the extra button that was pressed; in [`El::on_any_press`], the button that went down.
+    /// Other handlers see `Primary`.
     pub fn button(&self) -> PointerButton { self.button }
 }
+
+#[cfg(test)]
+#[path = "canvas_input_tests.rs"]
+mod tests;

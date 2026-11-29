@@ -132,6 +132,7 @@ impl LiveLane {
     }
 
     /// A source published on another thread.
+    #[cfg(test)]
     pub(crate) fn publish(&self) { self.wake.notify(); }
 
     pub(crate) fn subscribed(&mut self, sampled: bool) { self.apply(LiveEvent::Subscribe { sampled }); }
@@ -217,7 +218,8 @@ impl timer_wake::FrameState {
             let text = node.text.as_ref().and_then(|t| t.cold.live.as_ref()).map(|t| &t.source);
             let pixels = node.vis.cold.get().and_then(|v| v.pixels.as_ref()).map(|p| &p.source);
             let has_live = node.cold.get().is_some_and(|c| !c.live.is_empty());
-            if !has_live && text.is_none() && pixels.is_none() {
+            let has_pill_pixels = node.text.as_ref().is_some_and(|t| t.cold.pills.iter().any(crate::text::PillChip::has_image));
+            if !has_live && text.is_none() && pixels.is_none() && !has_pill_pixels {
                 continue;
             }
             // An element removed outright leaves the scene now but `nodes` only at the next
@@ -225,7 +227,13 @@ impl timer_wake::FrameState {
             // pixels keep waking until the exit ends (commit already dropped their bindings).
             if !scene.contains(node.id) { continue; }
             sampled |= text.is_some() || has_live;
-            for source in node.live.iter().map(|b| &b.source).chain(text).chain(pixels) {
+            let pill_pixels = node
+                .text
+                .as_ref()
+                .into_iter()
+                .flat_map(|t| t.cold.pills.iter())
+                .filter_map(|p| p.image.as_ref().or_else(|| p.bare.as_deref().and_then(|b| b.image.as_ref())).map(|px| &px.source));
+            for source in node.live.iter().map(|b| &b.source).chain(text).chain(pixels).chain(pill_pixels) {
                 self.live_subscriptions
                     .entry(SourceKey(source.id()))
                     .and_modify(|sub| sub.active.store(true, Ordering::Release))
@@ -236,28 +244,85 @@ impl timer_wake::FrameState {
         self.live.subscribed(sampled);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn latch_live(
         &mut self,
         nodes: &mut [Node],
         scene: &mut Scene,
         text: &mut TextSystem,
+        taffy: &mut LayoutEngine,
         scale: f32,
         clock: f64,
         pending: bool,
     ) -> bool {
         if !self.live.latch_begin(pending, !self.live_subscriptions.is_empty()) { return false; }
         let mut active = false;
-        for node in nodes {
-            if let Some(spec) = &mut node.text
-                && let Some(live) = &spec.cold.live
+        let mut text_changed = false;
+        for i in 0..nodes.len() {
+            let mut layout_text_in_place = false;
+            let mut node_text_changed = false;
+            let mut has_inline_boxes = false;
             {
-                let seen = &mut node.cold.live_text_seen;
-                if let Some(live_text) = live.read(seen) && spec.source_text() != &*live_text {
-                    spec.replace_content(live_text.to_string());
-                    spec.apply_case();
-                    node.text_layout = Some(TextLayout::Single(text.layout_live(&spec.content, spec.style, scale)));
+                let node = &mut nodes[i];
+                if let Some(spec) = &mut node.text
+                    && let Some(live) = &spec.cold.live
+                {
+                    let cold = &mut *node.cold;
+                    let seen = &mut cold.live_text_seen;
+                    if let Some(live_text) = live.read(seen) && spec.source_text() != &*live_text {
+                        if cold.live_placeholder.is_none() {
+                            let single_line_size = (!spec.wrap && node.elided.is_none())
+                                .then(|| {
+                                    let TextLayout::Single(l) = node.text_layout.as_ref()? else { return None };
+                                    Some((
+                                        scale.to_bits(),
+                                        super::super::commit::text_layout::text_width(l.full_width()) / scale,
+                                        super::super::commit::text_layout::clamped_height(l, spec, scale) / scale,
+                                    ))
+                                })
+                                .flatten();
+                            cold.live_placeholder = Some(Box::new(crate::runtime::types::LivePlaceholder {
+                                content: spec.content.clone(),
+                                shape: spec.shape,
+                                inline_boxes: spec.cold.inline_boxes.clone(),
+                                single_line_size,
+                            }));
+                        }
+                        spec.replace_content(live_text.to_string());
+                        spec.remap_inline_boxes_for_live();
+                        spec.apply_case();
+                        node_text_changed = true;
+                        has_inline_boxes = !spec.cold.inline_boxes.is_empty();
+                        if !spec.wrap && !spec.truncate && spec.max_lines == 0 && !has_inline_boxes {
+                            let tabular_ok = spec.cold.text_indent == 0.0
+                                && spec.dir != crate::text::TextDir::Fixed(crate::el::Flow::Rtl);
+                            if tabular_ok {
+                                let layout = text.layout_live_tabular_into(&spec.content, spec.style, scale, &mut cold.tabular_layout);
+                                node.text_layout = Some(TextLayout::Single(layout));
+                            } else {
+                                cold.tabular_layout = None;
+                                node.text_layout = Some(TextLayout::Single(text.layout_live(&spec.content, spec.style, scale)));
+                            }
+                        } else {
+                            cold.tabular_layout = None;
+                            layout_text_in_place = true;
+                        }
+                    }
+                }
+                if node_text_changed {
+                    node.epoch = crate::runtime::paint_keep::next_epoch();
+                    if !node.is_secure() && scene.contains(node.id) {
+                        text_changed = true;
+                    }
+                }
+                if layout_text_in_place {
+                    super::super::commit::relayout::lay_out_live_text_in_place(text, node, scale);
                 }
             }
+            if node_text_changed && has_inline_boxes {
+                super::super::commit::inline::place_inline_children_live(taffy, text, nodes, scene, i, scale);
+            }
+            let node = &mut nodes[i];
             let Some(cold) = node.cold.get_mut_if_some() else { continue };
             for bound in &mut cold.live {
                 let (op, active_now) = bound.read(&self.live_clock, clock);
@@ -314,6 +379,11 @@ impl timer_wake::FrameState {
                         |b| f32::decode(b).max(0.0), op,
                         |cur, to| cur.is_some_and(|c| to < c),
                     ),
+                    Property::Rotation => apply(
+                        scene, node.id, prop::ROTATION, enter, leave,
+                        f32::decode, op,
+                        |_, _| false,
+                    ),
                     Property::Offset => apply(
                         scene, node.id, prop::OFFSET, enter, leave,
                         |b| { let [x, y] = <[f32; 2]>::decode(b); rune_motion::Vec2::new(x, y) }, op,
@@ -351,6 +421,19 @@ impl timer_wake::FrameState {
                         };
                         apply(scene, node.id, p, enter, leave, Color::decode, op, |_, _| false);
                     }
+                    Property::RangeValue => {
+                        // Assistive technology hears where a smoothed value lands, not each spring step.
+                        let bits = match op {
+                            LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Pulse { rest: b, .. } => b,
+                        };
+                        let v = f64::from(f32::decode(bits));
+                        if let Some(r) = cold.a11y.more.as_deref_mut().and_then(|m| m.range.as_mut())
+                            && r.value != v
+                        {
+                            r.value = v;
+                            text_changed |= scene.contains(node.id);
+                        }
+                    }
                     Property::Rect => {
                         let frame_of = |b| {
                             let [x, y, w, h] = <[f32; 4]>::decode(b);
@@ -368,6 +451,9 @@ impl timer_wake::FrameState {
                 }
             }
         }
+        if text_changed {
+            self.live_text_gen = self.live_text_gen.wrapping_add(1);
+        }
         self.live.latch_end(active)
     }
 }
@@ -382,6 +468,9 @@ impl RuntimeCore {
         for sub in self.frame.live_subscriptions.values() { sub.active.store(false, Ordering::Release); }
         self.frame.live_subscriptions.clear();
         self.frame.live.replace_waker(waker);
+        if self.text.async_fallbacks_enabled() {
+            self.enable_async_system_fallbacks();
+        }
         self.subscribe_live();
     }
 
@@ -425,7 +514,7 @@ impl RuntimeCore {
 
     #[inline]
     pub(in crate::runtime) fn latch_live(&mut self, pending: bool) -> bool {
-        self.frame.latch_live(&mut self.tree.nodes, &mut self.scene, &mut self.text, self.env.scale, self.clock, pending)
+        self.frame.latch_live(&mut self.tree.nodes, &mut self.scene, &mut self.text, &mut self.commit.layout, self.env.scale, self.clock, pending)
     }
 }
 

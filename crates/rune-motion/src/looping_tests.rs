@@ -205,17 +205,229 @@ fn cooling_keeps_phase_and_settles() {
 fn clock_pause_scale_step_and_seek_match_reference() {
     let spec = LoopSpec::rotation(0.9);
     let t = LoopTrack::new(spec, 0.0);
-    let mut clock = crate::Clock::manual(120.0);
+    let mut clock = crate::ManualClock::new(120.0);
     for _ in 0..17 { clock.step(); }
     let first = t.sample(clock.now(), false);
-    clock.pause(0.0);
+    clock.pause();
     for _ in 0..40 { clock.step(); }
     assert_eq!(t.sample(clock.now(), false), first);
-    clock.resume(0.0);
-    clock.set_scale(0.25, 0.0);
+    clock.resume();
+    clock.set_scale(0.25);
     clock.step();
     let reference = ((17.0 / 120.0 + 0.25 / 120.0) / 0.9) as f32 * core::f32::consts::TAU;
     assert!((t.sample(clock.now(), false) - reference).abs() < 1e-6);
     clock.seek(0.45);
     assert!((t.sample(clock.now(), false) - core::f32::consts::PI).abs() < 1e-6);
+}
+#[test]
+fn repeating_sequence_wraps_holds_first_pose_reduced_cools_and_retimes_smoothly() {
+    const BEATS: &[Beat] = &[
+        Beat::new(0.0).opacity(0.4).scale(0.8),
+        Beat::new(0.5).opacity(1.0).scale(1.0).easing(Easing::LINEAR),
+        Beat::new(1.0).opacity(0.4).scale(0.8).easing(Easing::LINEAR),
+    ];
+    const FAST: &[Beat] = &[
+        Beat::new(0.0).opacity(0.4).scale(0.8),
+        Beat::new(0.25).opacity(1.0).scale(1.0).easing(Easing::LINEAR),
+        Beat::new(0.5).opacity(0.4).scale(0.8).easing(Easing::LINEAR),
+    ];
+    let spec = LoopSpec::sequence(Sequence::new(BEATS).delay(0.2).repeating());
+    let mut t = LoopTrack::new(spec, 1.0);
+    assert!(!t.is_finite());
+    assert_eq!(t.pending_start(1.0), Some(1.2));
+    assert!(!t.active(1.1));
+    assert!(t.active(1.2));
+    // Wraps across multiple periods.
+    let p1 = t.pose(1.45, false).unwrap();
+    let p2 = t.pose(2.45, false).unwrap();
+    assert!((p1.opacity - 0.7).abs() < 1e-5 && (p1.scale - 0.9).abs() < 1e-5);
+    assert!((p2.opacity - p1.opacity).abs() < 1e-5 && (p2.scale - p1.scale).abs() < 1e-5);
+    assert!(t.active(5.0), "repeating sequence stays active past its period");
+    // Reduced motion holds the calm first pose.
+    let red = t.pose(1.45, true).unwrap();
+    assert_eq!((red.opacity, red.scale), (0.4, 0.8));
+    assert_eq!(t.sample(1.45, true), 0.4);
+    // finish() leaves periodic loops alone; advance() moves their rhythm.
+    t.finish();
+    assert!(t.active(1.45));
+    t.advance(0.25);
+    let peak = t.pose(1.45, false).unwrap();
+    assert!((peak.opacity - 1.0).abs() < 1e-5 && (peak.scale - 1.0).abs() < 1e-5);
+    // Retiming preserves presented phase.
+    let before = t.phase(1.6);
+    t.retime(LoopSpec::sequence(Sequence::new(FAST).repeating()), 1.6);
+    assert!((t.phase(1.6) - before).abs() < 1e-9);
+    // Cooling via enabled(false) eases opacity and scale smoothly toward neutral (1.0, 1.0).
+    let at_cool = t.pose(2.0, false).unwrap();
+    t.enabled(false, 2.0);
+    assert_eq!(t.pose(2.0, false).unwrap(), at_cool);
+    assert!(t.active(2.01), "cooling keeps settle frames");
+    assert!(!t.active(10.0), "settled cooled track stops asking for frames");
+    let rested = t.pose(10.0, false).unwrap();
+    assert!((rested.opacity - 1.0).abs() < 1e-5 && (rested.scale - 1.0).abs() < 1e-5);
+}
+#[test]
+fn finite_slide_plays_n_periods_and_rests_at_end_pose() {
+    let linear = LoopSpec::slide(0.5, [0.0, 0.0], [2.0, 0.0]).easing(Easing::LINEAR);
+    // n = 0 rests immediately at `to` with no active frames and no pending wake.
+    let zero = LoopTrack::with_times(LoopSpec { delay: 0.2, ..linear }, 0, 1.0);
+    assert!(zero.is_finite());
+    assert_eq!(zero.times(), Some(0));
+    assert!(!zero.active(1.0));
+    assert_eq!(zero.pending_start(1.0), None);
+    assert_eq!(zero.phase(1.0), 1.0);
+    assert_eq!(zero.offset(1.0, false), Some([2.0, 0.0]));
+    assert_eq!(zero.offset(1.0, true), Some([2.0, 0.0]));
+
+    // n = 1 with delay waits, sweeps once, and rests at `to`.
+    let delayed = LoopSpec { delay: 0.1, ..linear };
+    let once = LoopTrack::with_times(delayed, 1, 2.0);
+    assert_eq!(once.pending_start(2.0), Some(2.1));
+    assert!(!once.active(2.05));
+    assert_eq!(once.offset(2.05, false), Some([0.0, 0.0]));
+    assert!(once.active(2.1));
+    assert!((once.offset(2.35, false).unwrap()[0] - 1.0).abs() < 1e-5);
+    assert!(once.active(2.59));
+    assert!(!once.active(2.6), "inactive once total duration elapses");
+    assert_eq!(once.phase(2.6), 1.0);
+    assert_eq!(once.offset(2.6, false), Some([2.0, 0.0]));
+    assert_eq!(once.offset(2.2, true), Some([2.0, 0.0]), "reduced motion lands at end pose");
+    // advance() leaves finite slides alone; finish() lands them early.
+    let mut early = LoopTrack::with_times(linear, 2, 0.0);
+    early.advance(0.4);
+    assert_eq!(early.phase(0.25), 0.5);
+    early.finish();
+    assert!(!early.active(0.25));
+    assert_eq!(early.offset(0.25, false), Some([2.0, 0.0]));
+
+    // n = 2 wraps after the first period and rests at `to` after the second.
+    let twice = LoopTrack::with_times(linear, 2, 0.0);
+    assert!((twice.offset(0.25, false).unwrap()[0] - 1.0).abs() < 1e-5);
+    assert!(twice.active(0.5));
+    assert_eq!(twice.phase(0.5), 0.0, "wraps at period 1");
+    assert!((twice.offset(0.75, false).unwrap()[0] - 1.0).abs() < 1e-5);
+    assert!(!twice.active(1.0), "stops after 2 periods");
+    assert_eq!(twice.phase(1.0), 1.0);
+    assert_eq!(twice.offset(1.0, false), Some([2.0, 0.0]));
+
+    // Default eased slide works identically and retime_with_times restarts on change.
+    let eased = LoopSpec::slide(0.5, [-1.0, 0.0], [3.0, 0.0]);
+    let mut track = LoopTrack::with_times(eased, 1, 0.0);
+    assert!((track.offset(0.25, false).unwrap()[0] - 1.0).abs() < 1e-5);
+    assert!(!track.active(0.5));
+    assert_eq!(track.offset(0.5, false), Some([3.0, 0.0]));
+    // Unchanged (spec, times) is a no-op.
+    track.retime_with_times(eased, Some(1), 1.0);
+    assert!(!track.active(1.0));
+    // Changing times restarts from now.
+    track.retime_with_times(eased, Some(2), 1.0);
+    assert!(track.active(1.25));
+    assert!(!track.active(2.0));
+    // Switching back to infinite resumes periodic wrapping.
+    track.retime_with_times(eased, None, 2.0);
+    assert!(!track.is_finite());
+    assert_eq!(track.times(), None);
+    assert!(track.active(10.0));
+
+    // Non-slide loop kinds ignore `times`.
+    let spin = LoopTrack::with_times(LoopSpec::rotation(1.0), 2, 0.0);
+    assert!(!spin.is_finite());
+    assert_eq!(spin.times(), None);
+    assert!(spin.active(10.0));
+    let _ = once.offset(3.0, false);
+}
+#[test]
+fn a_sequence_blends_translate_and_rotate_and_only_moving_ones_report_motion() {
+    const SHAKE: &[Beat] = &[
+        Beat::new(0.0),
+        Beat::new(0.1).translate(-4.0, 0.0).rotate(0.2).easing(Easing::LINEAR),
+        Beat::new(0.2).easing(Easing::LINEAR),
+    ];
+    const FADE: &[Beat] = &[Beat::new(0.0).opacity(0.0), Beat::new(0.2)];
+    let track = LoopTrack::new(LoopSpec::sequence(Sequence::new(SHAKE)), 0.0);
+    let ([x, y], turn) = track.motion(0.05, false).unwrap();
+    assert!((x + 2.0).abs() < 1e-5 && y == 0.0 && (turn - 0.1).abs() < 1e-5);
+    assert_eq!(track.motion(0.5, false), Some(([0.0; 2], 0.0)));
+    assert_eq!(LoopTrack::new(LoopSpec::sequence(Sequence::new(FADE)), 0.0).motion(0.1, false), None);
+    // A one-shot sequence the element dropped lets go of its motion at once.
+    let mut dropped = track;
+    dropped.enabled(false, 0.05);
+    assert_eq!(dropped.motion(0.05, false), None);
+    // So does a repeating one: the element's own springs take it home, not a cooling tail.
+    let mut looping = LoopTrack::new(LoopSpec::sequence(Sequence::new(SHAKE).repeating()), 0.0);
+    assert!(looping.motion(0.15, false).is_some());
+    looping.enabled(false, 0.1);
+    assert_eq!(looping.motion(0.15, false), None);
+    looping.enabled(true, 0.2);
+    assert!(looping.motion(0.25, false).is_some());
+}
+#[test]
+fn releasing_sequence_returns_to_neutral_rest_when_not_playing_and_leaves_default_unchanged() {
+    const FLOURISH: &[Beat] = &[
+        Beat::new(0.0).opacity(0.4).scale(0.8).translate(-4.0, 2.0).rotate(-0.5),
+        Beat::new(0.4).opacity(0.6).scale(1.2).translate(8.0, -6.0).rotate(core::f32::consts::PI).easing(Easing::LINEAR),
+    ];
+    let held = Sequence::new(FLOURISH).delay(0.2);
+    let released = Sequence::new(FLOURISH).delay(0.2).release();
+    // Default one-shot still rests at its last beat; release rests at neutral.
+    assert_eq!(held.rest(), FLOURISH[1]);
+    let rest = released.rest();
+    assert_eq!((rest.opacity, rest.scale, rest.translate, rest.rotate), (1.0, 1.0, [0.0, 0.0], 0.0));
+    assert!(released.moves());
+
+    let spec = LoopSpec::sequence(released);
+    let mut track = LoopTrack::new(spec, 1.0);
+    assert!(track.is_finite());
+    // Before delay (CSS animation-fill-mode: none): neutral rest pose, asleep with one wake.
+    assert_eq!(track.pending_start(1.0), Some(1.2));
+    assert!(!track.active(1.1));
+    assert_eq!(track.pose(1.1, false), Some(rest));
+    assert_eq!(track.sample(1.1, false), 1.0);
+    assert_eq!(track.motion(1.1, false), Some(([0.0, 0.0], 0.0)));
+    // At start and mid-play: active and sampling beats.
+    assert!(track.active(1.2));
+    assert_eq!(track.pose(1.2, false), Some(FLOURISH[0]));
+    let mid = track.pose(1.4, false).unwrap();
+    assert!((mid.opacity - 0.5).abs() < 1e-5 && (mid.scale - 1.0).abs() < 1e-5);
+    assert!((mid.translate[0] - 2.0).abs() < 1e-5 && (mid.translate[1] + 2.0).abs() < 1e-5);
+    assert!((mid.rotate - (core::f32::consts::PI - 0.5) * 0.5).abs() < 1e-5);
+    // Unchanged spec does not restart.
+    track.retime(spec, 1.4);
+    assert_eq!(track.pose(1.4, false).unwrap(), mid);
+    // At and after end: inactive, phase rests at 1.0, pose returns to neutral.
+    assert!(!track.active(1.6));
+    assert_eq!(track.pending_start(1.6), None);
+    assert_eq!(track.phase(1.6), 1.0);
+    assert_eq!(track.pose(1.6, false), Some(rest));
+    assert_eq!(track.sample(1.6, false), 1.0);
+    assert_eq!(track.motion(1.6, false), Some(([0.0, 0.0], 0.0)));
+    // Reduce Motion rests immediately at neutral at any time.
+    assert_eq!(track.pose(1.4, true), Some(rest));
+    assert_eq!(track.sample(1.4, true), 1.0);
+    assert_eq!(track.motion(1.4, true), Some(([0.0, 0.0], 0.0)));
+    // finish() lands immediately at neutral and stays done when re-enabled.
+    let mut settled = LoopTrack::new(spec, 1.0);
+    settled.finish();
+    assert!(!settled.active(1.4));
+    assert_eq!(settled.pending_start(1.0), None);
+    assert_eq!(settled.pose(1.4, false), Some(rest));
+    settled.enabled(false, 1.4);
+    settled.enabled(true, 1.5);
+    assert!(!settled.active(1.5));
+    assert_eq!(settled.pose(1.5, false), Some(rest));
+    // Cooling mid-play lets go, re-enabling before end resumes and still releases on end.
+    let mut cooled = LoopTrack::new(spec, 1.0);
+    cooled.enabled(false, 1.3);
+    assert!(!cooled.active(1.3));
+    assert_eq!(cooled.pose(1.3, false), Some(rest));
+    assert_eq!(cooled.motion(1.3, false), None);
+    cooled.enabled(true, 1.4);
+    assert!(cooled.active(1.4));
+    assert!((cooled.pose(1.4, false).unwrap().opacity - 0.5).abs() < 1e-5);
+    assert!(!cooled.active(1.6));
+    assert_eq!(cooled.pose(1.6, false), Some(rest));
+    // Switching between hold and release restarts the finite track.
+    track.retime(LoopSpec::sequence(held), 2.0);
+    assert_eq!(track.pending_start(2.0), Some(2.2));
+    assert_eq!(track.pose(3.0, false), Some(FLOURISH[1]));
 }

@@ -32,15 +32,25 @@
 mod foreign;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "windows", test))]
+mod nv12;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod phases;
 #[cfg(target_os = "macos")]
 use macos as backend;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use macos::test_frames;
+mod thumbnails;
+#[cfg(test)]
+mod thumbnails_tests;
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod turn;
+
+pub use thumbnails::Thumbnail;
+pub use thumbnails::ThumbnailPrecision;
+pub use thumbnails::ThumbnailRequest;
+pub use thumbnails::Thumbnails;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod unsupported;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -66,6 +76,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
+/// Fallback seconds per frame for internal snapping when a stream reports no positive rate.
+pub(crate) const DEFAULT_FRAME: f64 = 1.0 / 30.0;
+
 /// A playing clip whose next picture is due sooner than this (seconds) draws every refresh;
 /// later, the window sleeps until then.
 #[doc(hidden)]
@@ -76,12 +89,14 @@ pub const WAKE_MIN: f64 = 0.002;
 /// stream, Media Foundation): a window links this module's code whether or not it ever draws video.
 pub(crate) struct Backend {
     probe: fn(&mut backend::Native, &MediaSource, &[(String, String)], Kind) -> Result<Meta, String>,
-    decode: fn(&mut backend::Native, &MediaSource, &[(String, String)], f64) -> Result<ByteFrame, String>,
+    decode: fn(&mut backend::Native, &MediaSource, &[(String, String)], f64) -> Result<(ByteFrame, f64), String>,
     drive: fn(&Arc<Shared>),
     pull: fn(&Arc<Shared>, &NativeSurface, Instant) -> bool,
     due: fn(&Shared) -> Option<Instant>,
     #[cfg(target_os = "windows")]
     layer: fn(&Arc<Shared>, Option<(u32, u32)>) -> LayerStatus,
+    #[cfg(target_os = "windows")]
+    layer_showing: fn(&Arc<Shared>, (u32, u32)) -> bool,
     #[cfg(target_os = "windows")]
     unlayer: fn(&Arc<Shared>, &NativeSurface),
 }
@@ -95,6 +110,8 @@ static BACKEND: Backend = Backend {
     #[cfg(target_os = "windows")]
     layer: backend::layer,
     #[cfg(target_os = "windows")]
+    layer_showing: backend::layer_showing,
+    #[cfg(target_os = "windows")]
     unlayer: backend::unlayer,
 };
 
@@ -102,6 +119,12 @@ static BACKEND: Backend = Backend {
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub fn layer(shared: &Arc<Shared>, ask: Option<(u32, u32)>) -> LayerStatus { (shared.backend.layer)(shared, ask) }
+
+/// Windows: read-only check of whether shared's video is still running and showing on its
+/// compositor layer at `size`, without changing the decoder's ask or layer state.
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub fn layer_showing(shared: &Arc<Shared>, size: (u32, u32)) -> bool { (shared.backend.layer_showing)(shared, size) }
 
 /// Windows: takes shared's video out of its compositor layer, back to surface.
 #[cfg(target_os = "windows")]
@@ -235,6 +258,19 @@ impl MediaRequest {
     pub fn video(self) -> Player {
         Player::create(MediaSource::Url(self.url), Kind::Video, self.headers)
     }
+    /// Starts a [`ThumbnailRequest`] for this URL, carrying the configured request headers.
+    ///
+    /// ```no_run
+    /// let strip = rune_media::Player::request("https://example.com/clip.mp4")
+    ///     .header("Authorization", "Bearer token")
+    ///     .thumbnails()
+    ///     .times([0.0, 2.0])
+    ///     .start();
+    /// assert_eq!(strip.len(), 2);
+    /// ```
+    pub fn thumbnails(self) -> ThumbnailRequest {
+        ThumbnailRequest::with_headers(MediaSource::Url(self.url), self.headers)
+    }
 }
 
 /// Playback state. Video reports it as of the last frame that drew it; audio as of its last
@@ -262,7 +298,18 @@ pub enum Kind {
 /// A video or audio clip. Clones share one player; dropping the last clone (and, for video,
 /// every element showing it) stops and frees it. Video starts muted; audio starts unmuted.
 ///
-/// ```ignore
+/// ```no_run
+/// # mod rune {
+/// #     pub use rune_media::Player;
+/// #     pub enum SurfaceFit { Fit }
+/// #     pub struct El;
+/// #     impl El {
+/// #         pub fn w(self, _: f32) -> Self { self }
+/// #         pub fn h(self, _: f32) -> Self { self }
+/// #         pub fn video(self, _: &Player, _: SurfaceFit) -> Self { self }
+/// #     }
+/// #     pub fn el() -> El { El }
+/// # }
 /// let clip = rune::Player::file("capture.mov");
 /// clip.set_looping(true);
 /// clip.play();
@@ -367,7 +414,50 @@ impl Player {
     }
     /// Jump to `seconds` (clamped to the clip). Keeps playing if it was playing.
     pub fn seek(&self, seconds: f64) {
-        self.send(Event::Seek(seconds));
+        self.send(Event::Seek { to: seconds, exact: true });
+    }
+    /// Jump to the nearest keyframe at or before `seconds` (clamped to the clip), skipping the
+    /// decode of intermediate frames up to the target. Use while dragging a scrub bar, then call
+    /// [`seek`](Self::seek) on release for the exact frame.
+    ///
+    /// On Windows (Media Foundation) this keeps the first keyframe returned by the source reader
+    /// and reports that keyframe's timestamp through [`time`](Self::time) once it lands; on macOS
+    /// (`AVPlayer`) it seeks with infinite tolerances (`kCMTimePositiveInfinity`). Headless runs
+    /// treat it as [`seek`](Self::seek); on platforms without playback support, clips remain in
+    /// [`PlayerState::Failed`] with [`is_seeking`](Self::is_seeking) returning `false`. Keeps
+    /// playing if it was playing.
+    ///
+    /// ```no_run
+    /// let clip = rune_media::Player::file("capture.mp4");
+    /// clip.seek_fast(12.5);
+    /// clip.seek(12.5);
+    /// ```
+    pub fn seek_fast(&self, seconds: f64) {
+        self.send(Event::Seek { to: seconds, exact: false });
+    }
+    /// Pause playback and step by `frames` video pictures (positive moves forward, negative moves
+    /// backward), clamped to the clip's first and last frames.
+    ///
+    /// Stepping by `0` pauses without seeking. Stepping past either end keeps the current boundary
+    /// frame without starting a seek. No-op for [`Player::audio`], failed clips, and platforms
+    /// without playback support (where clips start in [`PlayerState::Failed`]).
+    ///
+    /// While the target picture is being decoded, [`is_seeking`](Self::is_seeking) returns `true`
+    /// and [`presented_time`](Self::presented_time) continues to report the picture still on screen
+    /// until the new one lands. On macOS, a ready `AVPlayer` uses `AVPlayerItem.step(byCount:)`
+    /// when the item supports it and falls back to an exact seek otherwise; Windows and headless
+    /// runs perform an exact seek to the neighbouring frame.
+    ///
+    /// ```no_run
+    /// let clip = rune_media::Player::file("capture.mp4");
+    /// clip.step(1);
+    /// clip.step(-1);
+    /// ```
+    pub fn step(&self, frames: i32) {
+        if self.shared.kind == Kind::Audio {
+            return;
+        }
+        self.send(Event::Step(frames));
     }
     /// Playback speed while playing; 1 is normal. Negative and non-finite rates are ignored.
     pub fn set_rate(&self, rate: f32) {
@@ -389,6 +479,20 @@ impl Player {
             self.edit(|c| c.volume = volume.clamp(0.0, 1.0));
         }
     }
+    /// Routes sound to the platform audio output device UID (macOS: CoreAudio's
+    /// `kAudioDevicePropertyDeviceUID`, via `AVPlayer.audioOutputDeviceUniqueID`). `None`
+    /// (default) or an empty string follows the system output; other platforms record the UID.
+    /// ```no_run
+    /// let clip = rune_media::Player::audio("track.m4a");
+    /// clip.set_output_device(Some("BuiltInSpeakerDevice"));
+    /// ```
+    pub fn set_output_device(&self, uid: Option<&str>) {
+        let uid = uid.filter(|s| !s.is_empty());
+        if self.shared.ctl.lock().unwrap().output_device.as_deref() == uid {
+            return;
+        }
+        self.edit(|c| c.set_output_device(uid));
+    }
     /// Called, from any thread, when the state changes: loaded, ended, failed, or started
     /// again by a loop. Hand it the app's `setup` waker so `poll` sees an audio clip end
     /// without ticking. Nothing calls it for progress. If the state already changed (loaded, or
@@ -405,6 +509,22 @@ impl Player {
     pub fn is_playing(&self) -> bool {
         self.shared.ctl.lock().unwrap().playing()
     }
+    /// Whether a [`seek`](Self::seek), [`seek_fast`](Self::seek_fast) or [`step`](Self::step) is
+    /// still waiting for its picture (or position, for audio) to land.
+    ///
+    /// Returns `false` once the target picture has been shown, if the clip has failed, and in
+    /// headless runs or on unsupported backends.
+    ///
+    /// ```no_run
+    /// let clip = rune_media::Player::file("capture.mp4");
+    /// clip.seek_fast(12.5);
+    /// if !clip.is_seeking() {
+    ///     clip.seek_fast(13.0);
+    /// }
+    /// ```
+    pub fn is_seeking(&self) -> bool {
+        backend::is_seeking(&self.shared)
+    }
     /// Playback position in seconds. Video: as of the last drawn frame (or the last `seek`).
     /// Audio: read from the player when called on the main thread while it plays.
     pub fn time(&self) -> f64 {
@@ -414,9 +534,44 @@ impl Player {
         };
         backend::live_time(&self.shared, live).unwrap_or(time)
     }
+    /// Media presentation timestamp (in seconds) of the video picture currently shown on
+    /// [`surface`](Self::surface) (or the platform video layer).
+    ///
+    /// Distinct from [`time`](Self::time): while a seek or [`step`](Self::step) is in flight,
+    /// `presented_time` continues to report the previous picture's timestamp, and once paused on
+    /// a landed frame it reports that frame's own timestamp rather than the requested seek target.
+    /// Returns `None` before any picture has landed, for [`Player::audio`], on failed clips, and
+    /// on unsupported backends.
+    ///
+    /// ```no_run
+    /// let clip = rune_media::Player::file("capture.mp4");
+    /// if let (Some(pts), Some(fd)) = (clip.presented_time(), clip.frame_duration()) {
+    ///     let _frame = (pts / fd).round() as u64;
+    /// }
+    /// ```
+    pub fn presented_time(&self) -> Option<f64> {
+        backend::presented_time(&self.shared)
+    }
     /// Length in seconds, once loaded.
     pub fn duration(&self) -> Option<f64> {
         self.read().duration
+    }
+    /// Nominal duration of one video frame in seconds, once loaded.
+    ///
+    /// Returns `None` before the clip loads, for [`Player::audio`], on unsupported backends, or
+    /// when the video stream reports no valid positive frame rate.
+    ///
+    /// ```no_run
+    /// let clip = rune_media::Player::file("capture.mp4");
+    /// if let Some(fd) = clip.frame_duration() {
+    ///     let _fps = 1.0 / fd;
+    /// }
+    /// ```
+    pub fn frame_duration(&self) -> Option<f64> {
+        if self.shared.kind == Kind::Audio {
+            return None;
+        }
+        self.shared.ctl.lock().unwrap().meta.and_then(|m| m.frame).filter(|f| f.is_finite() && *f > 0.0)
     }
     /// Display size in pixels (rotation applied), once a video loads. None for audio.
     /// Whether the clip has a sound track it can play (a page's media controls grey the mute
@@ -438,6 +593,14 @@ impl Player {
     }
     pub fn volume(&self) -> f32 {
         self.shared.ctl.lock().unwrap().volume
+    }
+    /// The audio output device UID last set, or `None` when following the system output.
+    /// ```no_run
+    /// let clip = rune_media::Player::audio("track.m4a");
+    /// assert_eq!(clip.output_device(), None);
+    /// ```
+    pub fn output_device(&self) -> Option<String> {
+        self.shared.ctl.lock().unwrap().output_device.clone()
     }
     /// The surface video frames land in: for frame observers and draw counts.
     pub fn surface(&self) -> &NativeSurface {
@@ -542,8 +705,9 @@ pub(crate) struct Meta {
     pub duration: f64,
     /// None for audio.
     pub size: Option<(u32, u32)>,
-    /// Seconds per frame, for snapping virtual time to whole frames.
-    pub frame: f64,
+    /// Nominal seconds per frame when the video stream reports a positive rate; `None` for audio
+    /// or streams without a reported rate.
+    pub frame: Option<f64>,
     /// The clip has a sound track the player can play.
     pub sound: bool,
 }
@@ -673,8 +837,9 @@ impl Shared {
             let mut c = self.ctl.lock().unwrap();
             c.shown = Some(frame);
             let id = c.next_frame_id();
-            if let Err(e) = decoded.and_then(|bytes| surface.push_bytes(bytes, id)) {
-                c.fail(e);
+            match decoded.and_then(|(bytes, pts)| surface.push_bytes(bytes, id).map(|()| pts)) {
+                Ok(pts) => c.presented = Some(c.clamp_time(pts)),
+                Err(e) => c.fail(e),
             }
         }
         self.ctl.lock().unwrap().playing()
@@ -682,16 +847,62 @@ impl Shared {
 }
 
 impl Meta {
+    /// Nominal seconds per frame, falling back to 30 fps for internal snapping when unknown.
+    pub(crate) fn frame_step(&self) -> f64 {
+        self.frame.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(DEFAULT_FRAME)
+    }
     pub(crate) fn frames(&self) -> i64 {
-        ((self.duration / self.frame).round() as i64).max(1)
+        ((self.duration / self.frame_step()).round() as i64).max(1)
     }
     pub(crate) fn frame_index(&self, t: f64) -> i64 {
-        ((t / self.frame + 1e-6).floor() as i64).clamp(0, self.frames() - 1)
+        let t = if t.is_finite() { t.max(0.0) } else { 0.0 };
+        ((t / self.frame_step() + 1e-6).floor() as i64).clamp(0, self.frames() - 1)
     }
     /// The middle of frame `i`, so decoders never land on a neighbour's boundary.
     pub(crate) fn frame_time(&self, i: i64) -> f64 {
-        ((i as f64 + 0.5) * self.frame).min(self.duration)
+        ((i as f64 + 0.5) * self.frame_step()).min(self.duration)
     }
+    /// The start timestamp of frame `i`, centred in Windows `Landing::keeps`'s window.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn frame_start(&self, i: i64) -> f64 {
+        (i as f64 * self.frame_step()).min(self.duration)
+    }
+    /// Target frame index and clamped step delta from `base`, or `None` when `frames == 0` or
+    /// already at the clamped clip end.
+    pub(crate) fn step_from(&self, base: f64, frames: i32) -> Option<(i64, i32)> {
+        if frames == 0 {
+            return None;
+        }
+        let cur = self.frame_index(base);
+        let last = self.frames() - 1;
+        let next = cur.saturating_add(i64::from(frames)).clamp(0, last);
+        if next == cur {
+            return None;
+        }
+        let delta = (next - cur).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        Some((next, delta))
+    }
+}
+
+/// A seek recorded on the handle, waiting to be carried out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Seek {
+    pub at: f64,
+    pub exact: bool,
+}
+
+impl Seek {
+    pub(super) const fn exact(at: f64) -> Self {
+        Self { at, exact: true }
+    }
+}
+
+/// A position change recorded on the handle, waiting to be carried out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Pending {
+    Seek(Seek),
+    /// Step by `frames` video pictures (non-zero), pausing playback.
+    Step(i32),
 }
 
 /// A clip's state, stepped by [`phases::step`].
@@ -703,10 +914,17 @@ pub(crate) struct Control {
     pub looping: bool,
     pub muted: bool,
     pub volume: f32,
-    /// A seek not yet carried out, by a player, a poster, a decoder or the headless clock.
-    seek: Option<f64>,
+    pub output_device: Option<String>,
+    pub(super) output_generation: u64,
+    /// A seek or frame step not yet carried out, by a player, a poster, a decoder or the headless
+    /// clock.
+    pending: Option<Pending>,
     // Reported by pulls and ticks.
     pub time: f64,
+    /// Media presentation timestamp of the video picture currently on the surface (posters,
+    /// player frames, parked frames, headless frames). `None` before any picture lands, for audio,
+    /// or after failure.
+    pub(super) presented: Option<f64>,
     pub duration: Option<f64>,
     pub size: Option<(u32, u32)>,
     pub meta: Option<Meta>,
@@ -715,8 +933,12 @@ pub(crate) struct Control {
     /// Fences poster requests: a request for a new time or a native player taking over moves
     /// it on.
     posters: Seq,
+    /// Fences snap-before-step seeks: a newer snap, seek, play or step moves past earlier ones.
+    snaps: Seq,
     /// The time the current poster attempt asked for; None once a player took over.
     poster_at: Option<f64>,
+    /// The poster attempt started for a paused seek, until its frame lands or is overtaken.
+    poster_seeking: Option<rune_core::machine::Attempt>,
     generation: u64,
     frame_id: u64,
     /// Headless: the frame index on the surface.
@@ -731,15 +953,20 @@ impl Default for Control {
             looping: false,
             muted: true,
             volume: 1.0,
-            seek: None,
+            output_device: None,
+            output_generation: 0,
+            pending: None,
             time: 0.0,
+            presented: None,
             duration: None,
             size: None,
             meta: None,
             run: Run::default(),
             stage: Stage::default(),
             posters: Seq::default(),
+            snaps: Seq::default(),
             poster_at: None,
+            poster_seeking: None,
             generation: 0,
             frame_id: 0,
             shown: None,

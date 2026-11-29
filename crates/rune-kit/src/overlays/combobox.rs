@@ -3,7 +3,7 @@
 //! and editor modifiers left to the text field. Fuzzy scores are Rune's own ordering.
 use std::rc::Rc;
 use rune::machine::Effects;
-use rune::{El, TextEdit, Tx, col, el, icon, row};
+use rune::{Color, El, TextEdit, Tx, col, el, icon, row};
 use super::popup_list::{PopupHandlers, PopupListCore};
 use crate::list_nav::{NavAction, NavPolicy, page_size};
 use crate::{Kit, Placement, Popover, PopupItem, Select, SelectAppearance, TextInput};
@@ -254,7 +254,8 @@ struct ComboboxCore {
     options: Rc<Vec<ComboboxOption>>,
     current: Option<String>,
     placeholder: String,
-    search_placeholder: String,
+    search_placeholder: Option<String>,
+    search_label: Option<String>,
     empty: String,
     width: f32,
     max_height: f32,
@@ -263,6 +264,8 @@ struct ComboboxCore {
     disabled: bool,
     animate_filtering: bool,
     label: Option<String>,
+    backdrop_blur: Option<f32>,
+    surface_fill: Option<Color>,
 }
 
 impl ComboboxCore {
@@ -273,7 +276,8 @@ impl ComboboxCore {
             options: Rc::new(options.to_vec()),
             current: None,
             placeholder: String::new(),
-            search_placeholder: "Search".into(),
+            search_placeholder: None,
+            search_label: None,
             empty: "No results".into(),
             width: 280.0,
             max_height: 192.0,
@@ -282,6 +286,8 @@ impl ComboboxCore {
             disabled: false,
             animate_filtering: false,
             label: None,
+            backdrop_blur: None,
+            surface_fill: None,
         }
     }
 
@@ -298,19 +304,29 @@ impl ComboboxCore {
         if !self.disabled {
             trigger = bind.bind_trigger(trigger, self.current.clone(), self.key.clone());
         }
-        let popover = bind.bind_popover(
-            Popover::new(&self.key).trigger(trigger).label(name.clone()).placement(self.placement).padding(0.0)
-                .width(self.width)
-                .open(self.state.is_open() && !self.disabled),
-        );
+        let mut popover = Popover::new(&self.key).trigger(trigger).label(name.clone()).placement(self.placement).padding(0.0)
+            .width(self.width)
+            .open(self.state.is_open() && !self.disabled);
+        if let Some(sigma) = self.backdrop_blur { popover = popover.backdrop_blur(sigma); }
+        if let Some(fill) = self.surface_fill { popover = popover.surface_fill(fill); }
+        let popover = bind.bind_popover(popover);
         if !self.state.is_open() || self.disabled { return popover.build(k, layer); }
         let choices = filtered(&self.options, &self.state.search.text);
         let active = self.state.active_index(&self.options, &choices);
-        let page = page_size(self.max_height, 28.0);
+        let page = page_size(self.max_height, k.popup_row_metrics().height);
         // The search field sits borderless over a divider: the open popover is its frame, and the
         // caret shows its focus.
+        let search_placeholder = self.search_placeholder
+            .unwrap_or_else(|| rune::labels::label(rune::Label::Search(None)));
+        let search_label = self.search_label
+            .filter(|l| !l.trim().is_empty())
+            .unwrap_or_else(|| {
+                let target = (!name.is_empty()).then_some(name.as_str());
+                rune::labels::label(rune::Label::Search(target))
+            });
         let mut field = TextInput::new(&self.state.search).plain().leading_icon(k.glyph.search).height(36.0)
-            .width(None).placeholder(self.search_placeholder).label(if name.is_empty() { "Search".to_owned() } else { format!("Search {name}") })
+            .width(None).placeholder(search_placeholder).label(search_label)
+            .auto_complete(rune::AutoComplete::List)
             .active_descendant(active.map(|i| format!("{}-option-{}", self.key, self.options[i].id)));
         // Without it, an edit's commit is instant: the filtered rows and the height land with the text.
         if self.animate_filtering { field = field.animate_edit_layout(); }
@@ -357,7 +373,25 @@ impl<S: 'static> Combobox<S> {
     pub fn label(mut self, text: impl Into<String>) -> Self { self.core.label = Some(text.into()); self }
     pub fn current(mut self, id: Option<&str>) -> Self { self.core.current = id.map(str::to_owned); self }
     pub fn placeholder(mut self, text: impl Into<String>) -> Self { self.core.placeholder = text.into(); self }
-    pub fn search_placeholder(mut self, text: impl Into<String>) -> Self { self.core.search_placeholder = text.into(); self }
+    pub fn search_placeholder(mut self, text: impl Into<String>) -> Self { self.core.search_placeholder = Some(text.into()); self }
+    /// The accessible name for the popover's search input (the web's `aria-label`), for
+    /// localisation or a more specific prompt than the default `"Search"` / `"Search <label>"`.
+    /// Accessibility-only (not drawn); blank values fall back to the default.
+    ///
+    /// ```
+    /// # use rune_kit::{Combobox, ComboboxOption, ComboboxState, Kit};
+    /// # struct App { combo: ComboboxState }
+    /// # let s = App { combo: ComboboxState::default() };
+    /// # let options: [ComboboxOption; 0] = [];
+    /// # let kit = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// Combobox::new("models", &s.combo, &options, |s: &mut App| &mut s.combo)
+    ///     .label("Modèle")
+    ///     .search_placeholder("Rechercher des modèles…")
+    ///     .search_label("Rechercher des modèles")
+    ///     .build(&kit, &mut layer);
+    /// ```
+    pub fn search_label(mut self, text: impl Into<String>) -> Self { self.core.search_label = Some(text.into()); self }
     pub fn empty_message(mut self, text: impl Into<String>) -> Self { self.core.empty = text.into(); self }
     /// The popover's width, 280 by default; the trigger keeps its own.
     pub fn width(mut self, width: f32) -> Self { self.core.width = width; self }
@@ -365,12 +399,25 @@ impl<S: 'static> Combobox<S> {
     /// above) the trigger shortens it further, and it scrolls.
     pub fn max_height(mut self, height: f32) -> Self { self.core.max_height = height; self }
     pub fn placement(mut self, placement: Placement) -> Self { self.core.placement = placement; self }
+    /// Blurs what the window draws behind the open popover surface ([`El::backdrop_blur`](rune::El::backdrop_blur)),
+    /// overriding [`Kit::metrics`](crate::Kit::metrics)'s `popup_backdrop`. `0.0` turns blur off;
+    /// negative or non-finite values clamp to `0.0`.
+    pub fn backdrop_blur(mut self, sigma: f32) -> Self {
+        self.core.backdrop_blur = Some(crate::tokens::metrics::non_neg(sigma));
+        self
+    }
+    /// Replaces the open popover's surface fill colour (for example a translucent tint over
+    /// [`Self::backdrop_blur`]), overriding the theme fill and `Kit::metrics.popup_backdrop`.
+    pub fn surface_fill(mut self, fill: Color) -> Self {
+        self.core.surface_fill = Some(fill);
+        self
+    }
     /// Replaces the default field trigger (the chosen label and a chevron) with any element;
     /// pressing it opens and closes the popover.
     pub fn trigger(mut self, trigger: El) -> Self { self.core.trigger = Some(trigger); self }
     pub fn disabled(mut self, disabled: bool) -> Self { self.core.disabled = disabled; self }
     /// Animate each keystroke's filtering: the popover springs to its new height and the
-    /// rows crossfade, as [`PopupList::animate_filtering`]. Off by default, so the rows and
+    /// rows crossfade, as [`crate::PopupList::animate_filtering`]. Off by default, so the rows and
     /// the height a keystroke changes land in the same frame.
     pub fn animate_filtering(mut self, animate: bool) -> Self { self.core.animate_filtering = animate; self }
     pub fn on_choose(mut self, choose: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {

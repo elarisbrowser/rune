@@ -29,7 +29,7 @@ unsafe extern "C" {
 struct DlInfo { fname: *const c_char, fbase: *mut c_void, sname: *const c_char, saddr: *mut c_void }
 
 #[derive(Clone, Copy)]
-struct Source { view: usize, panel: usize, ordinary: bool }
+struct Source { view: usize, panel: usize, ordinary: bool, host: usize }
 
 thread_local! {
     static WINDOWS: RefCell<HashMap<usize, Source>> = RefCell::default();
@@ -44,8 +44,9 @@ static INSTALLED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 fn source(window: &AnyObject) -> Option<Source> {
     WINDOWS.try_with(|windows| windows.borrow().get(&(window as *const _ as usize)).copied()).ok().flatten()
 }
+/// The window the view is shown in: a popover's while one hosts it, else the panel.
 fn panel(window: &AnyObject, ordinary_only: bool) -> Option<*mut AnyObject> {
-    source(window).filter(|s| s.ordinary || !ordinary_only).map(|s| s.panel as *mut AnyObject)
+    source(window).filter(|s| s.ordinary || !ordinary_only).map(|s| (if s.host != 0 { s.host } else { s.panel }) as *mut AnyObject)
 }
 /// The superclass of the class Rune installed into, which is what an unbridged object (or a
 /// KVO subclass of it) would have reached without Rune.
@@ -127,6 +128,7 @@ gated!(set_origin, set_origin_from, (point: NSPoint), "mov x2, x30", "mov rdx, [
 gated!(set_size, set_size_from, (size: NSSize), "mov x2, x30", "mov rdx, [rsp]", setContentSize: size);
 gated!(set_level, set_level_from, (level: isize), "mov x3, x30", "mov rcx, [rsp]", setLevel: level);
 gated!(set_hit, set_hit_from, (ignore: Bool), "mov x3, x30", "mov rcx, [rsp]", setIgnoresMouseEvents: ignore);
+gated!(perform_window_drag, perform_window_drag_from, (event: *mut AnyObject), "mov x3, x30", "mov rcx, [rsp]", performWindowDragWithEvent: event);
 
 /// `-contentView`. AppKit restyles a window by removing `[self contentView]` from its
 /// superview (`setStyleMask:`, `setContentView:`, toolbars), and other frameworks restyle the
@@ -224,6 +226,8 @@ pub(crate) fn reattach(panel: &NSPanel) -> bool {
     let key = panel as *const NSPanel as usize;
     let found = WINDOWS.try_with(|w| w.borrow().iter().find(|(_, s)| s.panel == key).map(|(k, s)| (*k, *s))).ok().flatten();
     let Some((source, entry)) = found else { return false };
+    // Shown in a popover, the view is meant to be away from the panel.
+    if entry.host != 0 { return false; }
     let view = entry.view as *mut AnyObject;
     // SAFETY: main-thread AppKit calls; `WINDOWS` only contains entries while `Panel` retains `source`,
     // `panel`, and `view`, and `base(&*source)` is `source`'s original superclass.
@@ -248,6 +252,15 @@ pub(crate) fn reattach(panel: &NSPanel) -> bool {
     true
 }
 
+/// Points `source`'s readbacks (visibility, occlusion, scale, screen) at `host`, a window its
+/// view moved into other than the panel, or back at the panel with `None`. The caller retains
+/// `host` until it clears it.
+pub(crate) fn set_host(source: &NSWindow, host: Option<&NSWindow>) {
+    let host = host.map_or(0, |h| h as *const NSWindow as usize);
+    let key = source as *const NSWindow as usize;
+    let _ = WINDOWS.try_with(|w| if let Some(entry) = w.borrow_mut().get_mut(&key) { entry.host = host; });
+}
+
 /// Whether `reattach` returned `panel`'s view since the last call.
 pub(crate) fn take_reattached(panel: &NSPanel) -> bool {
     LOST.try_with(|lost| lost.borrow_mut().remove(&(panel as *const NSPanel as usize))).unwrap_or(false)
@@ -257,7 +270,7 @@ pub(crate) fn take_reattached(panel: &NSPanel) -> bool {
 #[doc(hidden)]
 pub fn reattach_count() -> usize { REATTACHED.load(Ordering::Relaxed) }
 
-fn window_forwards() -> [(Sel, *const c_void); 15] {
+fn window_forwards() -> [(Sel, *const c_void); 16] {
     [
         (sel!(contentView), content_view as *const c_void),
         (sel!(isVisible), visible as *const c_void),
@@ -274,6 +287,7 @@ fn window_forwards() -> [(Sel, *const c_void); 15] {
         (sel!(setTitle:), set_title as *const c_void),
         (sel!(setLevel:), set_level as *const c_void),
         (sel!(setIgnoresMouseEvents:), set_hit as *const c_void),
+        (sel!(performWindowDragWithEvent:), perform_window_drag as *const c_void),
     ]
 }
 
@@ -298,7 +312,7 @@ impl Bridge {
             if !install(view_class, NSView::class(), &[(sel!(hitTest:), hit_test as *const c_void)]) { return None; }
         }
         let source = source as *const NSWindow as usize;
-        WINDOWS.with(|w| w.borrow_mut().insert(source, Source { view: view as *const NSView as usize, panel: panel as *const NSPanel as usize, ordinary }));
+        WINDOWS.with(|w| w.borrow_mut().insert(source, Source { view: view as *const NSView as usize, panel: panel as *const NSPanel as usize, ordinary, host: 0 }));
         let view = filter.map(|filter| {
             let view = view as *const NSView as usize;
             VIEWS.with(|v| v.borrow_mut().insert(view, filter));
@@ -309,8 +323,12 @@ impl Bridge {
 }
 impl Drop for Bridge {
     fn drop(&mut self) {
-        if let Some(entry) = WINDOWS.with(|w| w.borrow_mut().remove(&self.source)) { LOST.with(|lost| lost.borrow_mut().remove(&entry.panel)); }
-        if let Some(view) = self.view { VIEWS.with(|v| v.borrow_mut().remove(&view)); }
+        if let Some(entry) = WINDOWS.try_with(|w| w.borrow_mut().remove(&self.source)).ok().flatten() {
+            let _removed = LOST.try_with(|lost| lost.borrow_mut().remove(&entry.panel));
+        }
+        if let Some(view) = self.view {
+            let _removed = VIEWS.try_with(|v| v.borrow_mut().remove(&view));
+        }
     }
 }
 
@@ -329,6 +347,8 @@ mod tests {
     extern "C" fn got_level(_: *mut AnyObject, _: Sel, level: isize) { received(format!("level {level}")); }
     extern "C" fn got_hit(_: *mut AnyObject, _: Sel, ignore: Bool) { received(format!("ignore {}", ignore.as_bool())); }
     extern "C" fn got_live_resize(_: *mut AnyObject, _: Sel) -> Bool { Bool::YES }
+    extern "C" fn got_drag(_: *mut AnyObject, _: Sel, event: *mut AnyObject) { received(format!("panel-drag {event:p}")); }
+    extern "C" fn super_drag(_: *mut AnyObject, _: Sel, event: *mut AnyObject) { received(format!("super-drag {event:p}")); }
 
     /// The trampolines on this architecture: each hands its own arguments and the sender's
     /// return address to the Rust side. A wrong register would read garbage as the caller and
@@ -354,7 +374,7 @@ mod tests {
         let (window, panel, view): (*mut AnyObject, *mut AnyObject, *mut AnyObject) = unsafe {
             (msg_send![window_class, alloc], msg_send![panel_class, new], msg_send![class!(NSObject), new])
         };
-        WINDOWS.with(|w| w.borrow_mut().insert(window as usize, Source { view: view as usize, panel: panel as usize, ordinary: true }));
+        WINDOWS.with(|w| w.borrow_mut().insert(window as usize, Source { view: view as usize, panel: panel as usize, ordinary: true, host: 0 }));
         // SAFETY: `window`, `panel`, and `view` are live ObjC instances registered in `WINDOWS`, and
         // every message and `NSInvocation` return buffer (`&mut foreign`) matches its selector's signature.
         unsafe {
@@ -379,5 +399,62 @@ mod tests {
         }
         WINDOWS.with(|w| w.borrow_mut().remove(&(window as usize)));
         assert_eq!(RECEIVED.with(|r| r.take()), ["frame 1.5 2.5 300 200 true", "origin 7 8", "size 40 50", "level 3", "ignore true"]);
+    }
+
+    #[test]
+    fn perform_window_drag_forwards_to_ordinary_panel_from_rune_only() {
+        use objc2::ClassType;
+        RECEIVED.with(|r| r.borrow_mut().clear());
+        let mut base_class = ClassBuilder::new(c"RuneBridgeDragBaseWindow", NSWindow::class()).unwrap();
+        // SAFETY: signature matches `-[NSWindow performWindowDragWithEvent:]`.
+        unsafe {
+            base_class.add_method(
+                sel!(performWindowDragWithEvent:),
+                super_drag as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
+            );
+        }
+        let base_class = base_class.register();
+        let window_class = ClassBuilder::new(c"RuneBridgeDragWindow", base_class).unwrap().register();
+        assert!(install(window_class, NSWindow::class(), &window_forwards()));
+        let mut panel_class = ClassBuilder::new(c"RuneBridgeDragPanel", class!(NSObject)).unwrap();
+        // SAFETY: signature matches `-[NSWindow performWindowDragWithEvent:]`.
+        unsafe {
+            panel_class.add_method(
+                sel!(performWindowDragWithEvent:),
+                got_drag as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
+            );
+        }
+        let panel_class = panel_class.register();
+        // SAFETY: registered ObjC classes whose `alloc`/`new` return valid instances.
+        let (window, panel, view, event): (*mut AnyObject, *mut AnyObject, *mut AnyObject, *mut AnyObject) = unsafe {
+            (
+                msg_send![window_class, alloc],
+                msg_send![panel_class, new],
+                msg_send![class!(NSObject), new],
+                msg_send![class!(NSObject), new],
+            )
+        };
+        WINDOWS.with(|w| w.borrow_mut().insert(window as usize, Source { view: view as usize, panel: panel as usize, ordinary: true, host: 0 }));
+        // SAFETY: `window`, `panel`, `view`, and `event` are live ObjC objects registered in `WINDOWS`,
+        // and `NSInvocation` argument index 2 matches the single object parameter of `performWindowDragWithEvent:`.
+        unsafe {
+            let _: () = msg_send![window, performWindowDragWithEvent: event];
+            assert_eq!(RECEIVED.with(|r| r.take()), [format!("panel-drag {event:p}")], "ordinary adopted panel receives window drag from Rune");
+
+            // Foreign caller (CoreFoundation via NSInvocation) falls through to the source window.
+            let signature: *mut AnyObject = msg_send![window, methodSignatureForSelector: sel!(performWindowDragWithEvent:)];
+            let invocation: *mut AnyObject = msg_send![class!(NSInvocation), invocationWithMethodSignature: signature];
+            let _: () = msg_send![invocation, setSelector: sel!(performWindowDragWithEvent:)];
+            let mut arg = event;
+            let _: () = msg_send![invocation, setArgument: &mut arg as *mut *mut AnyObject as *mut c_void, atIndex: 2isize];
+            let _: () = msg_send![invocation, invokeWithTarget: window];
+            assert_eq!(RECEIVED.with(|r| r.take()), [format!("super-drag {event:p}")], "foreign caller must not drag the adopted panel");
+
+            // Overlay panels (ordinary: false) use Panel::drag_window() directly, not panel_bridge.
+            WINDOWS.with(|w| w.borrow_mut().insert(window as usize, Source { view: view as usize, panel: panel as usize, ordinary: false, host: 0 }));
+            let _: () = msg_send![window, performWindowDragWithEvent: event];
+            assert_eq!(RECEIVED.with(|r| r.take()), [format!("super-drag {event:p}")], "overlay panel source window must not bridge performWindowDragWithEvent:");
+        }
+        WINDOWS.with(|w| w.borrow_mut().remove(&(window as usize)));
     }
 }

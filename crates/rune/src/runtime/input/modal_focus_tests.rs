@@ -320,3 +320,646 @@ fn playground_stage_modal_makes_side_column_inert_and_traps_tab() {
     rt.frame(0.016);
     assert_eq!(side_presses.load(Ordering::SeqCst), 0, "side column button must ignore clicks while stage modal is open");
 }
+
+#[test]
+fn modal_trap_blocks_background_ignores_escape_and_restores_focus() {
+    #[derive(Default)]
+    struct S { open: bool, behind_presses: usize, root_escapes: usize }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col()
+            .on_key(|s: &mut S, ev, _| {
+                if ev.key == Key::Escape { s.root_escapes += 1; return true; }
+                false
+            })
+            .child(
+                button("opener").on_press(|s: &mut S| { s.behind_presses += 1; s.open = true; }),
+            );
+        if s.open {
+            root = root.child(
+                col().key("trap").absolute(120.0, 0.0).size(160.0, 120.0)
+                    .modal_trap()
+                    .child(button("stay"))
+                    .child(button("done").on_press(|s: &mut S| s.open = false)),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (400.0, 300.0), Env::new(false, 1.0));
+    rt.set_full_keyboard_access(true);
+    rt.frame(0.0);
+
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_element(&rt).map(|(k, _)| k), Some("opener".into()));
+    press(&mut rt, Key::Text(" ".into()));
+    assert!(rt.state.open);
+    assert_eq!(focused_element(&rt).map(|(k, _)| k), Some("stay".into()));
+
+    // Escape neither closes the modal, blurs focus inside it, nor leaks to the root handler.
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.open);
+    assert_eq!(focused_element(&rt).map(|(k, _)| k), Some("stay".into()));
+    assert_eq!(rt.state.root_escapes, 0);
+
+    // Outside click does not reach the inert background.
+    let (ox, oy) = element_center(&rt, "opener");
+    rt.pointer_down(ox, oy);
+    rt.pointer_up(ox, oy);
+    rt.frame(0.016);
+    assert!(rt.state.open);
+    assert_eq!(rt.state.behind_presses, 1);
+
+    // Tab stays trapped inside the modal, and its own button closes it and returns focus.
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_element(&rt).map(|(k, _)| k), Some("done".into()));
+    press(&mut rt, Key::Text(" ".into()));
+    assert!(!rt.state.open);
+    assert_eq!(focused_element(&rt).map(|(k, _)| k), Some("opener".into()));
+}
+
+#[test]
+fn outside_secondary_policy_table_matches_chrome_per_os() {
+    use crate::runtime::input::secondary::{OutsideSecondary, SecondaryPlatform, outside_secondary_policy};
+    use OutsideSecondary::{DismissRepost, DismissSwallow, Swallow};
+    use SecondaryPlatform::{Linux, MacOs, Web, Windows};
+
+    let cases = [
+        // Non-dismissible modals (click_outside == false or modal_trap) swallow everywhere.
+        (Windows, false, false, Swallow),
+        (Windows, true, false, Swallow),
+        (MacOs, false, false, Swallow),
+        (MacOs, true, false, Swallow),
+        (Linux, false, false, Swallow),
+        (Linux, true, false, Swallow),
+        (Web, false, false, Swallow),
+        (Web, true, false, Swallow),
+        // Non-menu modals (dialogs, selects) dismiss and swallow everywhere.
+        (Windows, false, true, DismissSwallow),
+        (MacOs, false, true, DismissSwallow),
+        (Linux, false, true, DismissSwallow),
+        (Web, false, true, DismissSwallow),
+        // Menu modals dismiss and repost on Windows, and dismiss and swallow on macOS, Linux and web.
+        (Windows, true, true, DismissRepost),
+        (MacOs, true, true, DismissSwallow),
+        (Linux, true, true, DismissSwallow),
+        (Web, true, true, DismissSwallow),
+    ];
+    for (platform, is_menu, can_dismiss_outside, expected) in cases {
+        assert_eq!(
+            outside_secondary_policy(platform, is_menu, can_dismiss_outside),
+            expected,
+            "platform={platform:?} is_menu={is_menu} can_dismiss_outside={can_dismiss_outside}",
+        );
+    }
+}
+
+#[test]
+fn outside_secondary_press_runtime_repost_and_swallow_branches_all_platforms() {
+    use crate::runtime::input::secondary::SecondaryPlatform::{Linux, MacOs, Web, Windows};
+
+    #[derive(Clone, Copy, Debug)]
+    enum ModalKind { MenuSelf, MenuChild, Dialog, SelectListbox, MenuLocked, MenuTrap }
+    struct S { kind: ModalKind, open: bool, closes: usize, bg_hits: usize, bg_other_hits: usize }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().w_full().h_full()
+            .child(el().key("bg").absolute(0.0, 0.0).size(120.0, 60.0)
+                .on_secondary_press(|s: &mut S, _, _| s.bg_hits += 1))
+            .child(el().key("bg-other").absolute(0.0, 80.0).size(120.0, 60.0)
+                .on_secondary_press(|s: &mut S, _, _| s.bg_other_hits += 1));
+        if s.open {
+            let m = col().key("modal").absolute(200.0, 0.0).size(140.0, 120.0);
+            let modal = match s.kind {
+                ModalKind::MenuSelf => m.role("menu").modal(true, |s: &mut S| { s.open = false; s.closes += 1; }),
+                ModalKind::MenuChild => m.modal(true, |s: &mut S| { s.open = false; s.closes += 1; })
+                    .child(col().key("inner-menu").role("menu").size(140.0, 120.0)),
+                ModalKind::Dialog => m.role("dialog").modal(true, |s: &mut S| { s.open = false; s.closes += 1; }),
+                ModalKind::SelectListbox => m.modal(true, |s: &mut S| { s.open = false; s.closes += 1; })
+                    .child(col().key("listbox").role("listbox").size(140.0, 120.0)),
+                ModalKind::MenuLocked => m.role("menu").modal(false, |s: &mut S| { s.open = false; s.closes += 1; }),
+                ModalKind::MenuTrap => m.role("menu").modal_trap(),
+            };
+            root = root.child(modal);
+        }
+        root
+    }
+
+    for platform in [Windows, MacOs, Linux, Web] {
+        for (kind, should_close, should_repost_on_win) in [
+            (ModalKind::MenuSelf, true, true),
+            (ModalKind::MenuChild, true, true),
+            (ModalKind::Dialog, true, false),
+            (ModalKind::SelectListbox, true, false),
+            (ModalKind::MenuLocked, false, false),
+            (ModalKind::MenuTrap, false, false),
+        ] {
+            let repost = platform == Windows && should_repost_on_win;
+            // Same-frame secondary down + up.
+            let mut rt = Runtime::new(
+                S { kind, open: true, closes: 0, bg_hits: 0, bg_other_hits: 0 },
+                view,
+                (400.0, 200.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            rt.core_mut().secondary_down_for(20.0, 20.0, platform);
+            if !repost {
+                assert_eq!(rt.secondary_claim(), "app", "swallowed modal press suppresses browser context menu ({platform:?}, {kind:?})");
+            }
+            rt.secondary_up(20.0, 20.0);
+            rt.frame(0.016);
+            assert_eq!(rt.state.open, !should_close, "same-frame open ({platform:?}, {kind:?})");
+            assert_eq!(rt.state.closes, usize::from(should_close));
+            assert_eq!(rt.state.bg_hits, usize::from(repost), "same-frame repost ({platform:?}, {kind:?})");
+
+            // Cross-frame secondary down -> frame -> secondary up -> frame.
+            let mut rt = Runtime::new(
+                S { kind, open: true, closes: 0, bg_hits: 0, bg_other_hits: 0 },
+                view,
+                (400.0, 200.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            rt.core_mut().secondary_down_for(20.0, 20.0, platform);
+            rt.frame(0.016);
+            assert_eq!(rt.state.open, !should_close, "cross-frame dismiss on down ({platform:?}, {kind:?})");
+            assert_eq!(rt.state.bg_hits, 0, "repost waits for release");
+            rt.secondary_up(20.0, 20.0);
+            rt.frame(0.016);
+            assert_eq!(rt.state.bg_hits, usize::from(repost), "cross-frame repost ({platform:?}, {kind:?})");
+        }
+    }
+
+    // Dragging off onto another target before release drops the Windows repost (both same-frame and cross-frame).
+    for cross_frame in [false, true] {
+        let mut rt = Runtime::new(
+            S { kind: ModalKind::MenuSelf, open: true, closes: 0, bg_hits: 0, bg_other_hits: 0 },
+            view,
+            (400.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.core_mut().secondary_down_for(20.0, 20.0, Windows);
+        if cross_frame { rt.frame(0.016); }
+        rt.secondary_up(20.0, 100.0);
+        rt.frame(0.016);
+        assert!(!rt.state.open);
+        assert_eq!((rt.state.bg_hits, rt.state.bg_other_hits), (0, 0), "drag-off cancels repost (cross_frame={cross_frame})");
+    }
+}
+
+#[test]
+fn windows_menu_secondary_repost_guards_refuse_new_modal_inert_and_inside_non_bubbling() {
+    use crate::runtime::input::secondary::SecondaryPlatform::Windows;
+
+    #[derive(Clone, Copy)]
+    enum Mode { RefuseClose, OpenNewModal, InertTarget, NestedInDialog, InsideNonBubbling }
+    struct S {
+        mode: Mode,
+        outer_open: bool,
+        menu_open: bool,
+        new_modal: bool,
+        dismisses: usize,
+        bg_hits: usize,
+        inner_hits: usize,
+        parent_hits: usize,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut bg = el().key("bg").absolute(0.0, 0.0).size(120.0, 80.0)
+            .on_secondary_press(|s: &mut S, _, _| s.bg_hits += 1);
+        if matches!(s.mode, Mode::InertTarget) {
+            bg = bg.inert();
+        }
+        let mut root = col().w_full().h_full().child(bg);
+        if matches!(s.mode, Mode::NestedInDialog) && s.outer_open {
+            root = root.child(
+                col().key("outer").absolute(150.0, 0.0).size(200.0, 200.0).role("dialog")
+                    .modal(false, |s: &mut S| s.outer_open = false)
+                    .child(el().key("inner").size(100.0, 60.0).on_secondary_press(|s: &mut S, _, _| s.inner_hits += 1)),
+            );
+        }
+        if s.menu_open {
+            let menu = col().key("menu").absolute(260.0, 120.0).size(120.0, 60.0).role("menu")
+                .modal(true, |s: &mut S| {
+                    s.dismisses += 1;
+                    match s.mode {
+                        Mode::RefuseClose => {}
+                        Mode::OpenNewModal => { s.menu_open = false; s.new_modal = true; }
+                        _ => s.menu_open = false,
+                    }
+                });
+            if matches!(s.mode, Mode::InsideNonBubbling) {
+                root = root.child(
+                    col().key("parent").absolute(0.0, 0.0).w_full().h_full()
+                        .on_secondary_press(|s: &mut S, _, _| s.parent_hits += 1)
+                        .child(menu),
+                );
+            } else {
+                root = root.child(menu);
+            }
+        }
+        if s.new_modal {
+            root = root.child(
+                col().key("confirm").absolute(0.0, 0.0).size(120.0, 80.0).role("dialog")
+                    .modal(true, |s: &mut S| s.new_modal = false)
+                    .on_secondary_press(|s: &mut S, _, _| s.inner_hits += 1),
+            );
+        }
+        root
+    }
+
+    let make = |mode| S { mode, outer_open: true, menu_open: true, new_modal: false, dismisses: 0, bg_hits: 0, inner_hits: 0, parent_hits: 0 };
+
+    // 1. Refusing to close drops the repost (both same-frame and cross-frame).
+    for cross in [false, true] {
+        let mut rt = Runtime::new(make(Mode::RefuseClose), view, (400.0, 220.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.core_mut().secondary_down_for(20.0, 20.0, Windows);
+        if cross { rt.frame(0.016); }
+        rt.secondary_up(20.0, 20.0);
+        rt.frame(0.016);
+        assert!(rt.state.menu_open && rt.state.dismisses == 1 && rt.state.bg_hits == 0, "refuse close drops repost (cross={cross})");
+    }
+
+    // 2. Dismissing menu opens a new modal under the pointer: repost is dropped.
+    for cross in [false, true] {
+        let mut rt = Runtime::new(make(Mode::OpenNewModal), view, (400.0, 220.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.core_mut().secondary_down_for(20.0, 20.0, Windows);
+        if cross { rt.frame(0.016); }
+        rt.secondary_up(20.0, 20.0);
+        rt.frame(0.016);
+        assert!(!rt.state.menu_open && rt.state.new_modal && rt.state.bg_hits == 0 && rt.state.inner_hits == 0, "new modal drops repost (cross={cross})");
+    }
+
+    // 3. Inert target behind menu does not receive the reposted secondary press.
+    let mut rt = Runtime::new(make(Mode::InertTarget), view, (400.0, 220.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.core_mut().secondary_down_for(20.0, 20.0, Windows);
+    rt.secondary_up(20.0, 20.0);
+    rt.frame(0.016);
+    assert!(!rt.state.menu_open && rt.state.bg_hits == 0);
+
+    // 4. Menu nested in outer modal: outside outer modal never pierces inert background; inside outer modal reposts.
+    let mut rt = Runtime::new(make(Mode::NestedInDialog), view, (400.0, 220.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.core_mut().secondary_down_for(20.0, 20.0, Windows);
+    rt.secondary_up(20.0, 20.0);
+    rt.frame(0.016);
+    assert!(!rt.state.menu_open && rt.state.outer_open && rt.state.bg_hits == 0);
+
+    rt.update(|s, _| s.menu_open = true);
+    rt.frame(0.016);
+    rt.core_mut().secondary_down_for(180.0, 20.0, Windows);
+    rt.secondary_up(180.0, 20.0);
+    rt.frame(0.016);
+    assert!(!rt.state.menu_open && rt.state.outer_open && rt.state.inner_hits == 1);
+
+    // 5. Right-clicking inside the menu does not dismiss it or bubble to an ancestor outside the modal.
+    let mut rt = Runtime::new(make(Mode::InsideNonBubbling), view, (400.0, 220.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.core_mut().secondary_down_for(300.0, 140.0, Windows);
+    rt.secondary_up(300.0, 140.0);
+    rt.frame(0.016);
+    assert!(rt.state.menu_open && rt.state.dismisses == 0 && rt.state.parent_hits == 0);
+}
+
+#[test]
+fn entering_modal_at_zero_opacity_does_not_dismiss_on_inside_primary_or_secondary_press() {
+    use crate::runtime::input::secondary::SecondaryPlatform::{Linux, MacOs, Web, Windows};
+
+    #[derive(Default)]
+    struct S { open: bool, dismisses: usize, bg_secondary: usize }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().key("root").w_full().h_full()
+            .on_secondary_press(|s: &mut S, _, _| s.bg_secondary += 1)
+            .child(button("opener").on_press(|s: &mut S| s.open = true));
+        if s.open {
+            root = root.child(
+                col().key("modal").absolute(100.0, 0.0).size(100.0, 120.0)
+                    .modal(true, |s: &mut S| { s.open = false; s.dismisses += 1; })
+                    .child(button("one")),
+            );
+        }
+        root
+    }
+
+    for platform in [Windows, MacOs, Linux, Web] {
+        let mut rt = Runtime::new(S::default(), view, (300.0, 300.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        rt.update(|s, _| s.open = true);
+        // dt = 0.0 keeps the newly mounted modal at entrance opacity 0.0 (not yet in hit_tests).
+        rt.frame(0.0);
+        let (x, y) = rt.find("one").unwrap();
+
+        rt.core_mut().secondary_down_for(x, y, platform);
+        rt.secondary_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.open, "inside secondary press on frame 0 must not dismiss entering modal ({platform:?})");
+        assert_eq!((rt.state.dismisses, rt.state.bg_secondary), (0, 0));
+
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.open, "inside primary press on frame 0 must not dismiss entering modal ({platform:?})");
+        assert_eq!(rt.state.dismisses, 0);
+
+        // An actual outside press on frame 0 still dismisses the modal.
+        rt.core_mut().secondary_down_for(5.0, 280.0, platform);
+        rt.secondary_up(5.0, 280.0);
+        rt.frame(0.0);
+        assert!(!rt.state.open, "outside secondary press on frame 0 still dismisses ({platform:?})");
+        assert_eq!((rt.state.dismisses, rt.state.bg_secondary), (1, 0));
+    }
+}
+
+#[test]
+fn modal_replacing_modal_in_same_commit_returns_focus_to_original_opener() {
+    use crate::{TextEdit, TextStyle, text_input};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Mode { InitialFirst, InitialAutofocus, SelfFocusField, SelfFocusTx, TrapModal }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Active { None, A, B }
+    struct S { mode: Mode, active: Active, field: TextEdit }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().key("root").w_full().h_full()
+            .child(button("before").on_press(|_: &mut S| {}))
+            .child(button("opener").on_press(|s: &mut S| s.active = Active::A));
+        match s.active {
+            Active::None => {}
+            Active::A => {
+                root = root.child(
+                    col().key("modal-a").size(200.0, 120.0).role("menu")
+                        .modal(true, |s: &mut S| s.active = Active::None)
+                        .child(button("pick").on_press_tx(|s: &mut S, tx| {
+                            s.active = Active::B;
+                            match s.mode {
+                                Mode::SelfFocusField => s.field.focused = true,
+                                Mode::SelfFocusTx => tx.focus("b-second", true),
+                                _ => {}
+                            }
+                        })),
+                );
+            }
+            Active::B => {
+                let b_first = button("b-first").on_press(|s: &mut S| s.active = Active::None);
+                let mut b_second = button("b-second").on_press(|s: &mut S| s.active = Active::None);
+                if s.mode == Mode::InitialAutofocus { b_second = b_second.autofocus(); }
+                let mut modal = col().key("modal-b").size(200.0, 120.0).role("dialog")
+                    .child(b_first)
+                    .child(b_second);
+                if s.mode == Mode::SelfFocusField {
+                    modal = modal.child(
+                        text_input(&s.field, TextStyle::new(14.0, 400.0)).key("b-field").size(160.0, 28.0)
+                            .on_edit(|s: &mut S| &mut s.field),
+                    );
+                }
+                let modal = if s.mode == Mode::TrapModal {
+                    modal.modal_trap()
+                } else {
+                    modal.modal(true, |s: &mut S| { s.active = Active::None; s.field.focused = false; })
+                };
+                root = root.child(modal);
+            }
+        }
+        root
+    }
+
+    for (mode, expected_b_focus) in [
+        (Mode::InitialFirst, "b-first"),
+        (Mode::InitialAutofocus, "b-second"),
+        (Mode::SelfFocusField, "b-field"),
+        (Mode::SelfFocusTx, "b-second"),
+        (Mode::TrapModal, "b-first"),
+    ] {
+        let mut rt = Runtime::new(S { mode, active: Active::None, field: TextEdit::new("") }, view, (400.0, 300.0), Env::new(true, 1.0));
+        rt.frame(0.016);
+        press(&mut rt, Key::Tab);
+        press(&mut rt, Key::Tab);
+        assert_eq!(focused_element(&rt), Some(("opener".into(), true)));
+
+        press(&mut rt, Key::Text(" ".into()));
+        assert_eq!(focused_element(&rt), Some(("pick".into(), true)));
+
+        // Close Modal A and open Modal B in the same commit.
+        press(&mut rt, Key::Text(" ".into()));
+        assert!(rt.state.active == Active::B);
+        assert_eq!(focused_element(&rt).map(|(k, _)| k), Some(expected_b_focus.into()), "mode={mode:?}");
+
+        // Closing Modal B returns focus to the original opener.
+        if mode == Mode::TrapModal {
+            press(&mut rt, Key::Text(" ".into()));
+        } else {
+            press(&mut rt, Key::Escape);
+        }
+        assert!(rt.state.active == Active::None);
+        assert_eq!(
+            focused_element(&rt),
+            Some(("opener".into(), true)),
+            "closing replacement modal must return focus to original opener (mode={mode:?})"
+        );
+    }
+}
+
+#[test]
+fn modal_replacement_chain_of_three_and_nested_replacements_preserve_restore() {
+    use crate::{TextEdit, TextStyle, text_input};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Step { None, A, B, C }
+    struct S { outer: bool, step: Step, field: TextEdit }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().key("root").w_full().h_full()
+            .child(button("before").on_press(|_: &mut S| {}))
+            .child(button("opener").on_press(|s: &mut S| s.step = Step::A))
+            .child(button("open-outer").on_press(|s: &mut S| s.outer = true));
+        if s.outer {
+            root = root.child(
+                col().key("outer").size(300.0, 200.0).role("dialog")
+                    .modal(true, |s: &mut S| s.outer = false)
+                    .child(button("outer-first").on_press(|_: &mut S| {}))
+                    .child(button("open-a").on_press(|s: &mut S| s.step = Step::A)),
+            );
+        }
+        match s.step {
+            Step::None => {}
+            Step::A => {
+                root = root.child(
+                    col().key("modal-a").size(200.0, 120.0).role("menu")
+                        .modal(true, |s: &mut S| s.step = Step::None)
+                        .child(button("to-b").on_press(|s: &mut S| { s.step = Step::B; s.field.focused = true; }))
+                        .child(button("replace-both").on_press(|s: &mut S| { s.outer = false; s.step = Step::C; })),
+                );
+            }
+            Step::B => {
+                root = root.child(
+                    col().key("modal-b").size(200.0, 120.0).role("dialog")
+                        .modal(true, |s: &mut S| { s.step = Step::None; s.field.focused = false; })
+                        .child(text_input(&s.field, TextStyle::new(14.0, 400.0)).key("b-field").size(160.0, 28.0)
+                            .on_edit(|s: &mut S| &mut s.field))
+                        .child(button("to-c").on_press(|s: &mut S| { s.field.focused = false; s.step = Step::C; })),
+                );
+            }
+            Step::C => {
+                root = root.child(
+                    col().key("modal-c").size(200.0, 120.0).role("dialog")
+                        .modal(true, |s: &mut S| s.step = Step::None)
+                        .child(button("c-first"))
+                        .child(button("c-auto").autofocus()),
+                );
+            }
+        }
+        root
+    }
+
+    // 1. Top-level chain of three: opener -> A -> B (self-focused field) -> C (autofocus) -> opener.
+    let mut rt = Runtime::new(S { outer: false, step: Step::None, field: TextEdit::new("") }, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.016);
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_element(&rt), Some(("opener".into(), true)));
+    press(&mut rt, Key::Text(" ".into()));
+    assert_eq!(focused_element(&rt), Some(("to-b".into(), true)));
+    press(&mut rt, Key::Text(" ".into()));
+    assert_eq!(focused_element(&rt).map(|(k, _)| k), Some("b-field".into()));
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_element(&rt), Some(("to-c".into(), true)));
+    press(&mut rt, Key::Text(" ".into()));
+    assert_eq!(focused_element(&rt), Some(("c-auto".into(), true)));
+    press(&mut rt, Key::Escape);
+    assert_eq!(focused_element(&rt), Some(("opener".into(), true)), "chain of three returns to original opener");
+
+    // 2. Nested [Outer, A] -> [Outer, B] preserves Outer's opener (not outer-first), then Outer -> open-outer.
+    let mut rt = Runtime::new(S { outer: false, step: Step::None, field: TextEdit::new("") }, view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.016);
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_element(&rt), Some(("open-outer".into(), true)));
+    press(&mut rt, Key::Text(" ".into()));
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_element(&rt), Some(("open-a".into(), true)));
+    press(&mut rt, Key::Text(" ".into()));
+    assert_eq!(focused_element(&rt), Some(("to-b".into(), true)));
+    press(&mut rt, Key::Text(" ".into()));
+    assert_eq!(focused_element(&rt).map(|(k, _)| k), Some("b-field".into()));
+    press(&mut rt, Key::Escape);
+    assert_eq!(focused_element(&rt), Some(("open-a".into(), true)), "closing nested replacement returns to inner opener");
+    press(&mut rt, Key::Escape);
+    assert_eq!(focused_element(&rt), Some(("open-outer".into(), true)), "closing outer returns to page opener");
+
+    // 3. Nested [Outer, A] both close as C opens -> closing C returns to open-outer.
+    press(&mut rt, Key::Text(" ".into()));
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Text(" ".into()));
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_element(&rt), Some(("replace-both".into(), true)));
+    press(&mut rt, Key::Text(" ".into()));
+    assert!(!rt.state.outer && rt.state.step == Step::C);
+    assert_eq!(focused_element(&rt), Some(("c-auto".into(), true)));
+    press(&mut rt, Key::Escape);
+    assert_eq!(focused_element(&rt), Some(("open-outer".into(), true)), "replacing two popped modals carries outermost restore");
+}
+
+#[test]
+fn modal_replacement_with_removed_disabled_or_inert_opener_keeps_focus_sensible() {
+    #[derive(Clone, Copy, Debug)]
+    enum OpenerLoss { DisabledAtReplace, RemovedAtReplace, InertAtReplace, DisabledAtClose, RemovedAtClose }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Active { None, A, B }
+    struct S { loss: OpenerLoss, outer: bool, active: Active, lost: bool }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let make_opener = |key: &str| -> Option<El> {
+            let removed = s.lost && matches!(s.loss, OpenerLoss::RemovedAtReplace | OpenerLoss::RemovedAtClose);
+            if removed { return None; }
+            let disabled = s.lost && matches!(s.loss, OpenerLoss::DisabledAtReplace | OpenerLoss::DisabledAtClose);
+            let mut b = button(key).disabled(disabled).on_press(|s: &mut S| s.active = Active::A);
+            if s.lost && matches!(s.loss, OpenerLoss::InertAtReplace) { b = b.inert(); }
+            Some(b)
+        };
+        let mut root = col().key("root").w_full().h_full()
+            .child(button("before").on_press(|_: &mut S| {}));
+        if !s.outer && let Some(op) = make_opener("opener") { root = root.child(op); }
+        if s.outer {
+            let mut outer = col().key("outer").size(300.0, 200.0).role("dialog")
+                .modal(true, |s: &mut S| s.outer = false)
+                .child(button("other").on_press(|_: &mut S| {}));
+            if let Some(op) = make_opener("open-a") { outer = outer.child(op); }
+            root = root.child(outer);
+        }
+        match s.active {
+            Active::None => {}
+            Active::A => {
+                root = root.child(
+                    col().key("modal-a").size(200.0, 120.0).role("menu")
+                        .modal(true, |s: &mut S| s.active = Active::None)
+                        .child(button("pick").on_press(|s: &mut S| {
+                            if matches!(s.loss, OpenerLoss::DisabledAtReplace | OpenerLoss::RemovedAtReplace | OpenerLoss::InertAtReplace) {
+                                s.lost = true;
+                            }
+                            s.active = Active::B;
+                        })),
+                );
+            }
+            Active::B => {
+                root = root.child(
+                    col().key("modal-b").size(200.0, 120.0).role("dialog")
+                        .modal(true, |s: &mut S| {
+                            if matches!(s.loss, OpenerLoss::DisabledAtClose | OpenerLoss::RemovedAtClose) {
+                                s.lost = true;
+                            }
+                            s.active = Active::None;
+                        })
+                        .child(button("b-ok").on_press(|s: &mut S| {
+                            if matches!(s.loss, OpenerLoss::DisabledAtClose | OpenerLoss::RemovedAtClose) {
+                                s.lost = true;
+                            }
+                            s.active = Active::None;
+                        })),
+                );
+            }
+        }
+        root
+    }
+
+    for loss in [
+        OpenerLoss::DisabledAtReplace,
+        OpenerLoss::RemovedAtReplace,
+        OpenerLoss::InertAtReplace,
+        OpenerLoss::DisabledAtClose,
+        OpenerLoss::RemovedAtClose,
+    ] {
+        // Top-level: focus enters B while B is open, does not return to disabled/inert/removed opener on close,
+        // and Tab cleanly lands on the remaining enabled control.
+        let mut rt = Runtime::new(S { loss, outer: false, active: Active::None, lost: false }, view, (400.0, 300.0), Env::new(true, 1.0));
+        rt.frame(0.016);
+        press(&mut rt, Key::Tab);
+        press(&mut rt, Key::Tab);
+        assert_eq!(focused_element(&rt), Some(("opener".into(), true)));
+        press(&mut rt, Key::Text(" ".into()));
+        press(&mut rt, Key::Text(" ".into()));
+        assert_eq!(focused_element(&rt), Some(("b-ok".into(), true)), "focus enters B ({loss:?})");
+        press(&mut rt, Key::Escape);
+        assert_eq!(focused_element(&rt), None, "lost opener must not regain focus ({loss:?})");
+        assert!(!rt.has_focus());
+        press(&mut rt, Key::Tab);
+        assert_eq!(focused_element(&rt), Some(("before".into(), true)), "Tab reaches remaining control ({loss:?})");
+
+        // Nested inside Outer: closing B falls back inside Outer to "other", never nowhere.
+        let mut rt = Runtime::new(S { loss, outer: true, active: Active::None, lost: false }, view, (400.0, 300.0), Env::new(true, 1.0));
+        rt.frame(0.016);
+        press(&mut rt, Key::Tab);
+        assert_eq!(focused_element(&rt), Some(("open-a".into(), true)));
+        press(&mut rt, Key::Text(" ".into()));
+        press(&mut rt, Key::Text(" ".into()));
+        assert_eq!(focused_element(&rt), Some(("b-ok".into(), true)), "nested focus enters B ({loss:?})");
+        press(&mut rt, Key::Escape);
+        assert_eq!(focused_element(&rt), Some(("other".into(), true)), "nested close falls back inside Outer ({loss:?})");
+    }
+}

@@ -133,11 +133,14 @@ impl Kit {
                 control: tok::motion::SNAPPY,
                 overlay: tok::motion::SNAPPY,
                 disclosure: tok::motion::DEFAULT,
+                hover: None,
+                press: None,
             },
             blend_over: None,
             ring: None,
             invalid_text: false,
             forced: None,
+            metrics: crate::Metrics::default(),
         }
     }
 }

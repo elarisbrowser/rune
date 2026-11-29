@@ -2,8 +2,9 @@
 //! every row to mount a few, a callback that blocks the main thread, a `poll` that says it
 //! changed what shows when nothing did, a window that keeps drawing while idle, a slow first
 //! frame, something that commits the view on most frames of a scroll, an app stepping its own
-//! scroll glide, and (a mistake rather than slowness) a `memo` whose root already had another
-//! key. Each warns once per site, on stderr; `RUNE_PERF_WARN=0` silences them. Release builds
+//! scroll glide, and (mistakes rather than slowness) a `memo` whose root already had another
+//! key, a `memo` id reused in the same view build, or `reveal_selected` on a `virtual_rows`
+//! list. Each warns once per site, on stderr; `RUNE_PERF_WARN=0` silences them. Release builds
 //! contain none of it. `budget` is the exception: an opt-in line per slow commit, in any build.
 
 pub(crate) mod budget;
@@ -47,9 +48,16 @@ const OVERBUILD_ROWS: usize = 200;
 const OVERBUILD_RATIO: usize = 4;
 
 #[cfg(debug_assertions)]
+fn enabled_for(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
+#[cfg(debug_assertions)]
 fn enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FAKE_ENABLED.get() { return on; }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| rune_core::env::var_os("RUNE_PERF_WARN").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| enabled_for(rune_core::env::var_os("RUNE_PERF_WARN").as_deref()))
 }
 
 /// Initializes the cached `RUNE_PERF_WARN` flag up front so the first timed callback does not
@@ -95,6 +103,32 @@ thread_local! {
 /// The warnings this thread printed since the last call.
 #[cfg(all(test, debug_assertions))]
 pub(crate) fn take_log() -> Vec<String> { LOG.take() }
+
+#[cfg(all(test, debug_assertions))]
+thread_local! {
+    static FAKE_ENABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Overrides `enabled()` on this thread until dropped, so tests can verify `RUNE_PERF_WARN=0`
+/// without racing the process-wide `OnceLock`.
+#[cfg(all(test, debug_assertions))]
+pub(super) struct FakeEnabled {
+    previous: Option<bool>,
+}
+
+#[cfg(all(test, debug_assertions))]
+impl FakeEnabled {
+    pub(super) fn new(on: bool) -> Self {
+        Self { previous: FAKE_ENABLED.replace(Some(on)) }
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+impl Drop for FakeEnabled {
+    fn drop(&mut self) {
+        FAKE_ENABLED.set(self.previous);
+    }
+}
 
 #[cfg(all(test, debug_assertions))]
 #[derive(Clone, Copy)]
@@ -167,6 +201,36 @@ pub(crate) fn overbuilt(path: &str, site: Option<&std::panic::Location>, built: 
     ));
 }
 
+/// A `virtual_rows` list at `path`, set up at `site`, set `.reveal_selected(true)`, which
+/// only inspects eager child rows of `El::virtualize`.
+#[cfg(debug_assertions)]
+pub(crate) fn reveal_selected_on_virtual_rows(path: &str, site: Option<&std::panic::Location>) {
+    let site = site.map_or_else(String::new, |s| format!(" (.virtual_rows at {s})"));
+    warn_once(format!("reveal_selected_virtual_rows {path}"), || format!(
+        "virtual_rows list {path:?}{site} has `.reveal_selected(true)`, which only inspects eager \
+         child rows of `El::virtualize` and does nothing here: call `Tx::scroll_into_view` or \
+         `Tx::scroll_into_view_in` from the handler that moves selection"
+    ));
+}
+
+/// A `virtual_rows_append_only` list at `path`, set up at `site`, changed an existing row's key
+/// at `index` from `expected` to `actual` without bumping `virtual_rows_version`.
+#[cfg(debug_assertions)]
+pub(crate) fn virtual_rows_append_broken(
+    path: &str,
+    site: Option<&std::panic::Location>,
+    index: usize,
+    expected: &str,
+    actual: &str,
+) {
+    let site = site.map_or_else(String::new, |s| format!(" (.virtual_rows_append_only at {s})"));
+    warn_once(format!("append-only {path}"), || format!(
+        "append-only virtual list {path:?}{site} changed row {index} from {expected:?} to \
+         {actual:?}: bump `.virtual_rows_version(..)` on non-append changes, or remove \
+         `.virtual_rows_append_only()`"
+    ));
+}
+
 /// `memo(id, ..)`, called at `site`, built a root already keyed `existing` and renamed it `id`.
 #[cfg(debug_assertions)]
 pub(crate) fn memo_key_replaced(id: &str, existing: &str, site: &std::panic::Location) {
@@ -177,9 +241,19 @@ pub(crate) fn memo_key_replaced(id: &str, existing: &str, site: &std::panic::Loc
     ));
 }
 
+/// A memo or region with resolved cache identity `id`, called at `site`, was already used in the
+/// same view build and fell back to building uncached.
+#[cfg(debug_assertions)]
+pub(crate) fn memo_id_reused(id: &str, site: &std::panic::Location) {
+    warn_once(format!("memo id {site}"), || format!(
+        "memo id {id:?} at {site} was already used in this build, so this call built uncached: \
+         give each memo in the same scope a distinct id"
+    ));
+}
+
 #[cfg(debug_assertions)]
 enum Stamp {
-    Real(Instant, crate::frame::profile::ThreadCpuMark, Option<f64>),
+    Real(Instant, crate::frame::profile::ThreadCpuMark),
     #[cfg(test)]
     Fake(FakeSample),
 }
@@ -204,7 +278,7 @@ impl Stall {
                 // Record the raw cycle/nanosecond mark rather than converted milliseconds: on
                 // Windows the cycle rate is unknown for the first 20 ms, and a mark taken then
                 // still converts at the end once the rate is known.
-                crate::frame::profile::thread_cpu_mark().map(|mark| Stamp::Real(crate::time::now(), mark, runq::wait_ms()))
+                crate::frame::profile::thread_cpu_mark().map(|mark| Stamp::Real(crate::time::now(), mark))
             } else {
                 None
             },
@@ -218,11 +292,11 @@ impl Stall {
     pub(crate) fn end(self, what: impl FnOnce() -> (String, String)) {
         #[cfg(debug_assertions)]
         match self.start {
-            Some(Stamp::Real(wall, mark, wait)) => {
+            Some(Stamp::Real(wall, mark)) => {
                 let wall = wall.elapsed().as_secs_f64() * 1000.0;
                 if wall > STALL_MS {
                     let mut what = Some(what);
-                    end_slow(wall, mark, wait, &mut || what.take().expect("stall description runs once")());
+                    end_slow(wall, mark, &mut || what.take().expect("stall description runs once")());
                 }
             }
             #[cfg(test)]
@@ -241,10 +315,10 @@ impl Stall {
         let _ = name;
         #[cfg(debug_assertions)]
         match self.start {
-            Some(Stamp::Real(wall, mark, wait)) => {
+            Some(Stamp::Real(wall, mark)) => {
                 let wall = wall.elapsed().as_secs_f64() * 1000.0;
                 if wall > STALL_MS {
-                    end_slow(wall, mark, wait, &mut || {
+                    end_slow(wall, mark, &mut || {
                         (name.to_owned(), if name.contains(' ') { name.to_owned() } else { format!("`{name}`") })
                     });
                 }
@@ -274,10 +348,9 @@ fn end_fake(before: FakeSample, what: &mut dyn FnMut() -> (String, String)) {
 #[cfg(debug_assertions)]
 #[cold]
 #[inline(never)]
-fn end_slow(wall: f64, mark: crate::frame::profile::ThreadCpuMark, wait: Option<f64>, what: &mut dyn FnMut() -> (String, String)) {
+fn end_slow(wall: f64, mark: crate::frame::profile::ThreadCpuMark, what: &mut dyn FnMut() -> (String, String)) {
     let cpu = crate::frame::profile::thread_cpu_since(mark).map(|ns| ns / 1e6);
-    let waited = wait.and_then(|start| runq::wait_ms().map(|now| now - start));
-    end_slow_measured(wall, cpu, waited, waited.is_none() && runq::overloaded(), what);
+    end_slow_measured(wall, cpu, None, runq::overloaded(), what);
 }
 
 #[cfg(debug_assertions)]
@@ -313,6 +386,21 @@ pub(crate) fn timed<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
 pub(crate) fn handler_site(name: &str, path: &str) -> String {
     format!("{name} {}", path.chars().filter(|c| !c.is_ascii_digit()).collect::<String>())
 }
+
+/// Warns once in debug builds when a turn hits its follow-up round cap (`MAX_POLL_ROUNDS`)
+/// with work still waiting, deferring continuation instead of spinning.
+#[cfg(debug_assertions)]
+pub(crate) fn poll_round_cap(rounds: usize) {
+    warn_once("poll_round_cap".into(), || {
+        format!(
+            "turn hit MAX_POLL_ROUNDS ({rounds}) with queued work still waiting; deferring continuation to the next wake"
+        )
+    });
+}
+
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+pub(crate) fn poll_round_cap(_rounds: usize) {}
 
 #[cfg(all(test, debug_assertions))]
 mod commits_tests;

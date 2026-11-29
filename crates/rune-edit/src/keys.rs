@@ -105,6 +105,7 @@ pub(crate) fn primary_alone_on(m: Mods, platform: KeyPlatform) -> bool {
 }
 
 /// [`primary_alone_on`] for [`KeyPlatform::current`].
+#[cfg(test)]
 pub(crate) fn primary_alone(m: Mods) -> bool {
     primary_alone_on(m, KeyPlatform::current())
 }
@@ -128,7 +129,8 @@ pub enum Key {
     PageUp,
     /// Page Down, as `PageUp` the other way.
     PageDown,
-    /// Insert (Help on older Mac keyboards). Text fields ignore it; apps can bind it.
+    /// Insert (Help on older Mac keyboards). Off macOS, `Shift+Insert` pastes into a focused text
+    /// field or root `on_paste` handler; bare `Insert` and other chords are left for apps to bind.
     Insert,
     /// Print Screen (SysRq). Text fields ignore it; apps can bind it. Windows sends it only
     /// on release, so its press and release arrive together.
@@ -160,6 +162,55 @@ pub enum Key {
     /// release doesn't, unless the other Shift is still down. A held modifier never repeats.
     /// Text fields, selection, focus traversal and shortcuts ignore it.
     Modifier { modifier: Modifier, pressed: bool },
+    /// A hardware media transport key (`PlayPause`, `Next`, `Previous`, ...), sent only where
+    /// the app opts in with `App::media_keys` (or `WindowSpec::media_keys`,
+    /// `ConfiguredOverlay::media_keys`, `Runtime::set_media_keys`). Off by default so apps
+    /// written without it receive no new keys and never intercept system media keys on macOS.
+    /// Text fields ignore it; apps can bind it in `on_key`, `El::on_key`, `El::on_key_preview`,
+    /// `El::on_key_up`, and `Chord`.
+    Media(MediaKey),
+    /// Dedicated browser/history Back key (`XF86Back`, `VK_BROWSER_BACK`, DOM `"BrowserBack"`).
+    /// Text fields ignore it; apps can bind it in `on_key`, `El::on_key`, `El::on_key_preview`,
+    /// `El::on_key_up`, and `Chord`.
+    BrowserBack,
+    /// Dedicated browser/history Forward key (`XF86Forward`, `VK_BROWSER_FORWARD`, DOM
+    /// `"BrowserForward"`). Text fields ignore it; apps can bind it in `on_key`, `El::on_key`,
+    /// `El::on_key_preview`, `El::on_key_up`, and `Chord`.
+    BrowserForward,
+}
+
+/// A hardware media transport key carried by [`Key::Media`].
+///
+/// Mirrors the W3C UI Events `KeyboardEvent.key` media values (`MediaPlayPause`, `MediaPlay`,
+/// `MediaPause`, `MediaTrackNext`, `MediaTrackPrevious`, `MediaStop`, `MediaFastForward`,
+/// `MediaRewind`), winit's `NamedKey::Media*` variants, Linux XKB `XF86Audio*` keysyms, and
+/// macOS `NSEventTypeSystemDefined` `NX_KEYTYPE_*` events.
+///
+/// ```
+/// use rune_edit::{Key, KeyEvent, MediaKey};
+///
+/// let ev = KeyEvent::from(Key::Media(MediaKey::PlayPause));
+/// assert_eq!(ev.key, Key::Media(MediaKey::PlayPause));
+/// ```
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MediaKey {
+    /// Combined Play/Pause toggle (the ⏯ key on Mac, Windows, and web keyboards).
+    PlayPause,
+    /// Dedicated Play key (for example Linux XKB `XF86AudioPlay` or media remotes).
+    Play,
+    /// Dedicated Pause key (for example Linux XKB `XF86AudioPause` or media remotes).
+    Pause,
+    /// Next track (⏭).
+    Next,
+    /// Previous track (⏮).
+    Previous,
+    /// Stop playback (⏹).
+    Stop,
+    /// Fast forward (⏩).
+    FastForward,
+    /// Rewind (⏪).
+    Rewind,
 }
 
 /// A modifier key, by side. Alt is Option on macOS; Super is Command on macOS and the Windows
@@ -234,12 +285,20 @@ impl KeyEvent {
 
     /// The standard edit command this is (paste, copy, cut, select all, undo, redo, format):
     /// `Key::Command(c)` with the primary modifier alone, ⌘ on macOS and Ctrl elsewhere, or
-    /// Shift too for ⇧⌘Z. Another modifier (Ctrl+Alt+V, ⌃⌘C, Ctrl+Shift+V) makes it an
-    /// app's chord, which reaches `on_key` instead.
+    /// Shift too for ⇧⌘Z, plus `Shift+Insert` for paste off macOS. Another modifier
+    /// (Ctrl+Alt+V, ⌃⌘C, Ctrl+Shift+V, Ctrl+Shift+Insert) makes it an app's chord, which
+    /// reaches `on_key` instead.
     #[doc(hidden)]
     pub fn edit_command(&self) -> Option<char> {
-        let Key::Command(c) = self.key else { return None };
-        (primary_alone(self.mods) && (c == 'z' || !self.mods.shift)).then_some(c)
+        self.edit_command_on(KeyPlatform::current())
+    }
+
+    pub(crate) fn edit_command_on(&self, platform: KeyPlatform) -> Option<char> {
+        match self.key {
+            Key::Command(c) => (primary_alone_on(self.mods, platform) && (c == 'z' || !self.mods.shift)).then_some(c),
+            Key::Insert => (!platform.mac() && held(self.mods, platform) == SHIFT).then_some('v'),
+            _ => None,
+        }
     }
 
     /// Alt+Space off macOS: the window menu's key. It never types a space, and on Windows opens

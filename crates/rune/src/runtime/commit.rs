@@ -1,11 +1,13 @@
 //! View-to-scene commit orchestration (`Runtime::commit`, `Measurement`, `Measured`).
 use super::*;
 
+#[cfg(not(target_arch = "wasm32"))]
 mod prepare;
 pub(super) mod apply;
 pub(super) mod apply_scratch;
 mod device;
 pub(super) mod flatten;
+pub(in crate::runtime) mod inline;
 #[cfg(debug_assertions)]
 pub(super) mod layout_diagnostics;
 pub(super) mod measure;
@@ -36,15 +38,18 @@ pub(crate) struct CommitState {
     /// Why this frame committed, as [`commit_why::CommitWhy`] bits, until the frame log takes them.
     commit_why: u16,
     pub(crate) commits: u64,
+    /// Commits whose cause was not purely `CommitWhy::VIRTUAL` (the initial commit counts).
+    pub(crate) non_virtual_commits: u64,
     commit_gen: u64,
     /// The memo pass the current commit's first view build was. Memos none of its builds used
     /// go once it applies.
     memo_since: u64,
     /// The clock at the last commit.
+    #[cfg(debug_assertions)]
     last_commit_clock: f64,
     /// The last view's `Cx::foreground` and `Cx::focus_ring`, for rows built after it and the
     /// rings painted until the next.
-    pub(in crate::runtime) defaults: cx::ViewDefaults,
+    pub(crate) defaults: cx::ViewDefaults,
     reuse: relayout::Reuse,
     pub(in crate::runtime) layout: LayoutEngine,
     memo: crate::memo::MemoCache,
@@ -53,6 +58,7 @@ pub(crate) struct CommitState {
     /// Opt-in tooling checks. None keeps release commits free of key traversal/allocation.
     key_warnings: Option<Vec<String>>,
     pub(crate) virtuals: HashMap<String, crate::el::virtual_list::VirtualList>,
+    pub(crate) virtual_items: virtual_items::VirtualItemsState,
     virtual_culled: HashSet<String>,
     /// Fresh view accessors for focused text fields omitted by virtualization.
     pub(in crate::runtime) virtual_inputs: HashMap<String, Box<InputSpec>>,
@@ -60,14 +66,20 @@ pub(crate) struct CommitState {
     pub(in crate::runtime) virtual_fill: virtual_fill::Fill,
     /// Keys the last view read with `Cx::layout` or `Cx::layout_size`, and what each resolved to.
     pub(in crate::runtime) layout_seen: layout_read::LayoutSeen,
-    /// Rect last sent to each element's `El::on_layout`.
-    layout_fired: HashMap<NodeId, [f32; 4]>,
-    /// Rect last sent to each element's `El::on_screen_layout`.
-    screen_fired: HashMap<NodeId, [f32; 4]>,
-    /// (Drawn rect, laid-out rect) last sent to each element's `El::on_drawn_layout`.
-    drawn_fired: HashMap<NodeId, ([f32; 4], [f32; 4])>,
+    /// What the first commit's view read (`layout_seed`): the next launch's first view starts from it.
+    pub(in crate::runtime) layout_first: Option<crate::LayoutSeed>,
+    /// (Rect, display scale bits) last sent to each element's `El::on_layout`.
+    layout_fired: HashMap<NodeId, ([f32; 4], u32)>,
+    /// (Rect, display scale bits) last sent to each element's `El::on_screen_layout`.
+    screen_fired: HashMap<NodeId, ([f32; 4], u32)>,
+    /// (Drawn rect, laid-out rect, display scale bits) last sent to each element's `El::on_drawn_layout`.
+    drawn_fired: HashMap<NodeId, ([f32; 4], [f32; 4], u32)>,
     /// Whether each element with `El::on_visible` was last on screen.
     visible_fired: HashMap<NodeId, bool>,
+    /// Live (non-exiting, non-unmounted) elements whose `El::on_mount` has already fired.
+    mounted_seen: HashSet<NodeId>,
+    /// Commit generation at which `mounted_seen` was last completely synchronized.
+    mounted_gen: u64,
     /// Whether layout feedback may still cause a commit (see `layout_read`).
     feedback: layout_read::Feedback,
 }
@@ -83,6 +95,7 @@ impl CommitState {
             memo_since: 0,
             apply_scratch: Default::default(),
             commits: 0,
+            non_virtual_commits: 0,
             commit_gen: 0,
             dirty: true,
             relayout: false,
@@ -95,15 +108,20 @@ impl CommitState {
             key_warnings: None,
             defaults: Default::default(),
             virtuals: HashMap::default(),
+            virtual_items: virtual_items::VirtualItemsState::default(),
             virtual_culled: HashSet::default(),
             virtual_inputs: HashMap::default(),
             virtual_fill: virtual_fill::Fill::default(),
             layout_seen: Default::default(),
+            layout_first: None,
             layout_fired: HashMap::default(),
             screen_fired: HashMap::default(),
             drawn_fired: HashMap::default(),
             visible_fired: HashMap::default(),
+            mounted_seen: HashSet::default(),
+            mounted_gen: 0,
             feedback: Default::default(),
+            #[cfg(debug_assertions)]
             last_commit_clock: f64::NEG_INFINITY,
         }
     }
@@ -160,6 +178,36 @@ impl CommitState {
         self.commit_gen = generation;
     }
 
+    pub(in crate::runtime) fn rest(&mut self) {
+        fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(m: &mut std::collections::HashMap<K, V, S>, floor: usize) {
+            let cap = (m.len().saturating_mul(2)).max(floor);
+            if m.capacity() > cap { m.shrink_to(cap); }
+        }
+        fn shrink_set<K: Eq + std::hash::Hash, S: std::hash::BuildHasher>(s: &mut std::collections::HashSet<K, S>, floor: usize) {
+            let cap = (s.len().saturating_mul(2)).max(floor);
+            if s.capacity() > cap { s.shrink_to(cap); }
+        }
+        self.memo.rest();
+        self.apply_scratch.rest();
+        shrink_map(&mut self.layout_seen.rects, 32);
+        let reads_cap = (self.layout_seen.reads.len().saturating_mul(2)).max(32);
+        if self.layout_seen.reads.capacity() > reads_cap { self.layout_seen.reads.shrink_to(reads_cap); }
+        shrink_map(&mut self.layout_fired, 32);
+        shrink_map(&mut self.screen_fired, 32);
+        shrink_map(&mut self.drawn_fired, 32);
+        shrink_map(&mut self.visible_fired, 32);
+        shrink_set(&mut self.mounted_seen, 64);
+        shrink_map(&mut self.virtuals, 16);
+        self.virtual_items.rest();
+        shrink_set(&mut self.virtual_culled, 16);
+        shrink_map(&mut self.virtual_inputs, 16);
+        let fit_cap = (self.reuse.above_fit_styles.len().saturating_mul(2)).max(16);
+        if self.reuse.above_fit_styles.capacity() > fit_cap {
+            self.reuse.above_fit_styles.shrink_to(fit_cap);
+        }
+    }
+
+    #[cfg(debug_assertions)]
     #[inline]
     pub(in crate::runtime) fn last_commit_clock(&self) -> f64 {
         self.last_commit_clock
@@ -179,6 +227,11 @@ impl CommitState {
     #[inline]
     pub(crate) fn clear_memo(&mut self) {
         self.memo.clear();
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn memo_has_pixels(&self) -> bool {
+        self.memo.has_pixels()
     }
 
     #[inline]
@@ -228,12 +281,12 @@ impl CommitState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn take_layout_fired(&mut self, screen: bool) -> HashMap<NodeId, [f32; 4]> {
+    pub(in crate::runtime) fn take_layout_fired(&mut self, screen: bool) -> HashMap<NodeId, ([f32; 4], u32)> {
         std::mem::take(if screen { &mut self.screen_fired } else { &mut self.layout_fired })
     }
 
     #[inline]
-    pub(in crate::runtime) fn set_layout_fired(&mut self, screen: bool, fired: HashMap<NodeId, [f32; 4]>) {
+    pub(in crate::runtime) fn set_layout_fired(&mut self, screen: bool, fired: HashMap<NodeId, ([f32; 4], u32)>) {
         *(if screen { &mut self.screen_fired } else { &mut self.layout_fired }) = fired;
     }
 
@@ -243,12 +296,12 @@ impl CommitState {
     }
 
     #[inline]
-    pub(in crate::runtime) fn take_drawn_fired(&mut self) -> HashMap<NodeId, ([f32; 4], [f32; 4])> {
+    pub(in crate::runtime) fn take_drawn_fired(&mut self) -> HashMap<NodeId, ([f32; 4], [f32; 4], u32)> {
         std::mem::take(&mut self.drawn_fired)
     }
 
     #[inline]
-    pub(in crate::runtime) fn set_drawn_fired(&mut self, fired: HashMap<NodeId, ([f32; 4], [f32; 4])>) {
+    pub(in crate::runtime) fn set_drawn_fired(&mut self, fired: HashMap<NodeId, ([f32; 4], [f32; 4], u32)>) {
         self.drawn_fired = fired;
     }
 
@@ -265,6 +318,36 @@ impl CommitState {
     #[inline]
     pub(in crate::runtime) fn set_visible_fired(&mut self, seen: HashMap<NodeId, bool>) {
         self.visible_fired = seen;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn mounted_seen_empty(&self) -> bool {
+        self.mounted_seen.is_empty()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn is_mount_seen(&self, id: NodeId) -> bool {
+        self.mounted_seen.contains(&id)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn take_mounted_seen(&mut self) -> HashSet<NodeId> {
+        std::mem::take(&mut self.mounted_seen)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_mounted_seen(&mut self, seen: HashSet<NodeId>) {
+        self.mounted_seen = seen;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn mounted_gen(&self) -> u64 {
+        self.mounted_gen
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_mounted_gen(&mut self, generation: u64) {
+        self.mounted_gen = generation;
     }
 
     #[inline]
@@ -296,6 +379,7 @@ impl CommitState {
         self.memo.reused_scratch = measured.memo_reused;
         measured.taken_paths.clear();
         self.memo.taken_paths_scratch = measured.taken_paths;
+        self.virtual_items.clear_staged();
         self.layout = measured.layout;
     }
 }
@@ -348,16 +432,29 @@ pub(super) struct Measurement<'a> {
     pub(super) app: &'a dyn ViewDriver,
     pub(super) env: Env,
     pub(super) viewport: (f32, f32),
-    pub(super) fit_height: bool,
+    pub(super) content_sizing: crate::ContentSizing,
+    pub(super) content_limits: crate::overlay::sizing::SizeLimits,
     pub(super) system_reduced_motion: bool,
+    pub(super) pointer_locked: bool,
     pub(super) titlebar_inset: f32,
     pub(super) chrome: crate::ChromeInsets,
+    pub(super) safe_area: [f32; 4],
+    pub(super) keyboard_inset: f32,
+    pub(super) maximized: bool,
+    pub(super) full_screen: bool,
+    pub(super) window_backdrop: crate::WindowBackdrop,
+    pub(super) window_backdrop_supported: u8,
+    pub(super) renderer_kind: crate::RendererKind,
     /// Caption buttons drawn over the view's root.
     pub(super) caption: Option<crate::titlebar::Caption>,
     pub(super) system_accent: crate::SystemAccent,
     pub(super) system_contrast: Option<crate::SystemContrast>,
     pub(super) system_increased_contrast: bool,
+    pub(super) system_text_scale: f32,
+    pub(super) system_reduced_transparency: bool,
     pub(super) system_scroll_bars: crate::platform::scroll_bars::SystemScrollBars,
+    pub(super) system_languages: Option<Rc<[String]>>,
+    pub(super) languages_gen: u64,
     pub(super) reduced_motion: bool,
     pub(super) time_scale: f32,
     /// The window's zoom, then the one the view asked for (`Cx::zoom`) once it returns.
@@ -377,7 +474,9 @@ pub(super) struct Measurement<'a> {
     pub(super) memo: &'a mut crate::memo::MemoCache,
     pub(super) next_id: &'a mut u64,
     pub(super) scrolls: &'a mut HashMap<NodeId, ScrollState>,
+    pub(super) scroll_requests: &'a scroll::requests::Requests,
     pub(super) virtuals: &'a mut HashMap<String, crate::el::virtual_list::VirtualList>,
+    pub(super) virtual_items: &'a mut virtual_items::VirtualItemsState,
     pub(super) virtual_culled: &'a mut HashSet<String>,
     pub(super) virtual_inputs: &'a mut HashMap<String, Box<InputSpec>>,
     pub(super) stats: &'a mut FrameStats,
@@ -397,6 +496,10 @@ pub(super) struct Measurement<'a> {
     pub(super) kept_lists: Vec<(String, Vec<bool>)>,
     pub(super) caret: Option<(String, [f32; 4])>,
     pub(super) caret_read: bool,
+    pub(super) wm_state: crate::WindowManagerState,
+    pub(super) wm_state_read: bool,
+    pub(super) primary_pointer: cx::PrimaryPointer,
+    pub(super) primary_pointer_read: bool,
     pub(super) layout_seen: layout_read::LayoutRects,
     pub(super) layout_reads: layout_read::LayoutReads,
 }
@@ -412,6 +515,8 @@ pub(super) struct Measured {
     pub(super) defaults: cx::ViewDefaults,
     pub(super) titlebar: crate::titlebar::TitlebarSet,
     pub(super) caret_read: bool,
+    pub(super) wm_state_read: Option<bool>,
+    pub(super) primary_pointer_read: Option<bool>,
     pub(super) layout_reads: layout_read::LayoutReads,
     pub(super) memo_flattened: Option<Vec<memo_reuse::PendingFlat>>,
     pub(super) memo_reused: Vec<memo_reuse::ReusedSpan>,
@@ -419,6 +524,9 @@ pub(super) struct Measured {
     /// The selection as the measure began, before reused `memo` subtrees left the last
     /// commit's nodes.
     pub(super) selection: Vec<layout_read::SelectedRange>,
+    /// Authored styles of `anchored_fit` overlays whose max-size `fit_anchored` clamped in this
+    /// pass, so a later `Relayout` restores them before re-fitting at the new viewport.
+    pub(super) above_fit_styles: Vec<(usize, CompactStyle)>,
 }
 
 impl RuntimeCore {
@@ -429,7 +537,8 @@ impl RuntimeCore {
         self.apply_playground(app);
         let _history = crate::memo::snapshot::enter();
         COMMITS.set(COMMITS.get() + 1);
-        self.commit.last_commit_clock = self.clock;
+        #[cfg(debug_assertions)]
+        { self.commit.last_commit_clock = self.clock; }
         self.commit.memo_since = self.commit.memo.next_pass();
         for r in self.scroll.requests.reveals() {
             if r.at_end && let Some(&id) = self.tree.path_ids.get(&r.viewport)
@@ -448,17 +557,34 @@ impl RuntimeCore {
         self.kbd.focus_before_commit = self.kbd.focus.owned();
         // Settle layout reads first so a field that mounts once a rect is known is in `nodes`.
         measured = self.settle_layout_reads(app, measured, tx);
-        if self.sync_requested_focus(app, &mut measured.nodes) {
+        for _ in 0..4 {
+            if !self.sync_requested_focus(app, &mut measured.nodes) { break; }
             self.discard_measured(measured);
             measured = self.measure(app, tx);
             measured = self.settle_layout_reads(app, measured, tx);
+            if self.kbd.focus_request.is_none() { break; }
         }
         if measured.caret_read && self.caret_moved(Some(&measured.nodes)) {
             self.discard_measured(measured);
             measured = self.measure(app, tx);
             measured = self.settle_layout_reads(app, measured, tx);
         }
-        self.apply(app, measured, tx);
+        let mut focus_follow_up = self.apply(app, measured, tx);
+        for _ in 0..2 {
+            if !focus_follow_up { break; }
+            let follow_tx = Tx { commit: Commit::Instant, ..Tx::default() };
+            let mut next_measured = self.measure_commit(app, &follow_tx);
+            next_measured = self.settle_layout_reads(app, next_measured, &follow_tx);
+            for _ in 0..4 {
+                if !self.sync_requested_focus(app, &mut next_measured.nodes) { break; }
+                self.discard_measured(next_measured);
+                next_measured = self.measure(app, &follow_tx);
+                next_measured = self.settle_layout_reads(app, next_measured, &follow_tx);
+                if self.kbd.focus_request.is_none() { break; }
+            }
+            focus_follow_up = self.apply(app, next_measured, &follow_tx);
+        }
+        self.resolve_caret_follow();
         self.scene.keep_flights(false);
         self.commit.memo.keep_since(self.commit.memo_since);
         self.track_focused_rows();

@@ -332,4 +332,396 @@ mod live {
         assert_eq!(placed_rgba(&rt), Some(green), "cached: advances to frame 1");
         assert!(rt.wake_deadline().is_some(), "cached: keeps arming wakes");
     }
+
+    #[test]
+    fn pill_style_stays_copy_and_const_and_paints_ring_radius_and_logo() {
+        const BORDER: crate::Color = crate::Color { r: 0.2, g: 0.5, b: 0.9, a: 1.0 };
+        const BG: crate::Color = crate::Color { r: 0.2, g: 0.5, b: 0.9, a: 0.15 };
+        const FG: crate::Color = crate::Color { r: 0.1, g: 0.3, b: 0.8, a: 1.0 };
+        const CAPSULE: PillStyle = PillStyle::new().bg(BG).fg(FG).ring(BORDER, 1.0).radius(999.0);
+        fn assert_copy<T: Copy>(_: T) {}
+        assert_copy(CAPSULE);
+        let copy_a = CAPSULE;
+        let copy_b = copy_a;
+        assert_eq!(copy_b.ring, Some((BORDER, 1.0)));
+        assert_eq!(copy_b.radius, Some(999.0));
+        assert_eq!(PillStyle::new().ring(BORDER, 0.0).ring, None);
+        assert_eq!(PillStyle::new().ring(BORDER, -1.0).ring, None);
+        assert_eq!(PillStyle::new().ring(BORDER, f32::NAN).ring, None);
+        assert_eq!(PillStyle::new().radius(-4.0).radius, Some(0.0));
+        assert_eq!(PillStyle::new().radius(f32::NAN).radius, Some(0.0));
+        assert_eq!(PillStyle::new().radius(0.0).radius, Some(0.0));
+
+        let logo = super::image(16, 16);
+        let static_el = text("open @Gmail today").pill_with_image(5..11, CAPSULE, logo.clone());
+        let chips = &static_el.text.as_ref().unwrap().cold.pills;
+        assert_eq!(chips.len(), 1);
+        assert_eq!(chips[0].ring, Some((BORDER, 1.0)));
+        assert_eq!(chips[0].radius, Some(999.0));
+        assert!(chips[0].image.is_some());
+        assert!(chips[0].icon.is_none());
+
+        let ignored_on_field = crate::el::text_input(&crate::TextEdit::new("open @Gmail"), TextStyle::new(14.0, 400.0))
+            .pill_with_image(5..11, CAPSULE, logo.clone());
+        assert!(ignored_on_field.text.as_ref().unwrap().cold.pills.is_empty());
+
+        struct FieldState {
+            edit: crate::TextEdit,
+            logo: crate::Pixels,
+            use_style: bool,
+        }
+        let mut edit = crate::TextEdit::new("send via ").rich();
+        edit.insert_pill("app:gmail", "@Gmail");
+        edit.insert(" now");
+        let view = |s: &FieldState, _: &mut Cx<FieldState>| {
+            let mut field = crate::el::text_input(&s.edit, TextStyle::new(14.0, 400.0).lh(20.0))
+                .key("field")
+                .w(320.0)
+                .h(40.0);
+            if s.use_style {
+                let px = s.logo.clone();
+                field = field
+                    .pill_style(|_| CAPSULE)
+                    .pill_image(move |id| (id == "app:gmail").then(|| px.clone()));
+            }
+            col().key("root").padding(8.0).child(field)
+        };
+        let mut rt_plain = Runtime::new(
+            FieldState { edit: edit.clone(), logo: logo.clone(), use_style: false },
+            view,
+            (360.0, 80.0),
+            Env::new(true, 1.0),
+        );
+        rt_plain.frame(0.0);
+        let a11y_plain = rt_plain.accessibility_tree();
+
+        let mut rt = Runtime::new(
+            FieldState { edit, logo: logo.clone(), use_style: true },
+            view,
+            (360.0, 80.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let a11y_styled = rt.accessibility_tree();
+
+        let field_value = |tree: &accesskit::TreeUpdate| {
+            tree.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::MultilineTextInput || n.role() == accesskit::Role::TextInput)
+                .and_then(|(_, n)| n.value().map(str::to_owned))
+        };
+        assert_eq!(field_value(&a11y_styled), field_value(&a11y_plain));
+
+        let ringed = rt.instances.iter().find(|q| q.params[1] == crate::render::KIND_RECT && q.params[0] > 0.5 && q.border[3] > 0.5)
+            .expect("pill with PillStyle::ring emits a bordered rect instance");
+        assert!((ringed.params[0] - 1.0).abs() < 0.01);
+        assert!((ringed.radii[0] - ringed.rect[3] * 0.5).abs() < 0.5, "capsule radius clamped to half height: {:?}", ringed);
+
+        let img = rt.instances.iter().find(|q| q.params[1] == crate::render::KIND_IMAGE).expect("pill_image emits a KIND_IMAGE instance");
+        assert!(
+            img.rect[0] >= ringed.rect[0] - 0.5
+                && img.rect[0] + img.rect[2] <= ringed.rect[0] + ringed.rect[2] + 0.5
+                && img.rect[1] >= ringed.rect[1] - 0.5
+                && img.rect[1] + img.rect[3] <= ringed.rect[1] + ringed.rect[3] + 0.5,
+            "logo {:?} sits inside pill chip {:?}", img.rect, ringed.rect
+        );
+
+        let mut rt_static = Runtime::new(
+            logo,
+            |px: &crate::Pixels, _: &mut Cx<crate::Pixels>| {
+                col().key("root").padding(8.0).child(
+                    text("open @Gmail now")
+                        .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                        .pill_with_image(5..11, CAPSULE, px.clone()),
+                )
+            },
+            (320.0, 60.0),
+            Env::new(true, 1.0),
+        );
+        rt_static.frame(0.0);
+        assert!(rt_static.instances.iter().any(|q| q.params[1] == crate::render::KIND_RECT && q.params[0] > 0.5 && q.border[3] > 0.5));
+        assert!(rt_static.instances.iter().any(|q| q.params[1] == crate::render::KIND_IMAGE));
+    }
+
+    #[test]
+    fn pill_style_pad_x_and_margin_x_stay_const_copy_and_control_chip_geometry() {
+        const TIGHT: PillStyle = PillStyle::new().pad_x(2.0).margin_x(0.0).radius(3.0);
+        fn assert_copy<T: Copy>(_: T) {}
+        assert_copy(TIGHT);
+        assert_eq!(PillStyle::new().pad_x, None);
+        assert_eq!(PillStyle::new().margin_x, None);
+        assert_eq!(TIGHT.pad_x, Some(2.0));
+        assert_eq!(TIGHT.margin_x, Some(0.0));
+        assert_eq!(PillStyle::new().pad_x(-3.0).pad_x, Some(0.0));
+        assert_eq!(PillStyle::new().pad_x(f32::NAN).pad_x, Some(0.0));
+        assert_eq!(PillStyle::new().margin_x(-1.0).margin_x, Some(0.0));
+        assert_eq!(PillStyle::new().margin_x(f32::INFINITY).margin_x, Some(0.0));
+
+        const BG: crate::Color = crate::Color { r: 0.2, g: 0.5, b: 0.9, a: 0.25 };
+        const STYLE: TextStyle = TextStyle::new(15.0, 400.0).lh(22.0);
+        let chip_rect = |rt: &Runtime<PillStyle>| -> [f32; 4] {
+            rt.instances
+                .iter()
+                .find(|q| q.params[1] == crate::render::KIND_RECT && q.fill[3] > 0.1)
+                .expect("pill chip rect")
+                .rect
+        };
+        let static_view = |ps: &PillStyle, _: &mut Cx<PillStyle>| {
+            col().key("root").child(text("hi @alex there").key("t").font(STYLE).pill(3..8, *ps))
+        };
+
+        let mut rt_def = Runtime::new(PillStyle::new().bg(BG), static_view, (320.0, 60.0), Env::new(true, 1.0));
+        rt_def.frame(0.0);
+        let def_rect = chip_rect(&rt_def);
+        let def_w = rt_def.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap().text_layout.as_ref().unwrap().view().full_width();
+
+        let mut rt_tight = Runtime::new(TIGHT.bg(BG), static_view, (320.0, 60.0), Env::new(true, 1.0));
+        rt_tight.frame(0.0);
+        let tight_rect = chip_rect(&rt_tight);
+        let tight_w = rt_tight.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap().text_layout.as_ref().unwrap().view().full_width();
+
+        // Default at 15pt: pad=5.4, margin=1.8 (14.4pt total). Tight: pad=2.0, margin=0.0 (4.0pt total).
+        let expected_chip_shrink = 2.0 * ((15.0f32 * 0.36).max(3.0) - 2.0);
+        assert!(
+            ((def_rect[2] - tight_rect[2]) - expected_chip_shrink).abs() <= 1.5,
+            "chip width shrunk by pad delta: def={def_rect:?} tight={tight_rect:?}",
+        );
+        let expected_total_shrink = 2.0 * (((15.0f32 * 0.36).max(3.0) + (15.0f32 * 0.12).max(1.5)) - 2.0);
+        assert!(
+            ((def_w - tight_w) - expected_total_shrink).abs() <= 2.0,
+            "text advance shrunk by pad+margin delta: def_w={def_w} tight_w={tight_w}",
+        );
+
+        // Dynamic text_input: changing pill_style updates chip rect and keeps hit-testing accurate.
+        struct InputState {
+            edit: crate::TextEdit,
+            tight: bool,
+            pressed: Vec<String>,
+        }
+        let mut edit = crate::TextEdit::new("hi ").rich();
+        edit.insert_pill("user:alex", "@alex");
+        edit.insert(" there");
+        let input_view = |s: &InputState, _: &mut Cx<InputState>| {
+            let ps = if s.tight { TIGHT.bg(BG) } else { PillStyle::new().bg(BG) };
+            col().key("root").child(
+                crate::el::text_input(&s.edit, STYLE)
+                    .key("field")
+                    .w(280.0)
+                    .h(36.0)
+                    .on_edit(|s: &mut InputState| &mut s.edit)
+                    .pill_style(move |_| ps)
+                    .on_pill_press(|s: &mut InputState, id, _, _| {
+                        s.pressed.push(id.to_owned());
+                        true
+                    }),
+            )
+        };
+        let mut rt = Runtime::new(
+            InputState { edit, tight: false, pressed: Vec::new() },
+            input_view,
+            (320.0, 60.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let find_chip = |rt: &Runtime<InputState>| -> [f32; 4] {
+            rt.instances
+                .iter()
+                .find(|q| q.params[1] == crate::render::KIND_RECT && q.fill[3] > 0.1)
+                .expect("input pill chip rect")
+                .rect
+        };
+        let input_def = find_chip(&rt);
+
+        rt.update(|s, _| s.tight = true);
+        rt.frame(0.0);
+        let input_tight = find_chip(&rt);
+        assert!(
+            ((input_def[2] - input_tight[2]) - expected_chip_shrink).abs() <= 1.5,
+            "dynamic pill_style switch re-shapes and repaints chip: def={input_def:?} tight={input_tight:?}",
+        );
+
+        // Clicking the center of the tighter pill fires on_pill_press with its id.
+        let cx = input_tight[0] + input_tight[2] * 0.5;
+        let cy = input_tight[1] + input_tight[3] * 0.5;
+        rt.pointer_move(cx, cy);
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.pressed, ["user:alex"]);
+    }
+
+    #[test]
+    fn pill_inline_image_replaces_pill_label_while_keeping_atomic_edit_copy_hit_and_a11y() {
+        const BG: crate::Color = crate::Color { r: 0.2, g: 0.5, b: 0.9, a: 0.25 };
+        const STYLE: TextStyle = TextStyle::new(14.0, 400.0).lh(20.0);
+
+        struct ChatState {
+            edit: crate::TextEdit,
+            emoji: Option<crate::Pixels>,
+            pressed: Vec<String>,
+            secondary: Vec<String>,
+            inline_first: bool,
+        }
+
+        let emoji_px = super::image(32, 32);
+        let mut edit = crate::TextEdit::new("oi ").rich();
+        edit.insert_pill("emoji:gato", ":gato:");
+        edit.insert(" ");
+        edit.insert_pill("user:ada", "@ada");
+        edit.insert(" tudo");
+
+        let view = |s: &ChatState, _: &mut Cx<ChatState>| {
+            let emoji = s.emoji.clone();
+            let mut field = crate::el::text_input(&s.edit, STYLE)
+                .key("field")
+                .w(320.0)
+                .h(80.0)
+                .on_edit(|s: &mut ChatState| &mut s.edit)
+                .on_pill_press(|s: &mut ChatState, id, _, _| {
+                    s.pressed.push(id.to_owned());
+                    true
+                })
+                .on_pill_secondary(|s: &mut ChatState, id, _, _| {
+                    s.secondary.push(id.to_owned());
+                    true
+                });
+            if s.inline_first {
+                field = field
+                    .pill_inline_image(move |id| {
+                        (id == "emoji:gato").then(|| emoji.as_ref().map(|px| crate::InlineImage::new(px.clone(), 20.0, 16.0, 4.0))).flatten()
+                    })
+                    .pill_style(|_| PillStyle::new().bg(BG));
+            } else {
+                field = field
+                    .pill_style(|_| PillStyle::new().bg(BG))
+                    .pill_inline_image(move |id| {
+                        (id == "emoji:gato").then(|| emoji.as_ref().map(|px| crate::InlineImage::new(px.clone(), 20.0, 16.0, 4.0))).flatten()
+                    });
+            }
+            col().key("root").padding(8.0).child(field)
+        };
+
+        // 1. Both builder orders produce the same replaced emoji + styled mention pill.
+        for inline_first in [false, true] {
+            let mut rt = Runtime::new(
+                ChatState { edit: edit.clone(), emoji: Some(emoji_px.clone()), pressed: Vec::new(), secondary: Vec::new(), inline_first },
+                view,
+                (360.0, 100.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+
+            // Exactly one KIND_IMAGE instance for `:gato:` at ~20x20, and only ONE chip rect (for `@ada`).
+            let images: Vec<_> = rt.instances.iter().filter(|q| q.params[1] == crate::render::KIND_IMAGE).collect();
+            assert_eq!(images.len(), 1, "inline_first={inline_first}: expected 1 KIND_IMAGE for :gato:");
+            let img = images[0].rect;
+            assert!((img[2] - 20.0).abs() <= 1.0 && (img[3] - 20.0).abs() <= 1.0, "emoji rect={img:?}");
+
+            let chip_rects: Vec<_> = rt.instances.iter().filter(|q| q.params[1] == crate::render::KIND_RECT && q.fill[3] > 0.1).collect();
+            assert_eq!(chip_rects.len(), 1, "inline_first={inline_first}: only @ada draws a chip rect, not :gato:");
+            assert!(chip_rects[0].rect[0] > img[0] + img[2], "@ada chip sits to the right of :gato: image");
+
+            // Accessibility value keeps the full shortcode text and adds no spurious Image child.
+            let tree = rt.accessibility_tree();
+            let field_node = tree.nodes.iter().find(|(_, n)| {
+                n.role() == accesskit::Role::MultilineTextInput || n.role() == accesskit::Role::TextInput
+            }).expect("field a11y node");
+            assert_eq!(field_node.1.value(), Some("oi :gato: @ada tudo"));
+            assert!(!tree.nodes.iter().any(|(_, n)| n.role() == accesskit::Role::Image), "replaced field pill emits no extra Image a11y node");
+
+            // Primary and secondary clicks on the emoji image hit `emoji:gato`.
+            let (ex, ey) = (img[0] + img[2] * 0.5, img[1] + img[3] * 0.5);
+            rt.pointer_move(ex, ey);
+            assert_eq!(rt.cursor(), crate::Cursor::Pointer, "hovering replaced pill with on_pill_press shows Pointer");
+            rt.pointer_down(ex, ey);
+            rt.pointer_up(ex, ey);
+            rt.frame(0.0);
+            assert_eq!(rt.state.pressed, ["emoji:gato"]);
+
+            rt.secondary_down(ex, ey);
+            rt.secondary_up(ex, ey);
+            rt.frame(0.0);
+            assert_eq!(rt.state.secondary, ["emoji:gato"]);
+        }
+
+        // 2. Dynamic update: emoji pixels arriving later switch `:gato:` from chip to replaced image
+        //    even in a multi-paragraph field, and without `on_pill_press`, clicking left/right halves
+        //    places the caret before/after `:gato:` while Backspace deletes the pill atomically.
+        let mut multi = crate::TextEdit::new("line 1\noi ").rich();
+        let pill_start = multi.text.len();
+        multi.insert_pill("emoji:gato", ":gato:");
+        let pill_end = multi.text.len();
+        multi.insert(" tudo");
+        multi.set_caret(0);
+
+        let edit_view = |s: &ChatState, _: &mut Cx<ChatState>| {
+            let emoji = s.emoji.clone();
+            col().key("root").padding(8.0).child(
+                crate::el::text_input(&s.edit, STYLE)
+                    .key("field")
+                    .w(320.0)
+                    .h(120.0)
+                    .on_edit(|s: &mut ChatState| &mut s.edit)
+                    .pill_style(|_| PillStyle::new().bg(BG))
+                    .pill_inline_image(move |id| {
+                        (id == "emoji:gato").then(|| emoji.as_ref().map(|px| crate::InlineImage::new(px.clone(), 24.0, 22.0, 6.0))).flatten()
+                    }),
+            )
+        };
+        let mut rt = Runtime::new(
+            ChatState { edit: multi, emoji: None, pressed: Vec::new(), secondary: Vec::new(), inline_first: false },
+            edit_view,
+            (360.0, 140.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(!rt.instances.iter().any(|q| q.params[1] == crate::render::KIND_IMAGE), "no image before emoji loads");
+        let h_before = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap().text_layout.as_ref().unwrap().view().height();
+
+        // Emoji finishes loading: switches from chip to taller 24x28 replaced image.
+        rt.update(|s, _| s.emoji = Some(emoji_px.clone()));
+        rt.frame(0.0);
+        let img = rt.instances.iter().find(|q| q.params[1] == crate::render::KIND_IMAGE).expect("emoji image drawn").rect;
+        let h_after = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap().text_layout.as_ref().unwrap().view().height();
+        assert!(h_after > h_before + 4.0, "taller inline emoji grew multi-paragraph height: before={h_before} after={h_after}");
+        assert!(!rt.instances.iter().any(|q| q.params[1] == crate::render::KIND_RECT && q.fill[3] > 0.1), "chip rect disappears once replaced by image");
+
+        // Click left half -> caret before `:gato:`; click right half -> caret after `:gato:`.
+        let mid_y = img[1] + img[3] * 0.5;
+        let left_x = img[0] + img[2] * 0.25;
+        let right_x = img[0] + img[2] * 0.75;
+        rt.pointer_move(left_x, mid_y);
+        rt.pointer_down(left_x, mid_y);
+        rt.pointer_up(left_x, mid_y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.edit.range(), (pill_start, pill_start), "left-half click puts caret before pill");
+
+        rt.pointer_move(right_x, mid_y);
+        rt.pointer_down(right_x, mid_y);
+        rt.pointer_up(right_x, mid_y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.edit.range(), (pill_end, pill_end), "right-half click puts caret after pill");
+
+        // Left/Right arrows step atomically over the replaced pill; Shift+Left selects it whole
+        // with its shortcode text, and Backspace removes it whole.
+        rt.key(crate::KeyEvent { key: crate::Key::Left, mods: crate::Mods::default() });
+        rt.frame(0.0);
+        assert_eq!(rt.state.edit.range(), (pill_start, pill_start), "Left arrow steps atomically before pill");
+        rt.key(crate::KeyEvent { key: crate::Key::Right, mods: crate::Mods::default() });
+        rt.frame(0.0);
+        assert_eq!(rt.state.edit.range(), (pill_end, pill_end), "Right arrow steps atomically past pill");
+
+        rt.key(crate::KeyEvent { key: crate::Key::Left, mods: crate::Mods { shift: true, ..crate::Mods::default() } });
+        rt.frame(0.0);
+        assert_eq!(rt.state.edit.range(), (pill_start, pill_end));
+        assert_eq!(rt.state.edit.selected(), ":gato:");
+        assert!(
+            rt.instances.iter().any(|q| q.params[1] == crate::render::KIND_RECT && q.rect[2] >= img[2] - 1.5 && (q.rect[0] - img[0]).abs() <= 2.0),
+            "selection highlight covers replaced emoji image",
+        );
+
+        rt.key(crate::KeyEvent { key: crate::Key::Right, mods: crate::Mods::default() });
+        rt.key(crate::KeyEvent { key: crate::Key::Backspace, mods: crate::Mods::default() });
+        rt.frame(0.0);
+        assert_eq!(rt.state.edit.text, "line 1\noi  tudo");
+        assert!(rt.state.edit.pills().next().is_none());
+    }
 }

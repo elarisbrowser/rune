@@ -10,6 +10,7 @@ impl TextEdit {
         self.anchor = Self::clamp_char_boundary(&self.text, self.anchor);
         self.focus = Self::clamp_char_boundary(&self.text, self.focus);
         if self.secure {
+            self.secondary.clear();
             self.marks.clear();
             self.blocks.clear();
             self.soft_breaks.clear();
@@ -33,19 +34,19 @@ impl TextEdit {
         self.soft_breaks.dedup();
         self.soft_breaks.retain(|&idx| idx > 0 && (idx as usize) < line_count);
         self.normalize_marks();
-        self.snap_to_pills();
+        self.normalize_carets();
         let anchor_line = self.line_of_byte(self.anchor);
         if self.typing.at((self.anchor, self.focus)).is_none() || self.blocks.get(anchor_line) == Some(&Block::Code) {
             self.typing = Typing::Inherited;
-        } else if let (Some(bits), Typing::Armed { marks, .. }) = (self.allowed_marks, &mut self.typing) {
+        } else if let Typing::Armed { marks, .. } = &mut self.typing {
+            let bits = self.allowed_marks.unwrap_or(Self::DEFAULT_ALLOWED_MARKS);
             marks.retain(|m| bits & 1 << m.kind_order() != 0);
         }
     }
 
     pub(super) fn normalize_marks(&mut self) {
-        if let Some(bits) = self.allowed_marks {
-            self.marks.retain(|m| bits & 1 << m.mark.kind_order() != 0);
-        }
+        let bits = self.effective_allowed_marks();
+        self.marks.retain(|m| bits & 1 << m.mark.kind_order() != 0);
         if self.marks.is_empty() {
             return;
         }
@@ -95,10 +96,14 @@ impl TextEdit {
         }
 
         // Merge overlapping or adjacent ranges of the same mark kind.
-        // For `Mark::Link`, later entries win over earlier overlapping links.
-        let mut by_kind: [Vec<MarkRange>; 7] = Default::default();
-        for m in self.marks.drain(..) {
+        // For `Mark::Link` and `Mark::Color`, later entries win over earlier overlapping ones.
+        let mut by_kind: [Vec<MarkRange>; 8] = Default::default();
+        for mut m in self.marks.drain(..) {
             if m.start < m.end {
+                if let Mark::Color(ref mut raw) = m.mark {
+                    let Some(norm) = html::normalize_hex(raw) else { continue };
+                    *raw = norm;
+                }
                 by_kind[m.mark.kind_order() as usize].push(m);
             }
         }
@@ -119,8 +124,9 @@ impl TextEdit {
                         merged.push(m);
                     }
                 }
-            } else if kind_idx == 5 {
-                // `Mark::Link`: resolve overlaps so later links overwrite earlier ones, then merge adjacent equal URLs.
+            } else if kind_idx == 5 || kind_idx == 7 {
+                // `Mark::Link` / `Mark::Color`: resolve overlaps so later entries overwrite earlier
+                // ones, then merge adjacent equal values.
                 let mut bounds: Vec<(usize, usize)> = list.iter().map(|m| (m.start, m.end)).collect();
                 bounds.sort_unstable();
                 let overlapping = bounds.windows(2).any(|w| w[1].0 < w[0].1);
@@ -128,29 +134,29 @@ impl TextEdit {
                 if !overlapping {
                     resolved = std::mem::take(&mut list);
                 }
-                for link in list {
+                for entry in list {
                     let mut next_resolved = Vec::with_capacity(resolved.len() + 1);
                     for old in resolved {
-                        if old.end <= link.start || old.start >= link.end {
+                        if old.end <= entry.start || old.start >= entry.end {
                             next_resolved.push(old);
                         } else {
-                            if old.start < link.start {
+                            if old.start < entry.start {
                                 next_resolved.push(MarkRange {
                                     start: old.start,
-                                    end: link.start,
+                                    end: entry.start,
                                     mark: old.mark.clone(),
                                 });
                             }
-                            if old.end > link.end {
+                            if old.end > entry.end {
                                 next_resolved.push(MarkRange {
-                                    start: link.end,
+                                    start: entry.end,
                                     end: old.end,
                                     mark: old.mark,
                                 });
                             }
                         }
                     }
-                    next_resolved.push(link);
+                    next_resolved.push(entry);
                     resolved = next_resolved;
                 }
                 resolved.sort_by_key(|m| (m.start, m.end));
@@ -211,6 +217,17 @@ impl TextEdit {
         out
     }
 
+    fn mark_matches(present: &Mark, query: &Mark) -> bool {
+        match (present, query) {
+            (Mark::Link(_), Mark::Link(u)) if u.is_empty() => true,
+            (Mark::Color(_), Mark::Color(c)) if c.is_empty() => true,
+            (Mark::Color(a), Mark::Color(b)) => {
+                a == b || html::normalize_hex(b).as_deref() == Some(a.as_str())
+            }
+            _ => present == query,
+        }
+    }
+
     /// Whether `mark` covers the entire byte range `start..end` (`start < end`).
     fn range_has_mark(&self, start: usize, end: usize, mark: &Mark) -> bool {
         if start >= end {
@@ -218,16 +235,8 @@ impl TextEdit {
         }
         // Because `normalize_marks` merges contiguous ranges of the same mark, a mark covers
         // the entire `start..end` iff a single `MarkRange` with `m.start <= start && end <= m.end` exists
-        // (for `Link("")`, any link covering each subrange, or a single link covering `start..end`).
-        let match_any_link = matches!(mark, Mark::Link(u) if u.is_empty());
-        self.marks.iter().any(|m| {
-            let kind_matches = if match_any_link {
-                matches!(m.mark, Mark::Link(_))
-            } else {
-                &m.mark == mark
-            };
-            kind_matches && m.start <= start && end <= m.end
-        })
+        // (for `Link("")` or `Color("")`, a single range of that kind covering `start..end`).
+        self.marks.iter().any(|m| Self::mark_matches(&m.mark, mark) && m.start <= start && end <= m.end)
     }
 
     /// Active inline marks at the caret (including pending typing style) or covering the whole
@@ -254,16 +263,10 @@ impl TextEdit {
     }
 
     /// Whether `mark` is active at the caret or covers the whole selection.
-    /// Passing `Mark::Link(String::new())` checks whether *any* link is active.
+    /// Passing `Mark::Link(String::new())` checks whether *any* link is active, and passing
+    /// `Mark::Color(String::new())` checks whether *any* colour is active.
     pub fn has_mark(&self, mark: &Mark) -> bool {
-        let match_any_link = matches!(mark, Mark::Link(u) if u.is_empty());
-        self.active_marks().iter().any(|m| {
-            if match_any_link {
-                matches!(m, Mark::Link(_))
-            } else {
-                m == mark
-            }
-        })
+        self.active_marks().iter().any(|m| Self::mark_matches(m, mark))
     }
 
     /// The URL of the active [`Mark::Link`] at the caret or covering the selection, if any.
@@ -287,6 +290,39 @@ impl TextEdit {
             .find_map(|m| (m.start <= a && b <= m.end).then(|| m.mark.link_url()).flatten())
     }
 
+    /// The normalized lowercase `#rrggbb` hex colour of the active [`Mark::Color`] at the caret
+    /// (including pending typing style) or covering the whole selection, if any.
+    ///
+    /// ```
+    /// use rune_edit::TextEdit;
+    /// let mut e = TextEdit::new("hello").rich().allow_color(true);
+    /// e.set_selection(0, 5);
+    /// e.set_color(Some("#D93025"));
+    /// assert_eq!(e.active_color(), Some("#d93025"));
+    /// ```
+    pub fn active_color(&self) -> Option<&str> {
+        let (a, b) = self.range();
+        if a == b {
+            let line_idx = self.line_of_byte(a);
+            if self.blocks.get(line_idx) == Some(&Block::Code) {
+                return None;
+            }
+            if let Some(p) = self.typing.at((self.anchor, self.focus)) {
+                return p.iter().find_map(Mark::color_hex);
+            }
+            if a <= self.line_range(line_idx).start {
+                return None;
+            }
+            return self
+                .marks
+                .iter()
+                .find_map(|m| (m.start < a && a <= m.end).then(|| m.mark.color_hex()).flatten());
+        }
+        self.marks
+            .iter()
+            .find_map(|m| (m.start <= a && b <= m.end).then(|| m.mark.color_hex()).flatten())
+    }
+
     fn edit_typing_style(&mut self, pos: usize, f: impl FnOnce(&mut Vec<Mark>)) {
         if self.blocks.get(self.line_of_byte(pos)) == Some(&Block::Code) {
             return;
@@ -303,18 +339,30 @@ impl TextEdit {
         if self.secure || !self.allows_mark(&mark) {
             return;
         }
+        let mark = match mark {
+            Mark::Color(ref raw) if raw.is_empty() => mark,
+            Mark::Color(raw) => match html::normalize_hex(&raw) {
+                Some(norm) => Mark::Color(norm),
+                None => return,
+            },
+            other => other,
+        };
+        let empty_color = matches!(mark, Mark::Color(ref c) if c.is_empty());
         self.sync_invariants();
         let (a, b) = self.range();
         if a == b {
             if !mark.is_pill() {
                 self.edit_typing_style(a, |active| {
                     if let Some(pos) = active.iter().position(|m| m.same_kind(&mark)) {
-                        if active[pos] == mark || matches!(mark, Mark::Link(ref u) if u.is_empty()) {
+                        if active[pos] == mark
+                            || matches!(mark, Mark::Link(ref u) if u.is_empty())
+                            || empty_color
+                        {
                             active.remove(pos);
                         } else {
                             active[pos] = mark;
                         }
-                    } else {
+                    } else if !empty_color {
                         active.push(mark);
                     }
                 });
@@ -323,7 +371,7 @@ impl TextEdit {
         }
         if self.range_has_mark(a, b, &mark) {
             self.remove_mark(&mark);
-        } else {
+        } else if !empty_color {
             self.set_mark(mark);
         }
     }
@@ -333,6 +381,13 @@ impl TextEdit {
         if self.secure || !self.allows_mark(&mark) {
             return;
         }
+        let mark = match mark {
+            Mark::Color(raw) => match html::normalize_hex(&raw) {
+                Some(norm) => Mark::Color(norm),
+                None => return,
+            },
+            other => other,
+        };
         self.sync_invariants();
         let (a, b) = self.range();
         if a == b {
@@ -401,6 +456,33 @@ impl TextEdit {
         match url.map(str::trim).filter(|u| !u.is_empty()) {
             Some(u) => self.set_mark(Mark::Link(u.to_owned())),
             None => self.remove_mark(&Mark::Link(String::new())),
+        }
+    }
+
+    /// Apply or remove a [`Mark::Color`] on the selection (or pending typing style when empty).
+    ///
+    /// Accepts `#rgb` or `#rrggbb` in either case and stores lowercase `#rrggbb`. Passing `None`
+    /// or an empty string removes any colour on the selection; any other invalid string is ignored.
+    /// Does nothing unless the field allows [`Mark::Color`] (see [`allow_color`](Self::allow_color)
+    /// and [`allow_marks`](Self::allow_marks)).
+    ///
+    /// ```
+    /// use rune_edit::TextEdit;
+    /// let mut e = TextEdit::new("hello").rich().allow_color(true);
+    /// e.set_selection(0, 5);
+    /// e.set_color(Some("#f00"));
+    /// assert_eq!(e.active_color(), Some("#ff0000"));
+    /// e.set_color(None);
+    /// assert_eq!(e.active_color(), None);
+    /// ```
+    pub fn set_color(&mut self, color: Option<&str>) {
+        match color.map(str::trim) {
+            None | Some("") => self.remove_mark(&Mark::Color(String::new())),
+            Some(raw) => {
+                if let Some(hex) = html::normalize_hex(raw) {
+                    self.set_mark(Mark::Color(hex));
+                }
+            }
         }
     }
 
@@ -536,5 +618,49 @@ impl TextEdit {
         }
         self.record_change(before, EditKind::Other);
         true
+    }
+
+    /// Return the current selection as plain text, replacing each wholly contained
+    /// [`Mark::Pill`] with `pill_text(id)` when it returns `Some`, and keeping
+    /// the pill's display label otherwise.
+    ///
+    /// Returns an empty string when the selection is empty or the field is secure. A pill only
+    /// partially covered by the selection stays plain text, matching [`Self::selected_html`].
+    ///
+    /// ```
+    /// # use rune_edit::TextEdit;
+    /// let mut edit = TextEdit::new("See ").rich();
+    /// edit.insert_pill("https://example.com/1", "Doc 1");
+    /// edit.insert(" today");
+    /// edit.set_selection(0, edit.text.len());
+    /// let plain = edit.selected_with_pills(|id| Some(id.to_owned()));
+    /// assert_eq!(plain, "See https://example.com/1 today");
+    /// ```
+    pub fn selected_with_pills(&self, mut pill_text: impl FnMut(&str) -> Option<String>) -> String {
+        let (a, b) = self.range();
+        if a == b || self.secure {
+            return String::new();
+        }
+        let mut out = String::with_capacity(b - a);
+        let mut at = a;
+        for (r, id) in self.pills() {
+            if r.end <= a {
+                continue;
+            }
+            if r.start >= b {
+                break;
+            }
+            if r.start < at || r.end > b {
+                continue;
+            }
+            out.push_str(&self.text[at..r.start]);
+            match pill_text(id) {
+                Some(replacement) => out.push_str(&replacement),
+                None => out.push_str(&self.text[r.clone()]),
+            }
+            at = r.end;
+        }
+        out.push_str(&self.text[at..b]);
+        out
     }
 }
