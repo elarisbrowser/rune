@@ -1,0 +1,1 @@
+- Wayland app surfaces (`NativeSurface::set_wayland_surface`) are sized through a Rune viewport to their place, in the same commit as the window's hole and position, so a split or resize no longer tears; `WaylandSurface::on_resize` lets the app attach its buffer again for compositors that apply a viewport size only with a buffer.
