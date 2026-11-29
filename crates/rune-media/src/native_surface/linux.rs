@@ -322,7 +322,7 @@ pub struct WaylandSurface {
     surface: std::ptr::NonNull<std::ffi::c_void>,
     _keep: Arc<dyn std::any::Any + Send + Sync>,
     resized: Option<Arc<dyn Fn(i32, i32) + Send + Sync>>,
-    backdrop: Option<rune_core::Color>,
+    backdrop: Option<Arc<dyn Fn() -> Option<rune_core::Color> + Send + Sync>>,
 }
 
 // SAFETY: a `wl_surface` proxy may be used from any thread (libwayland locks the display), and
@@ -353,16 +353,20 @@ impl WaylandSurface {
         self
     }
 
-    /// Fills the surface's place under it with `color`, which shows wherever the app's buffer
-    /// leaves the place uncovered, as while a resize waits for a frame of the new size.
-    pub fn backdrop(mut self, color: rune_core::Color) -> Self {
-        self.backdrop = Some(color);
+    /// Fills the window under its app surfaces with the colour `f` gives, asked each frame the
+    /// window draws. It shows wherever the window's hole for the surface shows past the surface:
+    /// where the app's buffer leaves the place uncovered, or while a compositor animating the
+    /// window's size (Hyprland) shrinks the surface but not the hole. None leaves the window
+    /// see-through there, for a window whose own pixels are; a translucent colour would darken
+    /// what they show.
+    pub fn backdrop(mut self, f: impl Fn() -> Option<rune_core::Color> + Send + Sync + 'static) -> Self {
+        self.backdrop = Some(Arc::new(f));
         self
     }
 
-    /// The `backdrop` colour.
+    /// The `backdrop` colour now.
     pub fn backdrop_color(&self) -> Option<rune_core::Color> {
-        self.backdrop
+        self.backdrop.as_ref().and_then(|f| f())
     }
 
     /// Runs the `on_resize` hook for a place `width` by `height`. False without one.

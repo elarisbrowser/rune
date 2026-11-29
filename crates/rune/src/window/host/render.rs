@@ -260,7 +260,7 @@ pub(super) fn prepare_window_render(
                 if wanted && l.native.layers.is_none() {
                     l.native.layers = crate::platform::wayland_layers::SurfaceLayers::new(&l.window);
                 }
-                let shown = l.native.layers.as_mut().map_or_else(Vec::new, |layers| layers.sync(&rt.surfaces, f64::from(rt.window_scale())));
+                let shown = l.native.layers.as_mut().map_or_else(Vec::new, |layers| layers.sync(&rt.surfaces, f64::from(rt.window_scale()), size));
                 layers_again = l.native.layers.as_ref().is_some_and(|layers| layers.settling());
                 let see_through = l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
                 let ready = !shown.is_empty() && see_through && renderer.surface_punch_ready();
