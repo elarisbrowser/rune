@@ -6,16 +6,17 @@
 //! through, and moves the subsurface with the place: a subsurface's position takes effect with the
 //! parent's next commit, which is the frame that moved it.
 //!
-//! The surface is also sized to its place, through a `wp_viewport` of Rune's, so a buffer drawn
-//! for an older size stretches to fill the hole instead of leaving part of it see-through. The
-//! app must not make a viewport of its own for the surface, and attaches its newest buffer again
-//! when asked (`WaylandSurface::on_resize`), for compositors that size a surface only on a buffer. The size is surface state, so while
-//! the place changes the subsurface is synchronized: the new size waits in the surface's cache
-//! and the window's commit applies it together with the position and the hole. The frame after
-//! the place settles desynchronizes it again.
+//! The app sizes the surface to its place (`WaylandSurface::on_resize`). The size is surface
+//! state, so while the place changes the subsurface is synchronized: the new size waits in the
+//! surface's cache and the window's commit applies it together with the position and the hole.
+//! The frame after the place settles desynchronizes it again. A surface with a backdrop
+//! (`WaylandSurface::backdrop`) gets a second subsurface just under it, one pixel of the colour
+//! stretched over the whole place, so a buffer smaller than the place, drawn for an older size,
+//! shows the colour around it instead of what is behind the window.
 //!
-//! This binds `wl_subcompositor` and `wp_viewporter` on winit's own display connection, in a
-//! private queue, as `activation` does.
+//! This binds `wl_compositor`, `wl_subcompositor`, `wp_viewporter` and
+//! `wp_single_pixel_buffer_manager_v1` on winit's own display connection, in a private queue, as
+//! `activation` does.
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -25,11 +26,15 @@ use rune_media::native_surface::SurfaceDraw;
 use rune_media::native_surface::linux::WaylandSurface;
 use wayland_backend::client::{Backend, ObjectId};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::wl_buffer::WlBuffer;
+use wayland_client::protocol::wl_compositor::WlCompositor;
+use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
 use wayland_client::protocol::wl_subsurface::WlSubsurface;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use winit::window::Window;
@@ -54,21 +59,16 @@ impl Dispatch<WlRegistry, GlobalListContents> for State {
     fn event(_: &mut Self, _: &WlRegistry, _: <WlRegistry as Proxy>::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
 }
 
-impl Dispatch<WlSubcompositor, ()> for State {
-    fn event(_: &mut Self, _: &WlSubcompositor, _: <WlSubcompositor as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+/// Objects whose events carry nothing the layers need.
+macro_rules! ignore_events {
+    ($($proxy:ty),*) => {$(
+        impl Dispatch<$proxy, ()> for State {
+            fn event(_: &mut Self, _: &$proxy, _: <$proxy as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+    )*};
 }
 
-impl Dispatch<WlSubsurface, ()> for State {
-    fn event(_: &mut Self, _: &WlSubsurface, _: <WlSubsurface as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl Dispatch<WpViewporter, ()> for State {
-    fn event(_: &mut Self, _: &WpViewporter, _: <WpViewporter as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl Dispatch<WpViewport, ()> for State {
-    fn event(_: &mut Self, _: &WpViewport, _: <WpViewport as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
+ignore_events!(WlCompositor, WlSurface, WlRegion, WlBuffer, WlSubcompositor, WlSubsurface, WpViewporter, WpViewport, WpSinglePixelBufferManagerV1);
 
 /// One app surface under the window.
 struct Layer {
@@ -78,7 +78,7 @@ struct Layer {
     /// The same surface, as a proxy on this connection.
     child: WlSurface,
     subsurface: WlSubsurface,
-    viewport: WpViewport,
+    backdrop: Option<Backdrop>,
     /// Where it is and how big, in the window surface's logical coordinates.
     position: (i32, i32),
     size: (i32, i32),
@@ -86,12 +86,28 @@ struct Layer {
     synced: bool,
 }
 
+/// A solid colour under a layer, the size of its place: always synchronized, so its size and
+/// position land with the window's commit.
+struct Backdrop {
+    surface: WlSurface,
+    subsurface: WlSubsurface,
+    viewport: WpViewport,
+    buffer: WlBuffer,
+}
+
+/// What makes backdrops, when the compositor has it all.
+struct Painter {
+    compositor: WlCompositor,
+    viewporter: WpViewporter,
+    pixels: WpSinglePixelBufferManagerV1,
+}
+
 /// One Wayland window's app surfaces, made on first use and kept with the window.
 pub(crate) struct SurfaceLayers {
     conn: Connection,
     queue: EventQueue<State>,
     subcompositor: WlSubcompositor,
-    viewporter: WpViewporter,
+    painter: Option<Painter>,
     parent: WlSurface,
     layers: Vec<Layer>,
 }
@@ -111,12 +127,18 @@ impl SurfaceLayers {
         let conn = Connection::from_backend(backend);
         let (globals, queue) = registry_queue_init::<State>(&conn).ok()?;
         let subcompositor = globals.bind::<WlSubcompositor, _, _>(&queue.handle(), 1..=1, ()).ok()?;
-        let viewporter = globals.bind::<WpViewporter, _, _>(&queue.handle(), 1..=1, ()).ok()?;
+        let painter = (|| {
+            Some(Painter {
+                compositor: globals.bind::<WlCompositor, _, _>(&queue.handle(), 4..=6, ()).ok()?,
+                viewporter: globals.bind::<WpViewporter, _, _>(&queue.handle(), 1..=1, ()).ok()?,
+                pixels: globals.bind::<WpSinglePixelBufferManagerV1, _, _>(&queue.handle(), 1..=1, ()).ok()?,
+            })
+        })();
         // SAFETY: the pointer is the live `wl_surface` proxy winit created for this window, and
         // the layers are dropped before the window.
         let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), handle.surface.as_ptr().cast()) }.ok()?;
         let parent = WlSurface::from_id(&conn, id).ok()?;
-        Some(Self { conn, queue, subcompositor, viewporter, parent, layers: Vec::new() })
+        Some(Self { conn, queue, subcompositor, painter, parent, layers: Vec::new() })
     }
 
     /// Puts the app surfaces among `surfaces` under the window at their places, given in physical
@@ -159,8 +181,20 @@ impl SurfaceLayers {
                     // land together below.
                     let subsurface = self.subcompositor.get_subsurface(&child, &self.parent, &self.queue.handle(), ());
                     subsurface.place_below(&self.parent);
-                    let viewport = self.viewporter.get_viewport(&child, &self.queue.handle(), ());
-                    self.layers.push(Layer { key, surface, child, subsurface, viewport, position: (i32::MIN, 0), size: (0, 0), synced: true });
+                    let backdrop = surface.backdrop_color().zip(self.painter.as_ref()).map(|(color, painter)| {
+                        let handle = self.queue.handle();
+                        let surface = painter.compositor.create_surface(&handle, ());
+                        let region = painter.compositor.create_region(&handle, ());
+                        surface.set_input_region(Some(&region));
+                        region.destroy();
+                        let subsurface = self.subcompositor.get_subsurface(&surface, &self.parent, &handle, ());
+                        subsurface.place_below(&child);
+                        let viewport = painter.viewporter.get_viewport(&surface, &handle, ());
+                        let [r, g, b, a] = color.premul_srgb(1.0).map(|c| (f64::from(c.clamp(0.0, 1.0)) * f64::from(u32::MAX)) as u32);
+                        let buffer = painter.pixels.create_u32_rgba_buffer(r, g, b, a, &handle, ());
+                        Backdrop { surface, subsurface, viewport, buffer }
+                    });
+                    self.layers.push(Layer { key, surface, child, subsurface, backdrop, position: (i32::MIN, 0), size: (0, 0), synced: true });
                     self.layers.len() - 1
                 }
             };
@@ -198,8 +232,11 @@ impl Layer {
             if self.synced {
                 self.subsurface.set_desync();
                 // Applies what the app committed while synchronized, instead of waiting for its
-                // next frame, which may not come.
-                self.child.commit();
+                // next frame, which may not come. The app's hook commits under its own lock, so
+                // this never commits a frame it is halfway through.
+                if !self.surface.resized(size.0, size.1) {
+                    self.child.commit();
+                }
                 self.synced = false;
             }
             return;
@@ -209,14 +246,22 @@ impl Layer {
             self.synced = true;
         }
         if size != self.size {
-            self.viewport.set_destination(size.0, size.1);
-            self.surface.resized();
-            // Cached until the window's commit, which carries the matching hole.
-            self.child.commit();
+            if let Some(backdrop) = &self.backdrop {
+                backdrop.viewport.set_destination(size.0, size.1);
+                // Hyprland applies a viewport's size only together with a buffer.
+                backdrop.surface.attach(Some(&backdrop.buffer), 0, 0);
+                backdrop.surface.damage_buffer(0, 0, 1, 1);
+                backdrop.surface.commit();
+            }
+            // The app's commit is cached until the window's, which carries the matching hole.
+            self.surface.resized(size.0, size.1);
             self.size = size;
         }
         if position != self.position {
             self.subsurface.set_position(position.0, position.1);
+            if let Some(backdrop) = &self.backdrop {
+                backdrop.subsurface.set_position(position.0, position.1);
+            }
             self.position = position;
         }
     }
@@ -225,7 +270,12 @@ impl Layer {
 /// Unmaps `layer`'s surface: destroying the subsurface takes its role away, so another window may
 /// take it.
 fn remove(layer: &Layer) {
-    layer.viewport.destroy();
+    if let Some(backdrop) = &layer.backdrop {
+        backdrop.viewport.destroy();
+        backdrop.subsurface.destroy();
+        backdrop.surface.destroy();
+        backdrop.buffer.destroy();
+    }
     layer.subsurface.destroy();
     unclaim(layer.surface.as_ptr() as usize);
 }
@@ -236,7 +286,10 @@ impl Drop for SurfaceLayers {
             remove(layer);
         }
         self.subcompositor.destroy();
-        self.viewporter.destroy();
+        if let Some(painter) = &self.painter {
+            painter.viewporter.destroy();
+            painter.pixels.destroy();
+        }
         self.queue.flush().ok();
     }
 }
