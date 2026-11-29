@@ -405,6 +405,8 @@ impl Importer {
 pub struct WaylandSurface {
     surface: std::ptr::NonNull<std::ffi::c_void>,
     _keep: Arc<dyn std::any::Any + Send + Sync>,
+    resized: Option<Arc<dyn Fn(i32, i32) + Send + Sync>>,
+    backdrop: Option<Arc<dyn Fn() -> Option<rune_core::Color> + Send + Sync>>,
 }
 
 // SAFETY: a `wl_surface` proxy may be used from any thread (libwayland locks the display), and
@@ -421,7 +423,39 @@ impl WaylandSurface {
     /// surface, and stays live for as long as `keep` does.
     #[allow(unsafe_code)]
     pub unsafe fn new(surface: std::ptr::NonNull<std::ffi::c_void>, keep: Arc<dyn std::any::Any + Send + Sync>) -> Self {
-        Self { surface, _keep: keep }
+        Self { surface, _keep: keep, resized: None, backdrop: None }
+    }
+
+    /// Calls `f` with the surface's place size, in the window's logical pixels, when the place
+    /// changes and again once it settles. `f` sizes the surface to fit, through a `wp_viewport`
+    /// of the app's, and commits it; the surface is synchronized with the window then, so the
+    /// window's next commit applies the size together with the place's position and hole. Some
+    /// compositors (Hyprland) apply a viewport's size only together with a buffer, so `f`
+    /// attaches its newest buffer again before committing.
+    pub fn on_resize(mut self, f: impl Fn(i32, i32) + Send + Sync + 'static) -> Self {
+        self.resized = Some(Arc::new(f));
+        self
+    }
+
+    /// Fills the window under its app surfaces with the colour `f` gives, asked each frame the
+    /// window draws. It shows wherever the window's hole for the surface shows past the surface:
+    /// where the app's buffer leaves the place uncovered, or while a compositor animating the
+    /// window's size (Hyprland) shrinks the surface but not the hole. None leaves the window
+    /// see-through there, for a window whose own pixels are; a translucent colour would darken
+    /// what they show.
+    pub fn backdrop(mut self, f: impl Fn() -> Option<rune_core::Color> + Send + Sync + 'static) -> Self {
+        self.backdrop = Some(Arc::new(f));
+        self
+    }
+
+    /// The `backdrop` colour now.
+    pub fn backdrop_color(&self) -> Option<rune_core::Color> {
+        self.backdrop.as_ref().and_then(|f| f())
+    }
+
+    /// Runs the `on_resize` hook for a place `width` by `height`. False without one.
+    pub fn resized(&self, width: i32, height: i32) -> bool {
+        self.resized.as_ref().map(|f| f(width, height)).is_some()
     }
 
     /// The `wl_surface` proxy.

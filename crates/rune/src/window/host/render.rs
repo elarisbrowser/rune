@@ -253,7 +253,7 @@ pub(super) fn prepare_window_render(
     let images_changed = host.app.rt().images.pages.iter().any(|p| p.dirty.is_some());
     {
         let rt = host.app.rt_mut();
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         let mut layers_again = false;
         prepare_gpu_resources_with(renderer, gpu, rt, size, true, |renderer, rt| {
             // Playing clips on their own layer (`video_layer`): the surfaces this frame punches out.
@@ -282,7 +282,8 @@ pub(super) fn prepare_window_render(
                 if wanted && l.native.layers.is_none() {
                     l.native.layers = crate::platform::wayland_layers::SurfaceLayers::new(&l.window);
                 }
-                let shown = l.native.layers.as_mut().map_or_else(Vec::new, |layers| layers.sync(&rt.surfaces, f64::from(rt.window_scale())));
+                let shown = l.native.layers.as_mut().map_or_else(Vec::new, |layers| layers.sync(&rt.surfaces, f64::from(rt.window_scale()), size));
+                layers_again = l.native.layers.as_ref().is_some_and(|layers| layers.settling());
                 let see_through = l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
                 let ready = !shown.is_empty() && see_through && renderer.surface_punch_ready();
                 renderer.set_punched_surfaces(if ready { shown } else { Vec::new() });
@@ -290,9 +291,9 @@ pub(super) fn prepare_window_render(
             #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
             let _ = (renderer, rt);
         });
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         { info.animating |= layers_again; }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         let _ = info;
         // The paint the instances come from, and on a loop-only frame the only ones it changed.
         renderer.next_instances(rt.paint_count(), looped.cloned());
