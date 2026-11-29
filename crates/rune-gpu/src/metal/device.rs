@@ -15,11 +15,11 @@ use objc2_metal::{MTLCommandQueue, MTLDevice, MTLLanguageVersion, MTLLibrary, MT
 use parking_lot::Mutex;
 use wgpu::custom::*;
 
-use super::encode::{Inert, MetalEncoder, Zeros, zero_texture};
+use super::encode::{Inert, MetalEncoder, Zeros, zero_shared_texture, zero_texture};
 use super::layout::{BindGroup, BindGroupLayout, PipelineLayout};
 use super::resource::{Live, MetalBuffer, MetalSampler, MetalTexture};
 use super::shader::ShaderModule;
-use super::submit::{MetalQueue, State};
+use super::submit::{Callback, MetalQueue, State};
 use super::{Obj, info, send_sync};
 
 /// The device, its one queue, the event every command buffer signals on completion, and the
@@ -33,9 +33,10 @@ pub(crate) struct Shared {
     pub(super) state: Mutex<State>,
     /// Buffers alive, for `Device::get_internal_counters`.
     pub(super) buffers: Arc<AtomicIsize>,
-    /// Bind groups and textures alive, likewise.
+    /// Bind groups, textures, and render pipelines alive, likewise.
     bind_groups: Arc<AtomicIsize>,
     textures: Arc<AtomicIsize>,
+    pub(super) render_pipelines: Arc<AtomicIsize>,
     /// Encoders that made a command buffer not yet submitted or dropped. While none has, every
     /// recorded command that reads a buffer's storage was submitted.
     pub(super) recording: AtomicUsize,
@@ -45,34 +46,90 @@ pub(crate) struct Shared {
     pub(super) builtin: OnceLock<Option<Obj<dyn MTLLibrary>>>,
     /// Whether the GPU stopped running this queue's work, and who hears it.
     pub(super) lost: Mutex<Lost>,
+    /// Held while one thread runs the callbacks retired work owes, so they run in order: a
+    /// loss's before the work-done callbacks of what failed (`submit::Shared::retire`).
+    pub(super) dispatch: Mutex<()>,
+    /// Active `Device::push_error_scope` stack for capturing shader and pipeline errors.
+    pub(super) scopes: Mutex<ErrorScopes>,
 }
 send_sync!(Shared);
 
-/// The device's loss (`Device::set_device_lost_callback`). Metal reports one only through a
-/// command buffer's error (`submit::kills_queue`).
+/// Active wgpu error scopes pushed on this device, innermost at the back, scoped per thread
+/// (matching `wgpu-core`'s thread-local error scope stacks so background pipeline compilation
+/// cannot collide with UI-thread scopes).
 #[derive(Default)]
+pub(super) struct ErrorScopes {
+    next: u32,
+    stack: Vec<(u32, std::thread::ThreadId, wgpu::ErrorFilter, Option<wgpu::Error>)>,
+}
+
+impl std::fmt::Debug for ErrorScopes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ErrorScopes").field("depth", &self.stack.len()).finish()
+    }
+}
+
+/// The device's loss (`Device::set_device_lost_callback`), reported either through a failed
+/// command buffer (`submit::failed`) or an explicit `Device::destroy`.
 pub(super) struct Lost {
+    pub(super) reason: wgpu::DeviceLostReason,
     pub(super) message: Option<String>,
     pub(super) callback: Option<BoxDeviceLostCallback>,
 }
 
+impl Default for Lost {
+    fn default() -> Self {
+        Self { reason: wgpu::DeviceLostReason::Unknown, message: None, callback: None }
+    }
+}
+
 impl std::fmt::Debug for Lost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Lost").field("message", &self.message).finish_non_exhaustive()
+        f.debug_struct("Lost").field("reason", &self.reason).field("message", &self.message).finish_non_exhaustive()
     }
 }
 
 impl Shared {
-    /// The GPU won't run the queue's work any more: the device is lost, and its callback hears
-    /// it once.
-    pub(super) fn lose(&self, message: String) {
-        let callback = {
+    /// Records an error of `filter` into the current thread's innermost matching error scope,
+    /// returning `true` when a scope captured it and `false` when no matching scope is active.
+    pub(super) fn capture_error(&self, filter: wgpu::ErrorFilter, message: String) -> bool {
+        let tid = std::thread::current().id();
+        let mut scopes = self.scopes.lock();
+        let Some((_, _, _, slot)) = scopes.stack.iter_mut().rev().find(|(_, thread, kind, _)| *thread == tid && *kind == filter) else {
+            return false;
+        };
+        if slot.is_none() {
+            let source = Box::new(std::io::Error::other(message.clone()));
+            *slot = Some(match filter {
+                wgpu::ErrorFilter::Validation => wgpu::Error::Validation { source, description: message },
+                wgpu::ErrorFilter::OutOfMemory => wgpu::Error::OutOfMemory { source },
+                wgpu::ErrorFilter::Internal => wgpu::Error::Internal { source, description: message },
+            });
+        }
+        true
+    }
+
+    /// Marks the device lost once with `(reason, message)`, enqueues its device-lost callback
+    /// ahead of pending work-done and map callbacks, and dispatches them in order.
+    pub(super) fn mark_lost(&self, reason: wgpu::DeviceLostReason, message: String) {
+        {
+            let mut st = self.state.lock();
             let mut lost = self.lost.lock();
             if lost.message.is_some() { return }
+            lost.reason = reason;
             lost.message = Some(message.clone());
-            lost.callback.take()
-        };
-        if let Some(f) = callback { f(wgpu::DeviceLostReason::Unknown, message) }
+            if let Some(f) = lost.callback.take() {
+                st.callbacks.push_front((0, Callback::Lost(f, reason, message)));
+            }
+        }
+        self.dispatch();
+    }
+
+    /// The device is lost, and its callback hears it once (a command buffer's failure does it
+    /// under the state lock: `submit::Shared::pop_completed`).
+    #[cfg(test)]
+    pub(super) fn lose(&self, message: String) {
+        self.mark_lost(wgpu::DeviceLostReason::Unknown, message);
     }
 }
 
@@ -83,9 +140,16 @@ pub(crate) struct MetalDevice {
     limits: wgpu::Limits,
 }
 
-pub(super) fn new(device: Obj<dyn MTLDevice>, desc: &wgpu::DeviceDescriptor<'_>) -> (MetalDevice, MetalQueue) {
-    let queue = device.newCommandQueue().expect("a Metal command queue");
-    let event = device.newSharedEvent().expect("a Metal shared event");
+pub(super) fn new(
+    device: Obj<dyn MTLDevice>,
+    desc: &wgpu::DeviceDescriptor<'_>,
+) -> Result<(MetalDevice, MetalQueue), wgpu::RequestDeviceError> {
+    let queue = device.newCommandQueue().ok_or_else(|| {
+        wgpu::RequestDeviceError::from_message("Metal device could not create a command queue".into())
+    })?;
+    let event = device.newSharedEvent().ok_or_else(|| {
+        wgpu::RequestDeviceError::from_message("Metal device does not support MTLSharedEvent".into())
+    })?;
     #[cfg(debug_assertions)]
     {
         queue.setLabel(Some(&NSString::from_str("rune metal queue")));
@@ -99,14 +163,17 @@ pub(super) fn new(device: Obj<dyn MTLDevice>, desc: &wgpu::DeviceDescriptor<'_>)
         buffers: Arc::default(),
         bind_groups: Arc::default(),
         textures: Arc::default(),
+        render_pipelines: Arc::default(),
         recording: AtomicUsize::new(0),
         zeros: OnceLock::new(),
         builtin: OnceLock::new(),
         lost: Mutex::new(Lost::default()),
+        dispatch: Mutex::new(()),
+        scopes: Mutex::new(ErrorScopes::default()),
         device,
     });
     let device = MetalDevice { shared: shared.clone(), features: desc.required_features, limits: desc.required_limits.clone() };
-    (device, MetalQueue(shared))
+    Ok((device, MetalQueue(shared)))
 }
 
 /// wgpu-hal's choice of MSL version for this macOS or iOS. Their numbers meet at 26; before, iOS
@@ -133,7 +200,7 @@ impl DeviceInterface for MetalDevice {
     fn limits(&self) -> wgpu::Limits { self.limits.clone() }
     fn adapter_info(&self) -> wgpu::AdapterInfo { info(&self.shared.device) }
     fn create_shader_module(&self, desc: wgpu::ShaderModuleDescriptor<'_>, checks: wgpu::ShaderRuntimeChecks) -> DispatchShaderModule {
-        DispatchShaderModule::custom(ShaderModule::new(desc, checks))
+        DispatchShaderModule::custom(ShaderModule::new(&self.shared, desc, checks))
     }
     unsafe fn create_shader_module_passthrough(&self, desc: &wgpu::ShaderModuleDescriptorPassthrough<'_>) -> DispatchShaderModule {
         DispatchShaderModule::custom(ShaderModule::passthrough(&self.shared, desc))
@@ -156,13 +223,26 @@ impl DeviceInterface for MetalDevice {
     }
     unsafe fn create_pipeline_cache(&self, _: &wgpu::PipelineCacheDescriptor<'_>) -> DispatchPipelineCache { DispatchPipelineCache::custom(Inert) }
     fn create_buffer(&self, desc: &wgpu::BufferDescriptor<'_>) -> DispatchBuffer {
-        DispatchBuffer::custom(MetalBuffer::new(&self.shared, desc.size, desc.label))
+        DispatchBuffer::custom(MetalBuffer::new(&self.shared, desc.size, desc.usage, desc.label))
     }
     fn create_texture(&self, desc: &wgpu::TextureDescriptor<'_>) -> DispatchTexture {
-        let texture = MetalTexture::new(&self.shared.device, desc, Live::new(&self.shared.textures));
+        let texture = MetalTexture::new(&self.shared, desc, Live::new(&self.shared.textures));
         let raw = texture.raw.clone();
-        let zeros = self.shared.zeros.get_or_init(|| Zeros::new(&self.shared));
-        self.shared.upload(|blit| zero_texture(blit, zeros, &raw), [raw.clone() as _]);
+        if raw.is_shared() {
+            zero_shared_texture(&raw);
+        } else if raw.is_lazy() {
+            // Single-aspect 2D Private RENDER_ATTACHMENT textures clear lazily via render passes.
+        } else if raw.format.is_combined_depth_stencil_format()
+            && desc.usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+        {
+            let subs = (0..raw.layers).flat_map(|layer| {
+                (0..raw.mips).map(move |mip| crate::lazy_init::Subresource { mip, layer })
+            });
+            self.shared.clear_subresources(&raw, subs);
+        } else if raw.sample_count == 1 {
+            let zeros = self.shared.zeros.get_or_init(|| Zeros::new(&self.shared));
+            self.shared.upload(|blit| zero_texture(blit, zeros, &raw), [raw.clone() as _], None);
+        }
         DispatchTexture::custom(texture)
     }
     fn create_external_texture(&self, _: &wgpu::ExternalTextureDescriptor<'_>, _: &[&wgpu::TextureView]) -> DispatchExternalTexture {
@@ -188,16 +268,28 @@ impl DeviceInterface for MetalDevice {
         let mut lost = self.shared.lost.lock();
         match lost.message.clone() {
             Some(message) => {
+                let reason = lost.reason;
                 drop(lost);
-                callback(wgpu::DeviceLostReason::Unknown, message);
+                callback(reason, message);
             }
             None => lost.callback = Some(callback),
         }
     }
     fn on_uncaptured_error(&self, _: Arc<dyn wgpu::UncapturedErrorHandler>) {}
-    // The backend validates nothing, so a scope never catches an error.
-    fn push_error_scope(&self, _: wgpu::ErrorFilter) -> u32 { 0 }
-    fn pop_error_scope(&self, _: u32) -> Pin<Box<dyn PopErrorScopeFuture>> { Box::pin(ready(None)) }
+    fn push_error_scope(&self, filter: wgpu::ErrorFilter) -> u32 {
+        let mut scopes = self.shared.scopes.lock();
+        scopes.next = scopes.next.wrapping_add(1);
+        let id = scopes.next;
+        scopes.stack.push((id, std::thread::current().id(), filter, None));
+        id
+    }
+    fn pop_error_scope(&self, index: u32) -> Pin<Box<dyn PopErrorScopeFuture>> {
+        let error = {
+            let mut scopes = self.shared.scopes.lock();
+            scopes.stack.iter().rposition(|(id, _, _, _)| *id == index).and_then(|pos| scopes.stack.remove(pos).3)
+        };
+        Box::pin(ready(error))
+    }
     unsafe fn start_graphics_debugger_capture(&self) {}
     unsafe fn stop_graphics_debugger_capture(&self) {}
     fn poll(&self, poll: wgpu::wgt::PollType<u64>) -> Result<wgpu::PollStatus, wgpu::PollError> { self.shared.poll(poll) }
@@ -206,8 +298,11 @@ impl DeviceInterface for MetalDevice {
         counters.hal.buffers.set(self.shared.buffers.load(Ordering::Relaxed));
         counters.hal.bind_groups.set(self.shared.bind_groups.load(Ordering::Relaxed));
         counters.hal.textures.set(self.shared.textures.load(Ordering::Relaxed));
+        counters.hal.render_pipelines.set(self.shared.render_pipelines.load(Ordering::Relaxed));
         counters
     }
     fn generate_allocator_report(&self) -> Option<wgpu::AllocatorReport> { None }
-    fn destroy(&self) {}
+    fn destroy(&self) {
+        self.shared.mark_lost(wgpu::DeviceLostReason::Destroyed, "Device was destroyed.".to_owned());
+    }
 }

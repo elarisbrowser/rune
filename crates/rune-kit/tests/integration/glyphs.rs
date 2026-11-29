@@ -7,7 +7,7 @@ use rune::Icon;
 use rune::text::icon_coverage;
 use rune_kit::glyphs;
 
-const ALL: [&Icon; 28] = [
+const ALL: [&Icon; 31] = [
     &glyphs::CHECK,
     &glyphs::CHECK_SMALL,
     &glyphs::CHEVRON_DOWN,
@@ -30,12 +30,15 @@ const ALL: [&Icon; 28] = [
     &glyphs::FILE_TEXT,
     &glyphs::FILE_IMAGE,
     &glyphs::MIC,
+    &glyphs::EYEDROPPER,
     &glyphs::KEYBOARD,
     &glyphs::CURSOR_TEXT,
     &glyphs::ARROW_RIGHT,
     &glyphs::SPARKLE,
     &glyphs::STAR,
     &glyphs::STAR_FILLED,
+    &glyphs::MINUS,
+    &glyphs::PLUS,
 ];
 
 /// Glyph sizes in points (a password manager's 16–20 pt plus a large one) at 1× and 2×.
@@ -198,7 +201,7 @@ fn write_sheet(path: &std::path::Path, rows: &[Row]) {
 
 #[test]
 fn extra_glyphs_rasterize_with_ink() {
-    for icon in [&glyphs::MIC, &glyphs::KEYBOARD, &glyphs::CURSOR_TEXT, &glyphs::ARROW_RIGHT, &glyphs::SPARKLE] {
+    for icon in [&glyphs::MIC, &glyphs::EYEDROPPER, &glyphs::KEYBOARD, &glyphs::CURSOR_TEXT, &glyphs::ARROW_RIGHT, &glyphs::SPARKLE] {
         let ink: u32 = icon_coverage(icon, 32).iter().map(|&a| a as u32).sum();
         assert!(ink > 2000, "{} has no ink", icon.name);
     }

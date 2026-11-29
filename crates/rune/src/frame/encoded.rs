@@ -15,6 +15,7 @@ pub(crate) type OnFrameDrawn<S> = Box<dyn FnMut(&crate::Runtime<S>)>;
 #[derive(Clone, Debug)]
 pub struct FrameEncoded {
     at: Instant,
+    present_returned: Option<Instant>,
     outcome: FrameOutcome,
     window: Option<Rc<str>>,
     seq: u64,
@@ -23,6 +24,7 @@ pub struct FrameEncoded {
     refresh_hz: Option<f64>,
     update_ms: Option<f64>,
     encode_ms: Option<f64>,
+    urgent_admitted: bool,
 }
 
 /// What a frame came to.
@@ -77,6 +79,21 @@ impl FrameEncoded {
     /// submitted (`at`): uploads, the renderer's prepare and draw, or a compositor's `render`.
     /// CPU wall time; not GPU time, and not the wait to present. `None` otherwise.
     pub fn encode_ms(&self) -> Option<f64> { self.encode_ms }
+
+    /// For `Drawn` on a live window, when the CPU present call returned (right after
+    /// `wgpu::Queue::present` or CPU surface present completed, before post-present bookkeeping).
+    /// `>= at()`, and distinct from actual display scanout time (see
+    /// [`FramePresented::presented_at`](crate::FramePresented::presented_at)). `None` for
+    /// `Unchanged`, `Skipped`, and offscreen/headless frames without a window present.
+    pub fn present_returned(&self) -> Option<Instant> { self.present_returned }
+
+    /// Whether this `Drawn` frame passed macOS display-link pacing via a one-shot urgent
+    /// admission ([`AppHandle::wake_urgent`](crate::AppHandle::wake_urgent),
+    /// [`AppHandle::update_urgent`](crate::AppHandle::update_urgent), or
+    /// [`Tx::request_urgent_frame`](crate::Tx::request_urgent_frame)), bypassing `Wait` once
+    /// by advancing the link's target to now. `false` for normal paced or rested frames,
+    /// `Unchanged`/`Skipped` frames, and platforms without display-link pacing.
+    pub fn urgent_admitted(&self) -> bool { self.urgent_admitted }
 }
 
 /// A window's hook and the count it numbers reports with. Without a hook every call is one
@@ -85,7 +102,7 @@ impl FrameEncoded {
 pub(crate) struct FrameReports(Option<Reporter>);
 
 struct Reporter {
-    hook: OnFrameEncoded,
+    hook: Option<OnFrameEncoded>,
     window: Option<Rc<str>>,
     seq: u64,
     refresh_hz: Option<f64>,
@@ -93,14 +110,29 @@ struct Reporter {
 
 impl FrameReports {
     pub(crate) fn new(hook: Option<OnFrameEncoded>, window: Option<&str>) -> Self {
-        Self(hook.map(|hook| Reporter { hook, window: window.map(Rc::from), seq: 0, refresh_hz: None }))
+        Self::with_presented_seq(hook, false, window)
     }
 
-    /// The time to report a `Drawn` frame at, taken only when there's a hook.
-    pub(crate) fn stamp(&self) -> Option<Instant> { self.0.as_ref().map(|_| crate::time::now()) }
+    /// Creates frame reporting, also numbering frames when `track_seq` is true (for
+    /// `App::on_frame_presented`) without stamping encode times or reading refresh rates when no
+    /// `on_frame_encoded` hook is registered.
+    pub(crate) fn with_presented_seq(hook: Option<OnFrameEncoded>, track_seq: bool, window: Option<&str>) -> Self {
+        let active = hook.is_some() || track_seq;
+        Self(active.then(|| Reporter { hook, window: window.map(Rc::from), seq: 0, refresh_hz: None }))
+    }
 
-    /// Whether anyone reads the reports, so a host asks for what only they need.
-    pub(crate) fn wanted(&self) -> bool { self.0.is_some() }
+    /// The time to report a `Drawn` frame at, taken only when there's an `on_frame_encoded` hook.
+    pub(crate) fn stamp(&self) -> Option<Instant> {
+        self.0.as_ref().filter(|r| r.hook.is_some()).map(|_| crate::time::now())
+    }
+
+    /// Whether `on_frame_encoded` reads the reports, so a host asks for what only it needs.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn wanted(&self) -> bool { self.0.as_ref().is_some_and(|r| r.hook.is_some()) }
+
+    /// The sequence number the next reported frame will carry, when sequence tracking is active
+    /// (`on_frame_encoded`, `on_frame_presented`, or `on_frame_stage`).
+    pub(crate) fn next_seq(&self) -> Option<u64> { self.0.as_ref().map(|r| r.seq) }
 
     /// The display refresh the next reports carry, until it changes.
     pub(crate) fn set_refresh(&mut self, hz: Option<f64>) {
@@ -108,27 +140,83 @@ impl FrameReports {
     }
 
     /// A frame encoded at `at` (from `stamp`), which started at `started` and spent `update_ms`
-    /// of that building.
-    pub(crate) fn drawn(&mut self, at: Option<Instant>, presents_at: Option<Instant>, started: Instant, update_ms: f64) {
-        let Some(at) = at else { return };
-        let encode_ms = (at.saturating_duration_since(started).as_secs_f64() * 1000.0 - update_ms).max(0.0);
-        self.report(FrameOutcome::Drawn, at, presents_at, Some((started, update_ms, encode_ms)));
+    /// of that building. Returns this frame's `seq` when either `on_frame_encoded` or
+    /// `on_frame_presented` tracks it.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn drawn(&mut self, at: Option<Instant>, presents_at: Option<Instant>, started: Instant, update_ms: f64) -> Option<u64> {
+        self.drawn_with_present(at, None, presents_at, started, update_ms, false)
     }
 
+    /// Like [`Self::drawn`], also recording when the live window's CPU present call returned
+    /// and whether one-shot urgent admission bypassed macOS display-link `Wait`.
+    pub(crate) fn drawn_with_present(
+        &mut self,
+        at: Option<Instant>,
+        present_returned: Option<Instant>,
+        presents_at: Option<Instant>,
+        started: Instant,
+        update_ms: f64,
+        urgent_admitted: bool,
+    ) -> Option<u64> {
+        let r = self.0.as_mut()?;
+        let seq = r.seq;
+        if r.hook.is_some() {
+            let at = at?;
+            let encode_ms = (at.saturating_duration_since(started).as_secs_f64() * 1000.0 - update_ms).max(0.0);
+            self.report(FrameOutcome::Drawn, at, present_returned, presents_at, Some((started, update_ms, encode_ms)), urgent_admitted);
+        } else {
+            r.seq += 1;
+        }
+        Some(seq)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn unchanged(&mut self, presents_at: Option<Instant>) {
-        if self.0.is_some() { self.report(FrameOutcome::Unchanged, crate::time::now(), presents_at, None); }
+        let Some(r) = self.0.as_mut() else { return };
+        if r.hook.is_some() {
+            self.report(FrameOutcome::Unchanged, crate::time::now(), None, presents_at, None, false);
+        } else {
+            r.seq += 1;
+        }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn skipped(&mut self) {
-        if self.0.is_some() { self.report(FrameOutcome::Skipped, crate::time::now(), None, None); }
+        let Some(r) = self.0.as_mut() else { return };
+        if r.hook.is_some() {
+            self.report(FrameOutcome::Skipped, crate::time::now(), None, None, None, false);
+        } else {
+            r.seq += 1;
+        }
     }
 
-    fn report(&mut self, outcome: FrameOutcome, at: Instant, presents_at: Option<Instant>, work: Option<(Instant, f64, f64)>) {
+    fn report(
+        &mut self,
+        outcome: FrameOutcome,
+        at: Instant,
+        present_returned: Option<Instant>,
+        presents_at: Option<Instant>,
+        work: Option<(Instant, f64, f64)>,
+        urgent_admitted: bool,
+    ) {
         let Some(r) = &mut self.0 else { return };
+        let Some(hook) = r.hook.as_mut() else { return };
         let (started, update_ms, encode_ms) = (work.map(|w| w.0), work.map(|w| w.1), work.map(|w| w.2));
-        let frame = FrameEncoded { at, outcome, window: r.window.clone(), seq: r.seq, presents_at, started, refresh_hz: r.refresh_hz, update_ms, encode_ms };
+        let frame = FrameEncoded {
+            at,
+            present_returned,
+            outcome,
+            window: r.window.clone(),
+            seq: r.seq,
+            presents_at,
+            started,
+            refresh_hz: r.refresh_hz,
+            update_ms,
+            encode_ms,
+            urgent_admitted,
+        };
         r.seq += 1;
-        (r.hook)(&frame);
+        hook(&frame);
     }
 }
 

@@ -1,10 +1,12 @@
 //! The words Rune itself puts on screen: a text field's menu (Cut, Copy, Paste, Select All and
-//! the spelling items), selectable text's Copy, and on macOS the menu bar's standard items and
-//! menus. They are English until the app names them in its own language with [`set_labels`],
-//! and [`set_locale`] says which language that is.
+//! the spelling items), selectable text's Copy, the Windows custom-titlebar caption buttons
+//! (Minimize, Maximize, Restore, Close), and on macOS the menu bar's standard items and menus.
+//! They are English until the app names them in its own language with [`set_labels`], and
+//! [`set_locale`] says which language that is.
 //!
 //! Rune asks each time it shows one, so after the app's language changes the next menu opened
-//! speaks it. The macOS menu bar takes the new names at the next [`AppHandle::set_menu`].
+//! speaks it and the Windows caption buttons take the new names on the next view commit. The
+//! macOS menu bar takes the new names at the next [`AppHandle::set_menu`].
 //!
 //! [`AppHandle::set_menu`]: crate::AppHandle::set_menu
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,10 +37,35 @@ pub enum Label<'a> {
     /// A top-level menu of the macOS menu bar, by the name its items give (`MenuItem::menu`):
     /// Rune's own "Edit" and "Window", or one of the app's.
     Menu(&'a str),
-    /// The Window menu's items.
+    /// The Window menu's Minimize item (macOS) and the Windows custom-titlebar minimize button.
     Minimize,
+    /// The Windows custom-titlebar caption button that maximizes a restored window
+    /// (English: `"Maximize"`).
+    ///
+    /// ```
+    /// rune::set_labels(|label| match label {
+    ///     rune::Label::Maximize => Some("Maximieren".into()),
+    ///     _ => None,
+    /// });
+    /// assert_eq!(rune::labels::label(rune::Label::Maximize), "Maximieren");
+    /// ```
+    Maximize,
+    /// The Windows custom-titlebar caption button that restores a maximized window
+    /// (English: `"Restore"`).
+    ///
+    /// ```
+    /// rune::set_labels(|label| match label {
+    ///     rune::Label::Restore => Some("Wiederherstellen".into()),
+    ///     _ => None,
+    /// });
+    /// assert_eq!(rune::labels::label(rune::Label::Restore), "Wiederherstellen");
+    /// ```
+    Restore,
+    /// The Window menu's Zoom item (macOS).
     Zoom,
+    /// The Window menu's Close item (macOS) and the Windows custom-titlebar close button.
     Close,
+    /// The Window menu's Bring All to Front item (macOS).
     BringAllToFront,
     /// The Edit menu's system items (macOS).
     StartDictation,
@@ -52,6 +79,89 @@ pub enum Label<'a> {
     Quit(&'a str),
     /// A Markdown block's marker before `n` lines nested past the container bound.
     MoreNestedLines(usize),
+    /// A link's default context-menu item that activates the link (English: `"Open Link"`).
+    ///
+    /// ```
+    /// rune::set_labels(|label| match label {
+    ///     rune::Label::OpenLink => Some("Link öffnen".into()),
+    ///     _ => None,
+    /// });
+    /// assert_eq!(rune::labels::label(rune::Label::OpenLink), "Link öffnen");
+    /// ```
+    OpenLink,
+    /// A link's default context-menu item that copies its address (English: `"Copy Link"`).
+    ///
+    /// ```
+    /// rune::set_labels(|label| match label {
+    ///     rune::Label::CopyLink => Some("Link kopieren".into()),
+    ///     _ => None,
+    /// });
+    /// assert_eq!(rune::labels::label(rune::Label::CopyLink), "Link kopieren");
+    /// ```
+    CopyLink,
+    /// An opted-in image's context-menu item that saves its original source bytes or file
+    /// (English: `"Save Image As…"`).
+    ///
+    /// ```
+    /// rune::set_labels(|label| match label {
+    ///     rune::Label::SaveImageAs => Some("Bild speichern unter…".into()),
+    ///     _ => None,
+    /// });
+    /// assert_eq!(rune::labels::label(rune::Label::SaveImageAs), "Bild speichern unter…");
+    /// ```
+    SaveImageAs,
+    /// An opted-in image's context-menu item that copies the image to the clipboard
+    /// (English: `"Copy Image"`).
+    ///
+    /// ```
+    /// rune::set_labels(|label| match label {
+    ///     rune::Label::CopyImage => Some("Bild kopieren".into()),
+    ///     _ => None,
+    /// });
+    /// assert_eq!(rune::labels::label(rune::Label::CopyImage), "Bild kopieren");
+    /// ```
+    CopyImage,
+    /// An opted-in image's context-menu item that copies its URL (English: `"Copy Image Address"`).
+    ///
+    /// ```
+    /// rune::set_labels(|label| match label {
+    ///     rune::Label::CopyImageAddress => Some("Bildadresse kopieren".into()),
+    ///     _ => None,
+    /// });
+    /// assert_eq!(rune::labels::label(rune::Label::CopyImageAddress), "Bildadresse kopieren");
+    /// ```
+    CopyImageAddress,
+    /// A keycap word longer than one character (`"Ctrl"`, `"Shift"`, `"Page Up"`, `"Space"`,
+    /// `"F5"`) returned by [`Shortcut::keycaps`](crate::Shortcut::keycaps),
+    /// [`Shortcut::menu_keycaps`](crate::Shortcut::menu_keycaps), and
+    /// [`modifier_keycaps`](crate::modifier_keycaps). Single characters and macOS glyphs stay
+    /// untouched so native key equivalents never pick up a translated word.
+    Key(&'a str),
+    /// A text field's clear button (English: `"Clear"`).
+    Clear,
+    /// A tab strip's close button (English: `"Close tab"`).
+    CloseTab,
+    /// A busy / in-progress status in a tab strip or sidebar row (English: `"Working"`).
+    Working,
+    /// A needs-attention status in a tab strip or sidebar row (English: `"Needs attention"`).
+    NeedsAttention,
+    /// An unread status in a tab strip or sidebar row (English: `"Unread"`).
+    Unread,
+    /// A failed status in a tab strip (English: `"Failed"`).
+    Failed,
+    /// An indeterminate spinner or loader (English: `"Loading"`).
+    Loading,
+    /// A search field's placeholder or accessible name, optionally naming what it searches
+    /// (English: `"Search"` for `None`, `"Search {name}"` for `Some(name)`).
+    Search(Option<&'a str>),
+    /// A zoom-in control (English: `"Zoom in"`).
+    ZoomIn,
+    /// A zoom-out control (English: `"Zoom out"`).
+    ZoomOut,
+    /// A zoom-to-fit control (English: `"Zoom to fit"`).
+    ZoomToFit,
+    /// A drawn pop-up or context menu's accessible name (English: `"Context menu"`).
+    ContextMenu,
 }
 
 type Namer = Arc<dyn Fn(Label<'_>) -> Option<String> + Send + Sync>;
@@ -106,7 +216,7 @@ pub(crate) fn locale() -> Option<String> {
     LOCALE.read().ok().and_then(|locale| locale.clone())
 }
 
-fn english(label: Label<'_>) -> String {
+pub(crate) fn english(label: Label<'_>) -> String {
     match label {
         Label::Cut => "Cut".into(),
         Label::Copy => "Copy".into(),
@@ -122,6 +232,8 @@ fn english(label: Label<'_>) -> String {
         Label::Language(tag) => tag.into(),
         Label::Menu(name) => name.into(),
         Label::Minimize => "Minimize".into(),
+        Label::Maximize => "Maximize".into(),
+        Label::Restore => "Restore".into(),
         Label::Zoom => "Zoom".into(),
         Label::Close => "Close".into(),
         Label::BringAllToFront => "Bring All to Front".into(),
@@ -135,5 +247,48 @@ fn english(label: Label<'_>) -> String {
         Label::Quit(app) => format!("Quit {app}"),
         Label::MoreNestedLines(1) => "1 more nested line".into(),
         Label::MoreNestedLines(n) => format!("{n} more nested lines"),
+        Label::OpenLink => "Open Link".into(),
+        Label::CopyLink => "Copy Link".into(),
+        Label::SaveImageAs => "Save Image As…".into(),
+        Label::CopyImage => "Copy Image".into(),
+        Label::CopyImageAddress => "Copy Image Address".into(),
+        Label::Key(word) => word.into(),
+        Label::Clear => "Clear".into(),
+        Label::CloseTab => "Close tab".into(),
+        Label::Working => "Working".into(),
+        Label::NeedsAttention => "Needs attention".into(),
+        Label::Unread => "Unread".into(),
+        Label::Failed => "Failed".into(),
+        Label::Loading => "Loading".into(),
+        Label::Search(Some(name)) if !name.is_empty() => format!("Search {name}"),
+        Label::Search(_) => "Search".into(),
+        Label::ZoomIn => "Zoom in".into(),
+        Label::ZoomOut => "Zoom out".into(),
+        Label::ZoomToFit => "Zoom to fit".into(),
+        Label::ContextMenu => "Context menu".into(),
     }
+}
+
+#[cfg(test)]
+pub(crate) struct LabelsGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev: Option<Namer>,
+}
+
+#[cfg(test)]
+impl Drop for LabelsGuard {
+    fn drop(&mut self) {
+        if let Ok(mut namer) = NAMER.write() {
+            *namer = self.prev.take();
+        }
+    }
+}
+
+/// Serializes tests that call [`set_labels`] and restores the previous namer on drop.
+#[cfg(test)]
+pub(crate) fn test_lock() -> LabelsGuard {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = NAMER.read().ok().and_then(|n| n.clone());
+    LabelsGuard { _lock: lock, prev }
 }

@@ -41,9 +41,32 @@ impl OverflowCache {
     }
 }
 
+fn rest_code_caches() {
+    ASCII_METRICS.try_with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut() {
+            c.clear();
+            if c.capacity() > 32 { c.shrink_to(0); }
+        }
+    }).ok();
+    OVERFLOW_CACHE.try_with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut() {
+            c.map.clear();
+            c.order.clear();
+            if c.map.capacity() > 32 { c.map.shrink_to(0); }
+            if c.order.capacity() > 32 { c.order.shrink_to(0); }
+        }
+    }).ok();
+}
+
 thread_local! {
-    static ASCII_METRICS: RefCell<HashMap<u64, AsciiMetrics>> = RefCell::new(HashMap::new());
-    static OVERFLOW_CACHE: RefCell<OverflowCache> = RefCell::new(OverflowCache::default());
+    static ASCII_METRICS: RefCell<HashMap<u64, AsciiMetrics>> = {
+        rune::register_thread_rest_hook(rest_code_caches);
+        RefCell::new(HashMap::new())
+    };
+    static OVERFLOW_CACHE: RefCell<OverflowCache> = {
+        rune::register_thread_rest_hook(rest_code_caches);
+        RefCell::new(OverflowCache::default())
+    };
 }
 
 /// Cached printable-ASCII advances, widest advance, and `fixed_pitch` for `(font, font_epoch)`,
@@ -297,11 +320,17 @@ impl Renderer {
         // (`max_width = None`), so `wrap_anywhere().wrap_greedy()` has zero effect while unwrapped
         // and keeps `shape_key`/`style_key` identical across wrap toggles so already-shaped lines
         // rebreak in place without reshaping.
-        let body = if wrapped || self.scroll_wide { body.wrap_anywhere().wrap_greedy() } else { body };
+        let body = if wrapped || self.scroll_wide {
+            body.wrap_anywhere().wrap_greedy()
+        } else if self.wrap_anywhere {
+            body.wrap_anywhere()
+        } else {
+            body
+        };
         let body = self.with_reveal(body).copy_breaks(2, 2);
         // `.highlights`' `border: 0.5px` takes its device pixel each side, inside which the padding sits.
         // Code reads left to right in any document, as `markdown.css` isolates it.
-        let frame = col().role("code").dir(rune::Direction::Ltr).w_full().radius(6.0).fill(fill).border(0.5, border).border_layout();
+        let frame = col().role("code").dir(rune::Direction::Ltr).w_full().radius(s.code_block_radius).fill(fill).border(0.5, border).border_layout();
         if self.scroll_wide {
             // Keep `frame -> scroll -> pad -> body` in both states so toggling wrap keeps `body`'s
             // `NodeId` (preventing word-reveal replay and selection loss), while leaving the
@@ -340,7 +369,7 @@ impl Renderer {
     pub(in crate::markdown) fn diff(&self, src: &str, map: Option<&SpanMap>) -> El {
         let s = &self.s;
         let all_hl = self.text_highlights_for(src, map);
-        let mut c = col().role("code").dir(rune::Direction::Ltr).w_full().py(s.code_block_pad[1]).radius(6.0).fill(s.code_block_fill).border(0.5, s.code_block_border).border_layout();
+        let mut c = col().role("code").dir(rune::Direction::Ltr).w_full().py(s.code_block_pad[1]).radius(s.code_block_radius).fill(s.code_block_fill).border(0.5, s.code_block_border).border_layout();
         let mut line_start = 0usize;
         let last = src.split('\n').count() - 1;
         for (n, line) in src.split('\n').enumerate() {
@@ -364,11 +393,15 @@ impl Renderer {
                 _ => (None, s.text),
             };
             let shown = if line.is_empty() { " " } else { line };
+            let mut line_text = tabbed(shown, Vec::new(), line_hl, s.code_block).font(s.code_block).color(color).wrap();
+            if self.wrap_anywhere {
+                line_text = line_text.wrap_anywhere();
+            }
             let mut r = row()
                 .key(format!("l{n}"))
                 .w_full()
                 .px(s.code_block_pad[0])
-                .child(self.select(self.with_reveal(tabbed(shown, Vec::new(), line_hl, s.code_block).font(s.code_block).color(color).wrap()).w_full()
+                .child(self.select(self.with_reveal(line_text).w_full()
                     .copy_breaks(if n == 0 { 2 } else { 1 }, if n == last { 2 } else { 1 })));
             if let Some(t) = tint {
                 r = r.fill(t);
@@ -431,7 +464,7 @@ impl Renderer {
             .gap(4.0)
             .px(10.0)
             .py(8.0)
-            .radius(6.0)
+            .radius(s.code_block_radius)
             .fill(s.code_block_fill)
             .border(0.5, s.code_block_border)
             .border_layout()
@@ -472,9 +505,13 @@ impl Renderer {
                 })
                 .collect();
             let is_last = end >= full.len();
+            let mut chunk_text = tabbed(slice, Vec::new(), chunk_hl, s.code_block).font(s.code_block).color(ink).wrap();
+            if self.wrap_anywhere {
+                chunk_text = chunk_text.wrap_anywhere();
+            }
             let node = self
                 .select(
-                    self.with_reveal(tabbed(slice, Vec::new(), chunk_hl, s.code_block).font(s.code_block).color(ink).wrap())
+                    self.with_reveal(chunk_text)
                         .w_full()
                         .copy_prefix(pad.clone())
                         .copy_breaks(if chunk_idx == 0 { 2 } else { 1 }, if is_last { 2 } else { 1 }),

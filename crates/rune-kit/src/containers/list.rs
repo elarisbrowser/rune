@@ -63,7 +63,25 @@ impl List {
         self.search = Some((edit.clone(), placeholder.into()));
         self
     }
-    pub fn on_search_edit<S: 'static>(mut self, f: fn(&mut S) -> &mut TextEdit) -> Self {
+    /// Where the search field's `TextEdit` lives in the app's state; `f` may capture (a panel id).
+    ///
+    /// ```
+    /// # use rune::TextEdit;
+    /// # use rune_kit::{Kit, List};
+    /// # struct Panel { search: TextEdit }
+    /// # struct App { panels: Vec<Panel> }
+    /// # let app = App { panels: vec![Panel { search: TextEdit::new("") }] };
+    /// # let k = Kit::neutral(true);
+    /// let id = 0;
+    /// let _ = List::new()
+    ///     .search(&app.panels[id].search, "Filter")
+    ///     .on_search_edit(move |s: &mut App| &mut s.panels[id].search)
+    ///     .build(&k);
+    /// ```
+    pub fn on_search_edit<S: 'static>(
+        mut self,
+        f: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static,
+    ) -> Self {
         self.edit = Some(Box::new(move |e: El| e.on_edit(f)));
         self
     }
@@ -195,7 +213,7 @@ impl List {
             } else if pressable {
                 r = r.focus_highlight(c.surface_raised_hover);
             } else {
-                r = r.hover(c.surface_raised_hover);
+                r = k.apply_hover_motion(r.hover(c.surface_raised_hover));
             }
             if pressable {
                 r = r.focusable(true).focus_selected(item.selected);
@@ -230,3 +248,7 @@ impl Default for List {
         Self::new()
     }
 }
+
+#[cfg(test)]
+#[path = "list_tests.rs"]
+mod tests;

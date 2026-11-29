@@ -1,7 +1,7 @@
 //! Interaction timing: how long each input took to reach the screen, which page and control it
 //! was, and where the frame's time went, sent to a developer's local OpenTelemetry collector.
 //!
-//! Off unless `RUNE_PERF=1` or `OTEL_EXPORTER_OTLP_ENDPOINT` points at loopback (`gate`). Off,
+//! Off unless `RUNE_PERF=1`, or (in debug builds and release builds with `tooling`) `OTEL_EXPORTER_OTLP_ENDPOINT` points at loopback (`gate`). Off,
 //! a frame checks one cached flag and nothing else runs: no clocks, threads or files.
 //!
 //! On, a frame whose input ran a handler (a press, key, edit, paste, wheel, drag, hover) is timed
@@ -64,6 +64,7 @@ const ROLLUP_EVERY: Duration = Duration::from_secs(60);
 const SLOW_PER_SECOND: u32 = 10;
 
 /// The `update` span's attribute for each [`Phase`].
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const PHASE_NAMES: [&str; PHASES] = ["rune.view_ms", "rune.commit_ms", "rune.layout_ms", "rune.text_ms", "rune.paint_ms", "rune.apply_ms"];
 
 thread_local! {
@@ -78,7 +79,12 @@ pub(crate) fn on() -> bool { gate::on() }
 
 /// Whether a timed frame is underway on this thread, so phases should time themselves.
 #[inline(always)]
-pub(crate) fn active() -> bool { ACTIVE.get() }
+pub(crate) fn active() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    return false;
+    #[cfg(not(target_arch = "wasm32"))]
+    ACTIVE.get()
+}
 
 /// Phase `phase` of the timed frame took `ms`.
 pub(crate) fn add(phase: Phase, ms: f64) {
@@ -116,6 +122,8 @@ pub(crate) struct Note {
 }
 
 /// A slow interaction, as sent.
+// Fields are serialized by tooling::interaction::export on non-wasm32 targets.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct Slow {
     pub route: Arc<str>,
     pub control: Arc<str>,
@@ -140,6 +148,8 @@ pub(crate) struct Slow {
 }
 
 /// A slow frame no input caused, as sent.
+// Fields are serialized by tooling::interaction::export on non-wasm32 targets.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct SlowFrame {
     pub start: Instant,
     pub built: Instant,

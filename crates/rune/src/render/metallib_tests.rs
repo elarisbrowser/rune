@@ -106,6 +106,49 @@ pub(super) const UBER_WGSL_BLAKE3: &str = \"{wgsl_hash}\";", uber_abi_hash());
 }
 
 #[test]
+fn precompiled_builtin_and_windfoil_metallibs_match_rune_wgsl() {
+    if std::env::var_os("RUNE_METAL_CAPTURE").is_some() {
+        return;
+    }
+    let windfoil_hash_rs = include_str!("uber/windfoil_hash.rs");
+    let expected_windfoil = format!("WINDFOIL_WGSL_BLAKE3: &str = \"{}\";", super::super::uber_wgsl::WINDFOIL_BLAKE3);
+    assert!(
+        windfoil_hash_rs.contains(&expected_windfoil),
+        "Windfoil uber WGSL changed (now {}); run scripts/precompile-metal-shaders.sh on a Mac",
+        super::super::uber_wgsl::WINDFOIL_BLAKE3
+    );
+
+    let table = include_str!("../../../rune-gpu/src/metal/builtin_table.rs");
+    let sources_block = table
+        .split("const SOURCES:")
+        .nth(1)
+        .and_then(|s| s.split("];").next())
+        .expect("builtin_table.rs SOURCES");
+    let recorded: Vec<&str> = sources_block.split('"').skip(1).step_by(2).collect();
+    assert!(!recorded.is_empty(), "builtin_table.rs SOURCES must not be empty");
+
+    let clip = include_str!("../shaders/clip.wgsl");
+    let shader = include_str!("../shaders/shader.wgsl");
+    let springs = include_str!("../../../rune-gpu/src/springs.wgsl");
+    let rune_shaders: [(&str, String); 7] = [
+        ("rune/uber (classic)", super::super::uber_wgsl::classic().to_owned()),
+        ("rune/backdrop_blur.wgsl", include_str!("../shaders/backdrop_blur.wgsl").to_owned()),
+        ("rune/backdrop_composite.wgsl", format!("{clip}\n{}", include_str!("../shaders/backdrop_composite.wgsl"))),
+        ("rune/layer_blur.wgsl", include_str!("../shaders/layer_blur.wgsl").to_owned()),
+        ("rune-media/video.wgsl", include_str!("../../../rune-media/src/native_surface/video.wgsl").to_owned()),
+        ("rune/surface_alpha.wgsl", include_str!("../shaders/surface_alpha.wgsl").to_owned()),
+        ("rune/uber+springs", format!("{clip}\n{shader}\n{springs}")),
+    ];
+    for (name, wgsl) in &rune_shaders {
+        let hash = super::super::builtin_wgsl_hash(wgsl);
+        assert!(
+            recorded.binary_search(&hash.as_str()).is_ok(),
+            "built-in shader {name} (blake3 {hash}) is missing from crates/rune-gpu/src/metal/builtin_table.rs; run scripts/precompile-metal-shaders.sh on a Mac"
+        );
+    }
+}
+
+#[test]
 fn semantic_fingerprint_tracks_descriptors_not_source_text() {
     let entries = uber_bind_entries();
     let vertex = uber_vertex_layout();
@@ -157,7 +200,7 @@ fn semantic_fingerprint_tracks_descriptors_not_source_text() {
 fn uber_shader_loads_precompiled_metallib_and_falls_back_cleanly() {
     use super::super::{Gpu, OFFSCREEN_FORMAT, Renderer};
 
-    let gpu = Gpu::headless_wgpu();
+    let Some(gpu) = Gpu::test_headless_wgpu() else { return };
     assert!(
         gpu.device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS),
         "Metal device must enable PASSTHROUGH_SHADERS"
@@ -210,7 +253,7 @@ fn uber_shader_loads_precompiled_metallib_and_falls_back_cleanly() {
 fn native_backend_loads_its_metallib_and_falls_back_cleanly() {
     use super::super::{Gpu, OFFSCREEN_FORMAT, Renderer};
 
-    let gpu = Gpu::new(crate::gpu::metal::instance(), None);
+    let Some(gpu) = Gpu::test_on(crate::gpu::metal::instance()) else { return };
     let before = METALLIB_LOADS.with(std::cell::Cell::get);
     let _on = with_metallib_enabled(true, || Renderer::new(&gpu.device, OFFSCREEN_FORMAT));
     assert_eq!(METALLIB_LOADS.with(std::cell::Cell::get), before + 1, "Renderer::new must load uber_native.metallib");
@@ -241,7 +284,7 @@ fn native_backend_loads_its_metallib_and_falls_back_cleanly() {
 fn pipeline_linkage_failure_retries_wgsl_without_uncaptured_error() {
     use super::super::{Blend, Gpu, OFFSCREEN_FORMAT, Renderer};
 
-    let gpu = Gpu::headless_wgpu();
+    let Some(gpu) = Gpu::test_headless_wgpu() else { return };
     let renderer = with_metallib_enabled(false, || Renderer::new(&gpu.device, OFFSCREEN_FORMAT));
     let before = METALLIB_LOADS.with(std::cell::Cell::get);
     let mut attempts = 0;
@@ -255,6 +298,7 @@ fn pipeline_linkage_failure_retries_wgsl_without_uncaptured_error() {
             Renderer::pipeline(&gpu.device, &renderer.layout, shader, OFFSCREEN_FORMAT,
                 entry, Blend::SourceOver)
         })
+        .expect("WGSL fallback succeeds")
     });
     assert_eq!(attempts, 2, "a loaded library can still fail at pipeline creation");
     assert_eq!(METALLIB_LOADS.with(std::cell::Cell::get), before,
@@ -271,7 +315,7 @@ fn metallib_and_wgsl_render_identical_pixels() {
     use super::super::dxbc::with_dxbc_enabled as with_precompiled;
     use super::super::{
         Blend, Gpu, Instance, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_RECT,
-        KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT,
+        KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT_LINEAR,
         Offscreen, Renderer, pack_fade,
     };
     use crate::{
@@ -280,9 +324,9 @@ fn metallib_and_wgsl_render_identical_pixels() {
     };
     use bytemuck::Zeroable;
 
-    let gpu = Gpu::headless_wgpu();
+    let Some(gpu) = Gpu::test_headless_wgpu() else { return };
     #[cfg(all(target_os = "macos", feature = "metal-backend"))]
-    let native = Gpu::new(crate::gpu::metal::instance(), None);
+    let Some(native) = Gpu::test_on(crate::gpu::metal::instance()) else { return };
     let (width, height) = (160u32, 120u32);
 
     let render_scene = |gpu: &Gpu, use_metallib: bool, format: wgpu::TextureFormat, srgb_blend: bool| {
@@ -440,7 +484,7 @@ fn metallib_and_wgsl_render_identical_pixels() {
     };
 
     for (format, srgb_blend) in [
-        (OFFSCREEN_FORMAT, false),
+        (OFFSCREEN_FORMAT_LINEAR, false),
         (wgpu::TextureFormat::Bgra8UnormSrgb, false),
         (wgpu::TextureFormat::Rgba8Unorm, true),
     ] {

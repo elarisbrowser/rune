@@ -601,3 +601,261 @@ fn exiting_tracks_nodes_leaving_across_exit_revive_unmount_and_slot_reuse() {
     assert!(!s.contains(reused));
     assert!(s.exiting().is_empty(), "retired exit leaves exiting");
 }
+
+#[test]
+fn transition_motion_drives_enter_exit_revive_and_respects_reduced_motion() {
+    let mut s = Scene::new();
+    let id = NodeId(101);
+    let tr = Transition::opacity();
+
+    // Timed linear enter (0.4 s) and exit (0.2 s).
+    s.set_transition_motion(id, Curve::linear(0.4), Curve::linear(0.2));
+    s.insert(id, spec(0.0, 0.0, 80.0, 40.0).transition(tr), Mount::Animated);
+    s.frame_at(0.0);
+    assert!(s.presented(id).unwrap().opacity < 0.01);
+
+    s.frame_at(0.2);
+    let mid_enter = s.presented(id).unwrap().opacity;
+    assert!((mid_enter - 0.5).abs() < 0.05, "expected ~0.5 at 0.2s of 0.4s linear enter, got {mid_enter}");
+
+    s.frame_at(0.41);
+    assert!((s.presented(id).unwrap().opacity - 1.0).abs() < 1e-4, "settled at 1.0");
+    assert_eq!(s.phase(id), Some(Phase::Present));
+
+    // Exit runs on the 0.2 s linear curve.
+    s.remove(id);
+    s.frame_at(0.51);
+    let mid_exit = s.presented(id).unwrap().opacity;
+    assert!((mid_exit - 0.5).abs() < 0.08, "expected ~0.5 at 0.1s of 0.2s linear exit, got {mid_exit}");
+
+    // Reviving mid-exit uses the custom enter curve (0.4 s linear; settles at 0.51 + 0.4 = 0.91).
+    s.insert(id, spec(0.0, 0.0, 80.0, 40.0).transition(tr), Mount::Animated);
+    s.frame_at(0.81);
+    let mid_revive = s.presented(id).unwrap().opacity;
+    assert!((mid_revive - 0.75).abs() < 0.08, "revive interpolates on custom 0.4s enter curve (~0.75 at +0.3s), got {mid_revive}");
+    s.frame_at(0.95);
+    assert_eq!(s.phase(id), Some(Phase::Present));
+
+    // Clearing reverts to Transition::springs on the next exit, and removing cleans up.
+    s.clear_transition_motion(id);
+    s.set_transition(id, Transition::opacity().springs(SpringPair::new(Spring::new(0.3, 0.0), Spring::NONE)));
+    s.remove(id);
+    s.frame_at(1.01);
+    assert!(!s.contains(id), "cleared override falls back to Transition::springs (Spring::NONE exits at once)");
+
+    // Anim::INSTANT stays instant even under Reduce Motion (not stretched into a fade).
+    let instant_id = NodeId(102);
+    s.set_reduced_motion(true);
+    s.set_transition_motion(instant_id, Anim::INSTANT, Anim::INSTANT);
+    s.insert(instant_id, spec(0.0, 0.0, 80.0, 40.0).transition(tr), Mount::Animated);
+    s.frame_at(1.05);
+    assert!((s.presented(instant_id).unwrap().opacity - 1.0).abs() < 1e-4);
+    assert_eq!(s.phase(instant_id), Some(Phase::Present));
+    s.remove(instant_id);
+    s.frame_at(1.06);
+    assert!(!s.contains(instant_id), "Anim::INSTANT exit unmounts at once under Reduce Motion");
+
+    // A long timed curve reduces to REDUCED_FADE (~0.18 s) under Reduce Motion.
+    let reduced_id = NodeId(103);
+    s.set_transition_motion(reduced_id, Curve::linear(2.0), Curve::linear(2.0));
+    s.insert(reduced_id, spec(0.0, 0.0, 80.0, 40.0).transition(tr), Mount::Animated);
+    s.frame_at(1.06);
+    s.frame_at(1.30);
+    assert_eq!(s.phase(reduced_id), Some(Phase::Present), "2.0s timed enter reduced to ~0.18s fade settles by 0.24s");
+}
+
+#[test]
+fn reduced_motion_instant_match_geometry_and_zero_tween_transition_add_no_fade() {
+    let mut s = Scene::new();
+    s.set_reduced_motion(true);
+    s.insert(NodeId(1), spec(0.0, 0.0, 10.0, 10.0), Mount::Initial);
+    s.frame_at(0.0);
+
+    // Zero-duration timed transition must stay instant under Reduce Motion.
+    let id = NodeId(200);
+    s.set_transition_motion(id, Curve::linear(0.0), Curve::linear(0.0));
+    s.insert(id, spec(0.0, 0.0, 80.0, 40.0).transition(Transition::opacity()), Mount::Animated);
+    let out = s.frame_at(0.1);
+    assert!(!out.animating, "0 s enter tween must not animate under reduced motion");
+    assert_eq!(s.phase(id), Some(Phase::Present));
+    assert_eq!(s.presented(id).unwrap().opacity, 1.0);
+    s.remove(id);
+    let out = s.frame_at(0.2);
+    assert!(!out.animating, "0 s exit tween must not animate under reduced motion");
+    assert!(!s.contains(id));
+
+    // match_geometry with an instant LayoutAnim must not gain a crossfade under Reduce Motion.
+    let (from, to) = (NodeId(201), NodeId(202));
+    s.insert(from, spec(0.0, 0.0, 60.0, 30.0), Mount::Initial);
+    s.frame_at(0.3);
+    s.insert(to, spec(120.0, 40.0, 100.0, 50.0), Mount::Initial);
+    s.match_geometry(from, to, LayoutAnim::INSTANT);
+    let out = s.frame_at(0.3);
+    assert!(!out.animating, "instant match_geometry must not add a crossfade under reduced motion");
+    assert!(!s.contains(from), "source must unmount at once");
+    assert_eq!(s.phase(to), Some(Phase::Present));
+    assert_eq!(s.presented(to).unwrap().opacity, 1.0);
+    assert_eq!(s.presented(to).unwrap().rect, Rect::new(120.0, 40.0, 100.0, 50.0));
+}
+
+#[test]
+fn match_geometry_accounts_for_own_offset_on_source_target_and_rematch() {
+    let close = |a: Rect, b: Rect, tol: f32| {
+        (a.x - b.x).abs() < tol && (a.y - b.y).abs() < tol && (a.w - b.w).abs() < tol && (a.h - b.h).abs() < tol
+    };
+
+    // 1. Source own offset + target own offset.
+    let mut s = Scene::new();
+    let (a, b, c) = (NodeId(1), NodeId(2), NodeId(3));
+    s.insert(a, spec(0.0, 0.0, 40.0, 40.0), Mount::Initial);
+    s.set(a, prop::OFFSET, Vec2::new(30.0, 20.0));
+    s.frame_at(0.0);
+    assert_eq!(s.presented(a).unwrap().rect, Rect::new(30.0, 20.0, 40.0, 40.0));
+
+    s.insert(b, spec(200.0, 100.0, 40.0, 40.0), Mount::Initial);
+    s.set(b, prop::OFFSET, Vec2::new(-50.0, 40.0));
+    s.match_geometry(a, b, LayoutAnim::new(motion::REFLOW).screen());
+    s.frame_at(0.001);
+    let first = s.presented(b).unwrap().rect;
+    assert!(close(first, Rect::new(30.0, 20.0, 40.0, 40.0), 1.0), "first={first:?}");
+    assert!(s.sampling_error().1 < 0.05, "sampling_error={:?}", s.sampling_error());
+
+    // 2. Mid-flight re-match from b (which has own offset) to c (which also has own offset).
+    let mut t = 0.001;
+    for _ in 0..12 {
+        t += 1.0 / 120.0;
+        s.frame_at(t);
+        assert!(s.sampling_error().1 < 0.05, "mid-flight sampling_error={:?}", s.sampling_error());
+    }
+    let mid = s.presented(b).unwrap().rect;
+    s.insert(c, spec(100.0, 200.0, 40.0, 40.0), Mount::Initial);
+    s.set(c, prop::OFFSET, Vec2::new(15.0, -25.0));
+    let travel = s.get(b, prop::TRAVEL).unwrap();
+    let travel_vel = s.store().sample_velocity(b, prop::TRAVEL).unwrap_or(Vec2::ZERO);
+    s.match_geometry_from_flight(b, c, [0.0; 4], travel, travel_vel, 1.0, LayoutAnim::new(motion::REFLOW).screen());
+    t += 0.001;
+    s.frame_at(t);
+    let after = s.presented(c).unwrap().rect;
+    assert!(close(after, mid, 2.0), "mid={mid:?}, after={after:?}");
+
+    // 3. Lands cleanly at target's layout + own offset (applied once), with path_lead approaching zero.
+    for _ in 0..240 {
+        t += 1.0 / 120.0;
+        s.frame_at(t);
+    }
+    assert_eq!(s.presented(c).unwrap().rect, Rect::new(115.0, 175.0, 40.0, 40.0));
+    assert!(s.path_lead(c).is_none(), "path ended at rest");
+
+    // 4. Target offset set after match_geometry (the live_offset latch order) still applies only at destination.
+    let mut s = Scene::new();
+    let (from, to) = (NodeId(10), NodeId(11));
+    s.insert(from, spec(0.0, 0.0, 40.0, 40.0), Mount::Initial);
+    s.frame_at(0.0);
+    s.insert(to, spec(200.0, 100.0, 40.0, 40.0), Mount::Initial);
+    s.match_geometry(from, to, LayoutAnim::new(motion::REFLOW).screen());
+    s.set(to, prop::OFFSET, Vec2::new(-50.0, 40.0));
+    s.frame_at(0.001);
+    let first = s.presented(to).unwrap().rect;
+    assert!(close(first, Rect::new(0.0, 0.0, 40.0, 40.0), 1.0), "late target offset applied early: {first:?}");
+    s.frame_at(2.0);
+    assert_eq!(s.presented(to).unwrap().rect, Rect::new(150.0, 140.0, 40.0, 40.0));
+}
+
+#[test]
+fn screen_travel_preserves_own_offset_on_entry_and_exit() {
+    let mut s = Scene::new();
+    let n = NodeId(1);
+    s.insert(n, spec(0.0, 0.0, 40.0, 40.0), Mount::Initial);
+    s.set(n, prop::OFFSET, Vec2::new(30.0, 20.0));
+    s.frame_at(0.0);
+    assert_eq!(s.presented(n).unwrap().rect, Rect::new(30.0, 20.0, 40.0, 40.0));
+
+    s.set_frame(n, Rect::new(200.0, 100.0, 40.0, 40.0), LayoutAnim::new(motion::REFLOW).screen());
+    s.frame_at(0.001);
+    let r = s.presented(n).unwrap().rect;
+    assert!((r.x - 30.0).abs() < 1.0 && (r.y - 20.0).abs() < 1.0, "entry dropped own offset: {r:?}");
+    assert!(s.sampling_error().1 < 0.05);
+
+    // Leave screen travel mid-flight back to parent space without jumping.
+    s.frame_at(0.1);
+    let before = s.presented(n).unwrap().rect;
+    s.set_frame(n, Rect::new(100.0, 50.0, 40.0, 40.0), LayoutAnim::new(motion::REFLOW));
+    s.frame_at(0.101);
+    let after = s.presented(n).unwrap().rect;
+    assert!((after.x - before.x).abs() < 2.0 && (after.y - before.y).abs() < 2.0, "exit jumped: {before:?} -> {after:?}");
+    s.frame_at(3.0);
+    assert_eq!(s.presented(n).unwrap().rect, Rect::new(130.0, 70.0, 40.0, 40.0));
+}
+
+#[test]
+fn match_geometry_blends_own_rotation_along_shortest_arc_and_rematches() {
+    let angle_diff = |a: f32, b: f32| {
+        let mut d = (b - a).rem_euclid(core::f32::consts::TAU);
+        if d > core::f32::consts::PI {
+            d -= core::f32::consts::TAU;
+        }
+        d.abs()
+    };
+
+    // 1. Both rotated (0.3 -> 0.9) and mid-flight re-match to 1.2.
+    let mut s = Scene::new();
+    let (a, b, c) = (NodeId(1), NodeId(2), NodeId(3));
+    s.insert(a, spec(0.0, 0.0, 40.0, 40.0), Mount::Initial);
+    s.set(a, prop::ROTATION, 0.3);
+    s.frame_at(0.0);
+    assert!((s.presented(a).unwrap().transform.rotate - 0.3).abs() < 1e-5);
+
+    s.insert(b, spec(200.0, 100.0, 40.0, 40.0), Mount::Initial);
+    s.set(b, prop::ROTATION, 0.9);
+    s.match_geometry(a, b, LayoutAnim::new(motion::REFLOW).screen());
+    s.frame_at(0.001);
+    assert!(angle_diff(s.presented(b).unwrap().transform.rotate, 0.3) < 0.02);
+
+    let mut t = 0.001;
+    for _ in 0..15 {
+        t += 1.0 / 120.0;
+        s.frame_at(t);
+    }
+    let mid_rot = s.presented(b).unwrap().transform.rotate;
+    assert!(mid_rot > 0.4 && mid_rot < 0.85, "mid_rot={mid_rot}");
+
+    s.insert(c, spec(100.0, 200.0, 40.0, 40.0), Mount::Initial);
+    s.set(c, prop::ROTATION, 1.2);
+    let travel = s.get(b, prop::TRAVEL).unwrap();
+    let travel_vel = s.store().sample_velocity(b, prop::TRAVEL).unwrap_or(Vec2::ZERO);
+    s.match_geometry_from_flight(b, c, [0.0; 4], travel, travel_vel, 1.0, LayoutAnim::new(motion::REFLOW).screen());
+    t += 0.001;
+    s.frame_at(t);
+    assert!(angle_diff(s.presented(c).unwrap().transform.rotate, mid_rot) < 0.03);
+    s.frame_at(t + 3.0);
+    assert!((s.presented(c).unwrap().transform.rotate - 1.2).abs() < 1e-4);
+
+    // 2. Shortest arc wrap-around across +/-PI (3.0 -> -3.0) never passes near 0.
+    let mut s = Scene::new();
+    let (a, b) = (NodeId(10), NodeId(11));
+    s.insert(a, spec(0.0, 0.0, 40.0, 40.0), Mount::Initial);
+    s.set(a, prop::ROTATION, 3.0);
+    s.frame_at(0.0);
+    s.insert(b, spec(200.0, 100.0, 40.0, 40.0), Mount::Initial);
+    s.set(b, prop::ROTATION, -3.0);
+    s.match_geometry(a, b, LayoutAnim::new(motion::REFLOW).screen());
+    for k in 1..200 {
+        s.frame_at(k as f64 / 120.0);
+        let r = s.presented(b).unwrap().transform.rotate;
+        assert!(angle_diff(r, core::f32::consts::PI) < 0.35, "frame {k}: took long arc: {r}");
+    }
+
+    // 3. Late target rotation (live_rotation latch order) and same-rect path_lead hold.
+    let mut s = Scene::new();
+    let (a, b) = (NodeId(20), NodeId(21));
+    s.insert(a, spec(0.0, 0.0, 40.0, 40.0), Mount::Initial);
+    s.frame_at(0.0);
+    s.insert(b, spec(0.0, 0.0, 40.0, 40.0), Mount::Initial);
+    s.match_geometry(a, b, LayoutAnim::new(motion::REFLOW).screen());
+    s.set(b, prop::ROTATION, 0.8);
+    s.frame_at(0.001);
+    assert!(s.presented(b).unwrap().transform.rotate < 0.05, "late target rotation applied early");
+    assert!(s.path_lead(b).is_none(), "path_lead must hold while rotation still differs");
+    s.frame_at(3.0);
+    assert!((s.presented(b).unwrap().transform.rotate - 0.8).abs() < 1e-4);
+}

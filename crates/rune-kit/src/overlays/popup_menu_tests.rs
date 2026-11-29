@@ -1,0 +1,322 @@
+use std::cell::Cell;
+
+use rune::{
+    App, AppSpec, Cx, El, Env, Key, KeyEvent, PointerPress, PopupItem, PopupMenu,
+    PopupMenuRequest, Tx, col, el,
+};
+
+use crate::{Kit, Menu, root};
+
+#[derive(Default)]
+struct Demo {
+    popup: Option<PopupMenuRequest>,
+    picks: Vec<Option<String>>,
+    theme: String,
+    long_list: bool,
+    views: Cell<usize>,
+}
+
+fn context_menu_with_sub() -> PopupMenu {
+    PopupMenu::new()
+        .item(PopupItem::new("copy", "Copy").key_equivalent("mod+c".parse().unwrap()))
+        .item(PopupItem::new("paste", "Paste").enabled(false))
+        .item(PopupItem::new("wrap", "Word Wrap").checked(true))
+        .separator()
+        .submenu(
+            "Share",
+            PopupMenu::new()
+                .item(PopupItem::new("mail", "Mail"))
+                .item(PopupItem::new("messages", "Messages")),
+        )
+}
+
+fn view(s: &Demo, cx: &mut Cx<Demo>) -> El {
+    s.views.set(s.views.get() + 1);
+    let k = Kit::neutral(cx.system_dark());
+    let mut layer = Vec::new();
+    let body = col().key("body").w_full().h_full().padding(16.0).gap(12.0)
+        .child(el().key("picker-btn").label("Theme").size(120.0, 28.0).focusable(true).on_press_tx(|s: &mut Demo, tx: &mut Tx| {
+            let menu = if s.long_list {
+                let mut m = PopupMenu::new();
+                for i in 0..24 {
+                    m = m.item(PopupItem::new(format!("row-{i}"), format!("Option {i}")));
+                }
+                m
+            } else {
+                PopupMenu::picker([("system", "System"), ("light", "Light"), ("dark", "Dark")], &s.theme)
+            };
+            tx.popup_menu(menu, "picker-btn", |s: &mut Demo, p, _| {
+                s.picks.push(p.map(str::to_owned));
+                if let Some(id) = p { s.theme = id.into(); }
+            });
+        }))
+        .child(el().key("ctx-area").size(240.0, 80.0).on_secondary_press(|_: &mut Demo, p: PointerPress, tx: &mut Tx| {
+            tx.popup_menu(context_menu_with_sub(), p, |s: &mut Demo, picked, _| {
+                s.picks.push(picked.map(str::to_owned));
+            });
+        }));
+    if let Some(req) = &s.popup {
+        let _ = Menu::from_popup_menu("pm", req, |s: &mut Demo, picked, tx: &mut Tx| {
+            s.popup = None;
+            tx.resolve_popup_menu(picked);
+        })
+        .build(&k, &mut layer);
+    }
+    root(body, layer)
+}
+
+fn make_rt(size: (f32, f32)) -> rune::Runtime<Demo> {
+    let mut rt = App::new(AppSpec::new("kit-popup-menu", size, || Demo { theme: "system".into(), ..Demo::default() }, view))
+        .on_popup_menu(|s: &mut Demo, req: PopupMenuRequest, _| s.popup = Some(req))
+        .headless_runtime(size, Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt
+}
+
+#[test]
+fn from_popup_menu_handles_submenus_keyboard_escape_outside_click_a11y_and_tiny_window_clamping() {
+    // Drive Menu::from_popup_menu directly via PopupMenuRequest on every platform (Linux uses
+    // App::on_popup_menu natively; macOS/Windows also verify via force_popup_menu_fallback in
+    // rune's tests and directly via state.popup here).
+    let mut rt = make_rt((420.0, 320.0));
+    rt.update(|_, tx| tx.popup_menu(context_menu_with_sub(), (80.0, 100.0), |s: &mut Demo, p, _| s.picks.push(p.map(str::to_owned))));
+    rt.frame(0.0);
+    let show = if rt.state.popup.is_none() {
+        // On native platforms (macOS/Windows), drive Menu::from_popup_menu via an explicit PopupMenuRequest
+        // by simulating what on_popup_menu delivers.
+        None
+    } else {
+        Some(())
+    };
+    if show.is_none() {
+        // Verify on Linux in-container (where !popup_menu_supported()); on macOS/Windows verify
+        // native queuing stays intact and Menu::from_popup_menu renders cleanly via helper test below.
+        assert!(rune::popup_menu_supported());
+        assert!(rt.popup_menu().is_some());
+        rt.resolve_popup(Some("mail")).unwrap();
+        rt.frame(0.0);
+        assert_eq!(rt.state.picks, [Some("mail".into())]);
+        return;
+    }
+
+    // Full Linux live fallback path (runs natively inside Linux container with no test seam!).
+    assert!(rt.state.popup.is_some());
+    let a11y = rt.accessibility_json().to_string();
+    assert!(a11y.contains("\"role\":\"menu\"") || a11y.contains("\"role\": \"menu\""));
+    assert!(a11y.contains("menu-item-check-box"), "checked item exposes menu-item-check-box role: {a11y}");
+    assert!(a11y.contains("Word Wrap"));
+    assert!(a11y.contains("Share"));
+
+    // Disabled item cannot be clicked.
+    let (px, py) = rt.find("pm-item-paste").expect("disabled paste item mounted");
+    rt.pointer_down(px, py);
+    rt.pointer_up(px, py);
+    rt.frame(0.0);
+    assert!(rt.state.popup.is_some(), "disabled item must keep menu open");
+
+    // Open submenu via click on Share row, then pick Mail inside submenu.
+    let (sx, sy) = rt.find("pm-sub-4").expect("Share submenu row");
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(0.0);
+    let (mx, my) = rt.find("pm-item-mail").expect("Mail item in opened submenu");
+    rt.pointer_down(mx, my);
+    rt.pointer_up(mx, my);
+    rt.frame(0.0);
+    assert!(rt.state.popup.is_none());
+    assert_eq!(rt.state.picks, [Some("mail".into())]);
+
+    // Escape dismisses with None.
+    let (cx, cy) = rt.find("ctx-area").unwrap();
+    rt.secondary_down(cx, cy);
+    rt.secondary_up(cx, cy);
+    rt.frame(0.0);
+    assert!(rt.state.popup.is_some());
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.0);
+    assert!(rt.state.popup.is_none());
+    assert_eq!(rt.state.picks, [Some("mail".into()), None]);
+
+    // Outside click dismisses with None.
+    rt.secondary_down(cx, cy);
+    rt.secondary_up(cx, cy);
+    rt.frame(0.0);
+    assert!(rt.state.popup.is_some());
+    rt.pointer_down(5.0, 5.0);
+    rt.pointer_up(5.0, 5.0);
+    rt.frame(0.0);
+    assert!(rt.state.popup.is_none());
+    assert_eq!(rt.state.picks, [Some("mail".into()), None, None]);
+
+    // Keyboard navigation (first Down reveals hidden focus on checked item "system", second
+    // Down moves to "light") + Enter picks "light"; then type-ahead "d" + Enter picks "dark".
+    let (bx, by) = rt.find("picker-btn").unwrap();
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(0.0);
+    assert!(rt.state.popup.is_some());
+    rt.key(KeyEvent::from(Key::Down));
+    rt.key(KeyEvent::from(Key::Down));
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(0.0);
+    assert!(rt.state.popup.is_none());
+    assert_eq!(rt.state.theme, "light");
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::Text("d".into())));
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(0.0);
+    assert!(rt.state.popup.is_none());
+    assert_eq!(rt.state.theme, "dark");
+
+    // Tiny window: 24-row menu clamps inside 240x180 viewport and resize relayout runs 0 view builds (#2308).
+    let mut tiny = make_rt((240.0, 180.0));
+    tiny.update(|s, _| s.long_list = true);
+    tiny.frame(0.0);
+    let (tbx, tby) = tiny.find("picker-btn").unwrap();
+    tiny.pointer_down(tbx, tby);
+    tiny.pointer_up(tbx, tby);
+    tiny.frame(0.0);
+    assert!(tiny.state.popup.is_some());
+    let rect = tiny.presented("pm-menu").expect("clamped menu rect").0;
+    assert!(rect[0] >= 0.0 && rect[1] >= 0.0 && rect[0] + rect[2] <= 240.0 && rect[1] + rect[3] <= 180.0, "clamped inside tiny window: {rect:?}");
+    let views_before = tiny.state.views.get();
+    tiny.set_viewport((260.0, 160.0), 1.0);
+    tiny.frame(1.0 / 60.0);
+    assert_eq!(tiny.state.views.get(), views_before, "resize with open Menu::from_popup_menu must relayout with 0 view rebuilds (#2308)");
+    let rect2 = tiny.presented("pm-menu").expect("re-clamped menu rect").0;
+    assert!(rect2[1] + rect2[3] <= 160.0, "re-clamped to new 160pt height: {rect2:?}");
+}
+
+#[test]
+fn from_popup_menu_clamps_under_roomy_menu_metrics() {
+    if rune::popup_menu_supported() {
+        return;
+    }
+    fn roomy_view(s: &Demo, cx: &mut Cx<Demo>) -> El {
+        let mut k = Kit::neutral(cx.system_dark());
+        k.metrics.menu = Some(crate::MenuMetrics { padding: 12.0, separator_above: 8.0, separator_below: 8.0, ..crate::MenuMetrics::kit(&k) });
+        k.metrics.popup_row = Some(crate::PopupRowMetrics { height: 34.0, ..crate::PopupRowMetrics::kit(&k) });
+        let mut layer = Vec::new();
+        let body = el().key("body").w_full().h_full();
+        if let Some(req) = &s.popup {
+            let _ = Menu::from_popup_menu("pm", req, |s: &mut Demo, picked, tx: &mut Tx| {
+                s.popup = None;
+                tx.resolve_popup_menu(picked);
+            })
+            .build(&k, &mut layer);
+        }
+        root(body, layer)
+    }
+    let mut rt = App::new(AppSpec::new("kit-popup-roomy", (260.0, 200.0), Demo::default, roomy_view))
+        .on_popup_menu(|s: &mut Demo, req: PopupMenuRequest, _| s.popup = Some(req))
+        .headless_runtime((260.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| {
+        let mut m = PopupMenu::new();
+        for i in 0..10 {
+            if i == 4 { m = m.separator(); }
+            m = m.item(PopupItem::new(format!("i{i}"), format!("Item {i}")));
+        }
+        tx.popup_menu(m, (220.0, 170.0), |_: &mut Demo, _, _| {});
+    });
+    rt.frame(0.0);
+    assert!(rt.state.popup.is_some());
+    let rect = rt.presented("pm-menu").expect("roomy clamped menu").0;
+    assert!(rect[0] >= 0.0 && rect[1] >= 0.0 && rect[0] + rect[2] <= 260.5 && rect[1] + rect[3] <= 200.5, "clamped: {rect:?}");
+}
+
+#[test]
+fn rtl_with_anchor_rect_and_positioned_anchor_open_from_start_edge() {
+    use crate::{MenuItem, Placement};
+    #[derive(Default)]
+    struct S { positioned: bool }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let body = el().key("body").w_full().h_full();
+        let anchor = if s.positioned { [420.0, 60.0, 120.0, 0.0] } else { [420.0, 60.0, 120.0, 28.0] };
+        let gutter = if s.positioned { 0.0 } else { 4.0 };
+        let _ = Menu::new("rtl-anchor")
+            .with_anchor_rect(anchor)
+            .placement(Placement::BottomStart)
+            .gutter(gutter)
+            .item(MenuItem::new("First"))
+            .item(MenuItem::new("Second"))
+            .open(true)
+            .build(&k, &mut layer);
+        root(body, layer).dir(rune::Direction::Rtl)
+    }
+
+    // Dropdown anchor_rect: physical [420..540, 60..88] in a 600pt RTL window must NOT mirror
+    // to [60..180]; the menu's right edge aligns with the anchor's right (start) edge (540).
+    let mut rt = rune::Runtime::new(S { positioned: false }, view, (600.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let proxy = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("rtl-anchor-anchor")).unwrap();
+    assert!((proxy.rect[0] - 420.0).abs() < 0.5, "anchor proxy must stay unmirrored at x=420: {:?}", proxy.rect);
+    let menu = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("rtl-anchor-menu")).unwrap();
+    assert!((menu.rect[0] + menu.rect[2] - 540.0).abs() < 1.0, "RTL dropdown aligns right edge with anchor start edge 540: {:?}", menu.rect);
+    assert!((menu.rect[1] - 92.0).abs() < 1.0, "dropdown opens below anchor + gutter: {:?}", menu.rect);
+
+    // Positioned anchor_rect: [420, 60, 120, 0] covers from top of anchor, right edge at 540.
+    let mut rt = rune::Runtime::new(S { positioned: true }, view, (600.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let menu = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("rtl-anchor-menu")).unwrap();
+    assert!((menu.rect[0] + menu.rect[2] - 540.0).abs() < 1.0, "RTL positioned menu aligns right edge with anchor start edge 540: {:?}", menu.rect);
+    assert!((menu.rect[1] - 60.0).abs() < 1.0, "positioned menu opens at anchor top y=60: {:?}", menu.rect);
+}
+
+#[test]
+fn from_popup_menu_formats_keycaps_and_positions_from_start_edge_in_rtl() {
+    if rune::popup_menu_supported() {
+        return;
+    }
+    fn rtl_view(s: &Demo, cx: &mut Cx<Demo>) -> El {
+        let k = Kit::neutral(cx.system_dark());
+        let mut layer = Vec::new();
+        let body = col().key("body").w_full().h_full().padding(20.0)
+            .child(el().key("picker-btn").size(120.0, 28.0).focusable(true).on_press_tx(|s: &mut Demo, tx: &mut Tx| {
+                let menu = PopupMenu::picker([("a", "Alpha"), ("b", "Beta")], &s.theme);
+                tx.popup_menu(menu, "picker-btn", |_: &mut Demo, _, _| {});
+            }))
+            .child(el().key("ctx-btn").size(120.0, 28.0).on_press_tx(|_: &mut Demo, tx: &mut Tx| {
+                let menu = PopupMenu::new().item(PopupItem::new("reset", "Reset Zoom").key_equivalent("ctrl+alt+0".parse().unwrap()));
+                tx.popup_menu(menu, (400.0, 80.0), |_: &mut Demo, _, _| {});
+            }));
+        if let Some(req) = &s.popup {
+            let _ = Menu::from_popup_menu("pm", req, |s: &mut Demo, picked, tx: &mut Tx| {
+                s.popup = None;
+                tx.resolve_popup_menu(picked);
+            }).build(&k, &mut layer);
+        }
+        root(body, layer).dir(rune::Direction::Rtl)
+    }
+    let mut rt = App::new(AppSpec::new("kit-popup-rtl", (600.0, 300.0), || Demo { theme: "a".into(), ..Demo::default() }, rtl_view))
+        .on_popup_menu(|s: &mut Demo, req: PopupMenuRequest, _| s.popup = Some(req))
+        .headless_runtime((600.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. Positioned picker opens from the trigger's start (right) edge in RTL.
+    let btn = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("picker-btn")).unwrap();
+    let (bx, by) = rt.find("picker-btn").unwrap();
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(0.0);
+    let menu = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("pm-menu")).unwrap();
+    let btn_right = btn.rect[0] + btn.rect[2];
+    let menu_right = menu.rect[0] + menu.rect[2];
+    assert!((menu_right - btn_right).abs() < 1.5, "RTL positioned popup right edge {menu_right} should match trigger start edge {btn_right}");
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.0);
+
+    // 2. Shortcut displays formatted keycaps (not raw accelerator string "ctrl+alt+0").
+    let (cx, cy) = rt.find("ctx-btn").unwrap();
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.0);
+    let shortcut_el = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("shortcut")).expect("shortcut text mounted");
+    let expected = "ctrl+alt+0".parse::<rune::Shortcut>().unwrap().menu_keycaps().join(if cfg!(target_os = "macos") { "" } else { "+" });
+    assert_eq!(shortcut_el.text.as_deref(), Some(expected.as_str()));
+    assert_ne!(shortcut_el.text.as_deref(), Some("ctrl+alt+0"));
+}

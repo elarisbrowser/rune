@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/rune",
+    "crates/rune-cli",
     "crates/rune-core",
     "crates/rune-edit",
     "crates/rune-gpu",
@@ -27,9 +28,14 @@ members = [
     "crates/rune-luau",
     "crates/rune-taffy",
     "themes/opencode",
+    "examples/android-gallery",
+    "examples/android-hello",
     "examples/hello",
+    "examples/hello-floor",
+    "examples/launch-floor",
     "examples/web-hello",
     "examples/web-showcase",
+    "examples/fetch",
     "www/app",
     "examples/todo",
     "examples/settings",
@@ -68,6 +74,7 @@ members = [
 # `--workspace` to check everything.
 default-members = [
     "crates/rune",
+    "crates/rune-cli",
     "crates/rune-core",
     "crates/rune-edit",
     "crates/rune-gpu",
@@ -89,7 +96,7 @@ default-members = [
     "crates/rune-taffy",
     "themes/opencode",
 ]
-exclude = ["tools/rune-dev-guard", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/accesskit_macos", "vendor/accesskit_windows", "vendor/parley_engine", "vendor/sctk-adwaita", "vendor/tiny-skia-path", "vendor/wgpu-hal", "vendor/winit"]
+exclude = ["tools/rune-dev-guard", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/accesskit_atspi_common", "vendor/accesskit_macos", "vendor/accesskit_windows", "vendor/naga", "vendor/parley_engine", "vendor/sctk-adwaita", "vendor/tiny-skia-path", "vendor/wgpu-hal", "vendor/winit"]
 
 # wgpu-hal as published plus `vendor/wgpu-hal.patch`: `dx12::Instance::expose_adapter` (a `wgpu::Adapter` for the
 # one adapter Rune picks through DXGI, with no device made on the others, `crates/rune-gpu/src/pick.rs`), FXC loaded on
@@ -102,11 +109,19 @@ exclude = ["tools/rune-dev-guard", "tools/ratex-math-wasm", "tools/ratex-math-wa
 # adapters (`DXGI_ADAPTER_FLAG_SOFTWARE`, WARP) so releasing a removed WARP device or unconfiguring
 # its surface waits until queued command lists finish executing instead of freeing resources under
 # its worker threads (`DrainTracker`; hardware adapters pay zero marker cost, while skipping
-# `ExecuteCommandLists` and `allocator.Reset()` once removed on every adapter). Re-made by
+# `ExecuteCommandLists` and `allocator.Reset()` once removed on every adapter), Linux `vulkan::Instance::with_direct_drivers` (`VK_LUNARG_direct_driver_loading` exclusive mode), and GLES lazy shader compile-status checks (querying `COMPILE_STATUS`/logs only on link failure) plus opt-in `KHR_parallel_shader_compile` deferred program linking (`gles::Device::{supports_parallel_shader_compile,set_defer_program_links,pending_deferred_links,poll_deferred_links}`). Re-made by
 # `scripts/vendor-wgpu-hal.sh <version>` when wgpu is bumped. An app that builds Rune patches it too:
 # a dependency's `[patch]` doesn't apply to the workspace that depends on it.
 [patch.crates-io]
 wgpu-hal = { path = "vendor/wgpu-hal" }
+# naga as published plus `vendor/naga.patch`: `back::pipeline_constants::process_function` remaps
+# `Statement::Emit` ranges from the per-expression index spans newly appended to
+# `function.expressions` rather than `Range::new_from_bounds(new_pos[first], new_pos[last])`, so
+# constant-folding an expression (such as indexing a `let`-bound constant vector or composite) to an
+# earlier handle neither stretches an `Emit` backwards over earlier emits
+# (`ExpressionAlreadyInScope`) nor inverts it (`NotInScope`; gfx-rs/wgpu#7793). Re-made by
+# `scripts/vendor-naga.sh <version>` when wgpu/naga is bumped; apps that build Rune patch it too.
+naga = { path = "vendor/naga" }
 # winit as published plus `vendor/winit.patch`: on Windows a new window isn't added again to the
 # taskbar it's already on (that took CoInitializeEx and a TaskbarList COM object, about 7,800 µs
 # and nine shell DLLs, before every window's first frame), a window given a position is made there, so it is
@@ -114,14 +129,19 @@ wgpu-hal = { path = "vendor/wgpu-hal" }
 # (`uxtheme.dll`, `user32.dll`, `shcore.dll`, `ntdll.dll`) load via `LoadLibraryExA` with
 # `LOAD_LIBRARY_SEARCH_SYSTEM32`; and
 # `WindowExtWayland::content_corner_radius` tells an app the radius its content leaves its bottom
-# corners to while a client-side frame rounds the window (see `vendor/sctk-adwaita`). Re-made by
+# corners to while a client-side frame rounds the window (see `vendor/sctk-adwaita`); and on a Wayland
+# compositor without the decoration protocol the client-side frame's two system reads start with
+# the event loop (`sctk_adwaita::read_system_config_early`). Re-made by
 # `scripts/vendor-winit.sh <version>` when winit is bumped; apps that build Rune patch it too.
 winit = { path = "vendor/winit" }
 # sctk-adwaita as published plus `vendor/sctk-adwaita.patch`: the visible one-point border a
 # Wayland client-side frame draws follows the window's rounded bottom corners, as the headerbar it
 # draws above them rounds the top two, instead of drawing a square L over the shadow's rounded
 # cut-out; and `AdwaitaFrame::content_corner_radius` says what radius the content's own bottom
-# corners take, for the app to clear outside (`window/surface/corners.rs`). Re-made by
+# corners take, for the app to clear outside (`window/surface/corners.rs`); and
+# `read_system_config_early` starts the first frame's system reads (colour scheme and button
+# layout via `dbus-send`, plus the `ab_glyph` titlebar font via `gsettings` and `fc-match` when
+# enabled) on threads of their own instead of in the window's first configure. Re-made by
 # `scripts/vendor-sctk-adwaita.sh <version>` when sctk-adwaita is bumped; apps that build Rune
 # patch it too.
 sctk-adwaita = { path = "vendor/sctk-adwaita" }
@@ -134,18 +154,36 @@ sctk-adwaita = { path = "vendor/sctk-adwaita" }
 parley_engine = { path = "vendor/parley_engine" }
 # accesskit_windows as published plus `vendor/accesskit_windows.patch`: headings and landmarks reach
 # UI Automation (HeadingLevel, LandmarkType, LocalizedLandmarkType), which Narrator's and NVDA's
-# heading and landmark navigation read; and a field past Rune's 64 KiB text-run limit keeps its text
-# pattern, its lines answered from its value when a reader asks (`src/long_text.rs`). Re-made by
-# `scripts/vendor-accesskit-windows.sh <version>`
-# when AccessKit is bumped; apps that build Rune patch it too.
+# heading and landmark navigation read; a field past Rune's 64 KiB text-run limit keeps its text
+# pattern, its lines answered from its value when a reader asks (`src/long_text.rs`); and item roles
+# read their own `size_of_set` before falling back to `size_of_set_from_container`, so levelled
+# items in a flat tree report their own level's set size without leaking container sizes onto
+# containers. Re-made by `scripts/vendor-accesskit-windows.sh <version>` when AccessKit is bumped;
+# apps that build Rune patch it too.
 accesskit_windows = { path = "vendor/accesskit_windows" }
+# accesskit_atspi_common as published plus `vendor/accesskit_atspi_common.patch`: item roles read
+# their own `size_of_set` before falling back to `size_of_set_from_container`, so levelled items in
+# a flat tree report their own level's `setsize` to AT-SPI without leaking container sizes onto
+# containers; `aria_current` maps to the AT-SPI2 `current` object attribute (W3C Core-AAM 1.2);
+# and custom accessibility actions (`Action::CustomAction`) are exposed on AT-SPI's `Action`
+# interface. Re-made by `scripts/vendor-accesskit-atspi-common.sh <version>` when AccessKit is
+# bumped; apps that build Rune patch it too.
+accesskit_atspi_common = { path = "vendor/accesskit_atspi_common" }
 # accesskit_macos as published plus `vendor/accesskit_macos.patch`: headings reach NSAccessibility as
 # AppKit's `AXHeading` with their level as the value (the published role, `Heading`, is none VoiceOver
-# knows), so VoiceOver's rotor and VO-Command-H find them and say their level; and the accessibility
+# knows), so VoiceOver's rotor and VO-Command-H find them and say their level; scroll views reach
+# NSAccessibility as AppKit's `AXScrollArea` (`NSAccessibilityScrollAreaRole`, matching WebKit and
+# Chromium) instead of `AXUnknown`; `aria_current` reaches VoiceOver as WebKit/Chromium's
+# `AXARIACurrent` attribute; custom accessibility actions reach VoiceOver's Actions rotor as
+# `NSAccessibilityCustomAction` via `accessibilityCustomActions`; and the accessibility
 # children, focused element and hit test leave the adapter alone off the main thread, which AppKit
 # calls them on while the process queries itself, so they answer from the superclass instead of
-# racing or panicking on the main thread's borrow; and a field past Rune's 64 KiB text-run limit keeps
-# its line, string and selection ranges, answered from its value when a reader asks. Re-made by
+# racing or panicking on the main thread's borrow; on the main thread those three methods also
+# include native AppKit subviews (merging `[super accessibilityChildren]`, delegating
+# `accessibilityHitTest:` to visible native subviews before AccessKit, and forwarding
+# `accessibilityFocusedUIElement` to a focused descendant native `NSView`) so embedded native
+# views such as `WKWebView` remain reachable by VoiceOver; and a field past Rune's 64 KiB text-run
+# limit keeps its line, string and selection ranges, answered from its value when a reader asks. Re-made by
 # `scripts/vendor-accesskit-macos.sh <version>` when AccessKit is bumped; apps that build Rune patch it too.
 accesskit_macos = { path = "vendor/accesskit_macos" }
 
@@ -172,7 +210,7 @@ rune-mermaid = { path = "crates/rune-mermaid" }
 rune-motion = { path = "crates/rune-motion" }
 rune-notify = { path = "crates/rune-notify" }
 rune-ref = { path = "crates/rune-ref" }
-rune-spell = { path = "crates/rune-spell" }
+rune-spell = { path = "crates/rune-spell", default-features = false }
 rune-staging = { path = "crates/rune-staging" }
 rune-taffy = { path = "crates/rune-taffy" }
 rune-text = { path = "crates/rune-text", default-features = false }
@@ -187,6 +225,7 @@ image = { version = "0.25", default-features = false }
 js-sys = "0.3"
 libc = "0.2"
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+moxcms = "0.8"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false }
 objc2-core-foundation = { version = "0.3", default-features = false }

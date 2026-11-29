@@ -213,6 +213,20 @@ fn overlay_drag_past_the_threshold_with_the_button_down_starts_an_os_drag() {
 }
 
 #[test]
+fn the_latest_of_request_keys_and_release_keys_wins() {
+    let shared = Arc::new(Shared::<u32>::default());
+    let handle = OverlayHandle { shared: shared.clone() };
+    handle.request_keys();
+    handle.release_keys();
+    let q = std::mem::take(&mut *shared.core.requests.lock().unwrap());
+    assert_eq!(q.keys, Some(KeyRequest::Release));
+    handle.release_keys();
+    handle.request_keys();
+    let q = std::mem::take(&mut *shared.core.requests.lock().unwrap());
+    assert_eq!(q.keys, Some(KeyRequest::Take));
+}
+
+#[test]
 fn handle_requests_collapse_and_updates_keep_their_order() {
     let shared = Arc::new(Shared::<u32>::default());
     let handle = OverlayHandle { shared: shared.clone() };
@@ -519,7 +533,7 @@ fn overlay_occluded_runs_due_timers_without_frames() {
 fn uncovering_an_overlay_keeps_its_outstanding_retry() {
     use crate::window::{Missed, OCCLUDED_RETRY};
     #[derive(Default)]
-    struct State { polls: usize }
+    struct State;
     fn view(_: &State, _: &mut Cx<State>) -> El { crate::el() }
     fn poll(_: &mut State, _: f64, _: &mut Tx) -> bool { false }
     let app = AppSpec { poll: Some(poll), ..AppSpec::new("uncovered", (30.0, 20.0), State::default, view) };
@@ -563,7 +577,7 @@ fn overlay_misses_back_off_until_their_retry() {
     overlay.presence = Presence::Shown { occluded: false };
     let t0 = crate::time::now();
     overlay.rt.wall_start = Some(t0);
-    overlay.rt.frame.set_test_clock(crate::Clock::manual(60.0));
+    overlay.rt.frame.set_test_clock(crate::ManualClock::new(60.0));
 
     overlay.missed_at(Missed::Timeout, false, false, t0);
     assert_eq!(overlay.rt.state.polls, 1, "the missed frame still polls");
@@ -702,10 +716,10 @@ fn overlay_setup_runs_once_with_a_waker_that_redraws_the_overlay() {
     let before = loop_wakes.load(Ordering::SeqCst);
     let state = &mut overlay.rt.state;
     let cache = state.cache.as_ref().unwrap();
-    let _a = cache.rgba(1, 1, vec![1, 2, 3, 255]);
-    let _b = cache.rgba(1, 1, vec![4, 5, 6, 255]);
+    let a = cache.rgba(1, 1, vec![1, 2, 3, 255]);
+    let b = cache.rgba(1, 1, vec![4, 5, 6, 255]);
+    assert!(a.wait().is_ok() && b.wait().is_ok());
     rx.recv_timeout(Duration::from_secs(5)).expect("the decodes wake the event loop");
-    std::thread::sleep(Duration::from_millis(100));
     assert_eq!(loop_wakes.load(Ordering::SeqCst), before + 1, "one loop wake until the overlay takes it");
     assert!(take(&mut overlay).0.woken);
     assert!(loop_wakes.load(Ordering::SeqCst) >= 2);
@@ -731,7 +745,7 @@ fn overlay_compositor_observes_prewarm_and_each_rendered_frame() {
     let spec = OverlaySpec::new("trace", app.size, view).options(OverlayOptions { prewarm: true, ..Default::default() })
         .compositor(Trace(trace.clone()));
     let (mut overlay, _) = Overlay::new(spec, 8.0, &app);
-    let gpu = Arc::new(Gpu::headless());
+    let Some(gpu) = Gpu::test_headless().map(Arc::new) else { return };
     overlay.renderer = Some(Renderer::new(&gpu.device, OFFSCREEN_FORMAT));
     overlay.gpu = Some(gpu.clone());
     overlay.rt.transparent = true;
@@ -835,8 +849,21 @@ fn a_turn_whose_frame_is_not_due_never_waits_on_the_present_thread() {
     let at = crate::time::now();
     assert_eq!(frame::claim(Some(Opportunity::Tick(at)), || waits += 1), Some(Some(at)));
     assert_eq!(frame::claim(Some(Opportunity::Now), || waits += 1), Some(None));
+    assert_eq!(frame::claim(Some(Opportunity::UrgentNow), || waits += 1), Some(None));
     assert_eq!(frame::claim(None, || waits += 1), Some(None));
-    assert_eq!(waits, 3);
+    assert_eq!(waits, 4);
+}
+
+#[test]
+fn overlay_update_urgent_latches_and_consumes_urgent_frame() {
+    let mut overlay = width_overlay("urgent overlay");
+    let handle = OverlayHandle { shared: overlay.shared.clone() };
+    handle.update_urgent(|w, _| *w = 42.0);
+    let updates = std::mem::take(&mut *overlay.shared.updates.lock().unwrap());
+    for f in updates { let _ = overlay.rt.update_if(f); }
+    assert_eq!(overlay.rt.state, 42.0);
+    assert!(overlay.rt.core_mut().take_urgent_frame());
+    assert!(!overlay.rt.core_mut().take_urgent_frame());
 }
 
 #[test]

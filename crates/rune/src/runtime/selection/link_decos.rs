@@ -102,7 +102,7 @@ impl LinkFx {
                         out[idx].color = c;
                     } else {
                         let idx = out.len();
-                        out.push(PaintedDeco { deco: Deco { rect: [x0, y, w, s.max(1.0)], color: c, radius: 0.0 }, ring: None, byte: 0 });
+                        out.push(PaintedDeco { deco: Deco { rect: [x0, y, w, s.max(1.0)], color: c, radius: 0.0 }, ring: None, corners: None, byte: 0 });
                         if let Some(index) = ul_index.as_mut() {
                             index.insert(idx, &out[idx]);
                         }
@@ -139,6 +139,7 @@ fn scan_line_metrics(line: &parley::Line<'_, Ink>, a: u32, b: u32) -> (f32, f32)
     for run in line.runs() {
         #[cfg(test)]
         count_link_bg_run_visit();
+        if crate::text::is_hidden_size(run.font_size()) { continue; }
         let r = run.text_range();
         if r.start < b as usize && (a as usize) < r.end {
             let fm = run.font_metrics();
@@ -168,12 +169,13 @@ impl LineMetricsCache {
             return m;
         }
         let runs = self.lines.entry(line).or_insert_with(|| {
-            let mut v: Vec<LineRun> = l.runs().map(|run| {
+            let mut v: Vec<LineRun> = l.runs().filter_map(|run| {
                 #[cfg(test)]
                 count_link_bg_run_visit();
+                if crate::text::is_hidden_size(run.font_size()) { return None; }
                 let r = run.text_range();
                 let fm = run.font_metrics();
-                LineRun { start: r.start, end: r.end, max_end: r.end, asc: fm.ascent, desc: fm.descent.abs() }
+                Some(LineRun { start: r.start, end: r.end, max_end: r.end, asc: fm.ascent, desc: fm.descent.abs() })
             }).collect();
             v.sort_unstable_by_key(|r| r.start);
             let mut max_end = 0;
@@ -274,7 +276,7 @@ fn apply_bg_matches(
         return None;
     }
     let idx = out.len();
-    out.push(PaintedDeco { deco: Deco { rect, color: p.bg.unwrap_or(Color::TRANSPARENT), radius: 4.0 * s }, ring, byte });
+    out.push(PaintedDeco { deco: Deco { rect, color: p.bg.unwrap_or(Color::TRANSPARENT), radius: 4.0 * s }, ring, corners: None, byte });
     Some(idx)
 }
 

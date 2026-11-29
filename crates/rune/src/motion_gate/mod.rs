@@ -1,10 +1,13 @@
 //! A motion gate for an app's own tests: drive the real app headless on the virtual clock, record
 //! every element's presented rect, visible part and opacity each frame, and list what a person
-//! would see go wrong (see [`check`] and [`RULES`]).
+//! would see go wrong (see [`check()`] and [`RULES`]).
 //!
 //! An app lists cells, one scenario in one circumstance each, and runs them in a test:
 //!
-//! ```ignore
+//! ```no_run
+//! # use rune::{Cx, El, Env, Runtime, el};
+//! # #[derive(Default)] struct State;
+//! # fn view(_: &State, _: &mut Cx<State>) -> El { el().key("add").size(40.0, 40.0) }
 //! use rune::motion_gate::{self, AllowRow, Job, Run};
 //!
 //! const ALLOW: &[AllowRow] = &[
@@ -20,10 +23,10 @@
 //!     r.rec
 //! }
 //!
-//! #[test]
 //! fn motion_gate() {
 //!     motion_gate::gate_rows(vec![("add-row/wide".into(), Box::new(add_row) as Job)], ALLOW);
 //! }
+//! # motion_gate();
 //! ```
 //!
 //! [`gate`] reads its settings from the environment, which `scripts/motion-audit/gate` sets:
@@ -49,7 +52,9 @@
 pub mod check;
 mod gate;
 
-pub use check::{Finding, RULES, Recording, Rule, Snap, Track, check, dump, rule, sheet, short};
+pub use check::{Finding, Handover, RULES, Recording, Rule, Snap, Track, check, dump, rule, short};
+#[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
+pub use check::sheet;
 pub use gate::{Allow, AllowRow, Cell, Job, Report, allowed, gate, gate_rows, report, report_rows, run};
 pub(crate) use gate::evidence;
 
@@ -96,7 +101,11 @@ fn sample(rt: &mut crate::runtime::RuntimeCore, rec: &mut Recording, raster: &mu
     rec.commits(rt.scrolling(), why);
     let els: Vec<ElementInfo> = rt.elements();
     let paints = rt.paints();
+    let frame = rec.frames;
     rec.sample_with(&els, Some(&paints));
+    for h in rt.matched_handovers() {
+        rec.handover(frame, h.from, h.to, h.from_rect, h.to_rect);
+    }
     let grid = grid.unwrap_or_else(|| raster.of(rt, rec.size));
     rec.grid(Some(grid));
     rec.tips.resize(rec.frames.saturating_sub(1), None);

@@ -7,7 +7,12 @@
 //! (macOS, Windows, X11) and destroys it on Wayland, where a hidden toplevel doesn't exist;
 //! the GPU device and renderer stay either way.
 //!
-//! ```ignore
+//! ```no_run
+//! # use rune::{AppSpec, el};
+//! # struct State { snapshot: String }
+//! # enum Request { Activate(String), Snapshot(String), Quit }
+//! # fn requests() -> Vec<Request> { Vec::new() }
+//! # let spec = AppSpec::new("App", (640.0, 480.0), || State { snapshot: String::new() }, |_, _| el());
 //! let app = rune::App::new(spec).windowless().keep_running();
 //! let handle = app.handle();
 //! std::thread::spawn(move || {
@@ -27,25 +32,46 @@ use std::sync::Arc;
 use crate::el::Tx;
 use crate::tooling::{AppSpec, Args};
 
+#[path = "app/observability.rs"]
+mod observability;
+#[path = "app/close.rs"]
+mod close;
+pub use close::CloseResponse;
+#[doc(hidden)]
+pub use close::{CloseRequestHook, CloseRequestOutput};
+#[path = "app/quit_request.rs"]
+mod quit_request;
+pub use quit_request::QuitResponse;
 #[path = "app/web.rs"]
 mod web;
+pub use web::{GpuFallback, GpuFallbackStage};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web::with_font;
+pub(crate) use web::OnGpuFallback;
 
 pub(crate) type Update<S> = Box<dyn FnOnce(&mut S, &mut Tx) -> bool + Send>;
 /// `App::on_window`'s hook, run after each native window creation.
 pub(crate) type OnWindow = Box<dyn FnMut(&crate::WindowHandle)>;
+/// `App::on_display_close`'s hook, run once on the UI thread before the event loop drops windows
+/// and closes the native display connection.
+pub(crate) type OnDisplayClose = Box<dyn FnOnce()>;
+/// `App::on_displays`'s hook, run on the UI thread whenever connected displays change.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) type OnDisplays = Box<dyn FnMut(&crate::DisplayEvent, &[crate::Display])>;
 
 /// `App::turn_scope`'s hooks.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct TurnScope<S> {
     pub(crate) enter: fn(&mut S),
     pub(crate) leave: fn(&mut S),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<S> Clone for TurnScope<S> {
     fn clone(&self) -> Self { *self }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<S> Copy for TurnScope<S> {}
 
 /// An `AppSpec` with its lifetime: by default it opens one window and quits when it closes,
@@ -58,35 +84,78 @@ pub struct App<S: 'static> {
     argv: Option<Vec<String>>,
     pub(crate) open: bool,
     pub(crate) release_gpu: bool,
+    pub(crate) cpu_first: crate::CpuFirst,
+    pub(crate) keyboard_dispatch: crate::KeyboardDispatch,
+    pub(crate) resize_sync: crate::ResizeSync,
+    pub(crate) gpu_loss_policy: crate::GpuLossPolicy,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) gpu_loss_latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>,
+    pub(crate) prewarm_effects: crate::PrewarmEffects,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) accessory: bool,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) standard_menus: bool,
     pub(crate) keep_running: bool,
+    pub(crate) on_close_request: Option<CloseRequestHook<S>>,
+    pub(crate) on_quit_request: Option<fn(&mut S, &mut Tx) -> QuitResponse>,
     pub(crate) on_close: Option<fn(&mut S, &mut Tx)>,
-    pub(crate) on_close_request: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(crate) on_accessibility_action: Option<fn(&mut S, accesskit::ActionRequest, &mut Tx)>,
     pub(crate) on_accessibility_active: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_quit: Option<fn(&mut S, &mut Tx)>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) turn_scope: Option<TurnScope<S>>,
     pub(crate) on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(crate) on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
     pub(crate) on_open_url: Option<crate::open_url::incoming::OnOpenUrl<S>>,
+    pub(crate) on_open_files: Option<crate::open_url::incoming::OnOpenFiles<S>>,
     pub(crate) shared: Arc<Shared<S>>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) has_overlays: bool,
     pub(crate) windows: Vec<crate::AnyWindowSpec>,
     pub(crate) on_window: Option<OnWindow>,
     pub(crate) on_ready: Option<OnWindow>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) on_window_geometry: Option<crate::window::geometry::OnWindowGeometry<S>>,
+    pub(crate) placement: crate::window::placement::AppPlacement<S>,
+    pub(crate) on_display_close: Option<OnDisplayClose>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) on_displays: Option<OnDisplays>,
     pub(crate) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
+    pub(crate) on_frame_presented: Option<crate::frame::presented::OnFramePresented>,
     pub(crate) on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>>,
+    pub(crate) observability: crate::frame::stage::WindowObservability,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) ambient_period: Option<std::time::Duration>,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) unfocused_period: Option<std::time::Duration>,
+    /// `App::layout_seed`'s seed and keeper; only desktop windows use them.
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    pub(crate) layout_seed: Option<crate::LayoutSeed>,
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    pub(crate) keep_layout: Option<Box<dyn FnMut(crate::LayoutSeed)>>,
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) same_tab_router: Option<Box<dyn Fn(&str) -> bool>>,
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) on_gpu_fallback: Option<OnGpuFallback>,
     pub(crate) macos_window: crate::MacWindowOptions,
+    pub(crate) windows_window: crate::WindowsWindowOptions,
+    pub(crate) exclude_from_capture: Option<bool>,
+    pub(crate) color_scheme: crate::ColorScheme,
+    pub(crate) window_backdrop: crate::WindowBackdrop,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) frame_latency: Option<u32>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) wide_color: bool,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) vsync: bool,
     pub(crate) compositor: Option<Box<dyn crate::compose::Compositor<S>>>,
     pub(crate) window_options: crate::WindowOptions,
     pub(crate) canvas_id: Option<String>,
     pub(crate) full_viewport: bool,
     pub(crate) fit_content_height: bool,
+    pub(crate) resize_anchor: crate::ResizeAnchor,
     pub(crate) web_document: bool,
     /// `App::font_url`'s fonts, which a web app fetches before its first frame.
     #[cfg(target_arch = "wasm32")]
@@ -104,6 +173,8 @@ pub struct App<S: 'static> {
     /// `playground::attach`, set by `App::playground`: a window calls it through this, so an app
     /// without a playground doesn't link it.
     pub(crate) attach_playground: Option<crate::playground::Attach<S>>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) settle_ready: Option<settle::SettleReady<S>>,
 }
 
 impl<S: 'static> App<S> {
@@ -118,32 +189,65 @@ impl<S: 'static> App<S> {
             argv: None,
             open: true,
             release_gpu: false,
+            cpu_first: crate::CpuFirst::Auto,
+            keyboard_dispatch: crate::KeyboardDispatch::Batched,
+            resize_sync: crate::ResizeSync::Auto,
+            gpu_loss_policy: crate::GpuLossPolicy::Recover,
+            #[cfg(not(target_arch = "wasm32"))]
+            gpu_loss_latch: None,
+            prewarm_effects: crate::PrewarmEffects::NONE,
             accessory: false,
             standard_menus: false,
             keep_running: false,
-            on_close: None,
             on_close_request: None,
+            on_quit_request: None,
+            on_close: None,
             on_accessibility_action: None,
             on_accessibility_active: None,
             on_quit: None,
+            #[cfg(not(target_arch = "wasm32"))]
             turn_scope: None,
             on_rest: None,
             on_reopen: None,
             on_open_url: None,
+            on_open_files: None,
             shared,
+            #[cfg(not(target_arch = "wasm32"))]
             overlays: Vec::new(),
+            #[cfg(target_arch = "wasm32")]
+            has_overlays: false,
             windows: Vec::new(),
             on_window: None,
             on_ready: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            on_window_geometry: None,
+            placement: Default::default(),
+            on_display_close: None,
+            on_displays: None,
             on_frame_encoded: None,
+            on_frame_presented: None,
             on_frame_drawn: None,
+            observability: crate::frame::stage::WindowObservability::default(),
+            ambient_period: None,
+            unfocused_period: None,
+            layout_seed: None,
+            keep_layout: None,
             same_tab_router: None,
+            on_gpu_fallback: None,
             macos_window: crate::MacWindowOptions::default(),
+            windows_window: crate::WindowsWindowOptions::default(),
+            exclude_from_capture: None,
+            color_scheme: crate::ColorScheme::System,
+            window_backdrop: crate::WindowBackdrop::None,
+            frame_latency: None,
+            wide_color: false,
+            vsync: true,
             compositor: None,
             window_options: crate::WindowOptions::default(),
             canvas_id: None,
             full_viewport: false,
             fit_content_height: false,
+            resize_anchor: crate::ResizeAnchor::TopLeft,
             web_document: false,
             #[cfg(target_arch = "wasm32")]
             font_urls: Vec::new(),
@@ -155,6 +259,7 @@ impl<S: 'static> App<S> {
             runtime: RuntimeConfig::default(),
             playground: None,
             attach_playground: None,
+            settle_ready: None,
         }
     }
 
@@ -167,12 +272,88 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// How this app's windows rasterise and place glyphs (see [`crate::FontSmoothing`]):
-    /// `On` by default on macOS and in a Mac's browser, `Off` elsewhere (CoreGraphics' pipeline
-    /// without font smoothing's dilation, as `-webkit-font-smoothing: antialiased` draws).
+    /// Maximum number of native `El::system_material` views this window may host at once
+    /// (default [`crate::MAX_NATIVE_MATERIALS`], clamped to 64).
+    ///
+    /// Visible material elements past this limit draw their fallback fill (or neutral tint),
+    /// report [`ElementInfo::material_fallback`](crate::ElementInfo::material_fallback), emit
+    /// `"materialFallback": true` in `--tree` JSON, and log a one-time notice to stderr when
+    /// native materials are active. Passing `0` disables native material views for this window.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Notifications", (360.0, 520.0), || (), |_, _| el()))
+    ///     .max_native_materials(8)
+    ///     .run();
+    /// ```
+    pub fn max_native_materials(mut self, max: usize) -> Self {
+        self.runtime.max_native_materials = crate::system_material::clamp_max_native_materials(max);
+        self
+    }
+
+    /// Cap the wake rate (Hz) used when `El::reveal` word fades are the only active animation
+    /// (`0.0`, default = full display rate; positive finite values clamp to at least `1.0` Hz,
+    /// non-positive or non-finite values normalize to `0.0`).
+    ///
+    /// `30.0` Hz is recommended because it divides both 60 Hz and 120 Hz displays cleanly without
+    /// beat judder (Apple WWDC21 Session 10147), though any positive rate (such as `40.0`) is
+    /// accepted. When another animation runs alongside a word fade, the fade rides along at that
+    /// animation's full rate; once the fade finishes, the runtime clears its wake and draws
+    /// nothing at rest. Applies across macOS, Windows, Linux, and web.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, text};
+    ///
+    /// let spec = AppSpec::new("Chat", (720.0, 540.0), String::new, |s, _| {
+    ///     text(s.as_str()).wrap().reveal(0.2)
+    /// });
+    /// App::new(spec).reveal_fps(30.0).run();
+    /// ```
+    pub fn reveal_fps(mut self, fps: f32) -> Self {
+        self.runtime.reveal_fps = RuntimeConfig::<S>::normalize_reveal_fps(fps);
+        self
+    }
+
+    /// How this app's windows and overlays rasterise and place glyphs (see [`crate::FontSmoothing`]):
+    /// `On` by default on macOS and in a Mac's browser, `WindfoilChromium` elsewhere.
+    /// `ConfiguredOverlay::font_smoothing` overrides it per overlay, and
     /// `Tx::set_font_smoothing` switches it while running.
     pub fn font_smoothing(mut self, mode: crate::FontSmoothing) -> Self {
         self.runtime.font_smoothing = mode;
+        #[cfg(not(target_arch = "wasm32"))]
+        for overlay in &mut self.overlays {
+            overlay.inherit_font_smoothing(mode);
+        }
+        self
+    }
+
+    /// Opt-in preferred colour emoji font family (or comma-separated CSS family list) tried first
+    /// for emoji graphemes (`Emoji_Presentation`, `U+FE0F`, ZWJ sequences, keycaps, skin tones,
+    /// and regional-indicator flags) across every text slot (`Family::Sans`, `Family::Mono`,
+    /// `Family::SystemMono`, `Family::Named`, and inline mono spans).
+    ///
+    /// Precedence for emoji graphemes is: this explicit `emoji_family` first, then any colour
+    /// emoji font explicitly named in the active family stack (`AppSpec::families`,
+    /// `Tx::set_font_families`, or `Family::Named`), then the lazily loaded system emoji font,
+    /// then the active text stack. Plain text symbols without `U+FE0F` (such as `❤` or
+    /// `☺\u{FE0E}`) keep their monochrome text faces. Uncovered emoji still fall back to the
+    /// system emoji font, and the system emoji font is not loaded when every emoji in a string is
+    /// already covered.
+    ///
+    /// Passing an empty or whitespace-only string normalizes to `None` (default system emoji
+    /// fallback). Switch or clear at runtime with [`Tx::set_emoji_family`] or
+    /// [`Runtime::set_emoji_family`](crate::Runtime::set_emoji_family).
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// let spec = AppSpec::new("Chat", (640.0, 480.0), || (), |_, _| el());
+    /// App::new(spec).emoji_family("Twemoji").run();
+    /// ```
+    pub fn emoji_family(mut self, family: impl Into<String>) -> Self {
+        let family = family.into();
+        self.runtime.emoji_family = crate::text::normalize_emoji_family(Some(&family));
         self
     }
 
@@ -194,7 +375,7 @@ impl<S: 'static> App<S> {
     /// Native options for this app's window (size limits, resizability, ...). `WindowSpec::from_app`
     /// starts from them, and `WindowSpec::options` replaces them.
     pub fn window_options(mut self, options: crate::WindowOptions) -> Self {
-        self.window_options = options;
+        self.window_options = options; self.placement.override_from_options(&self.window_options);
         self
     }
 
@@ -247,6 +428,35 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Opt into hardware media transport keys ([`Key::Media`](crate::Key::Media): Play/Pause,
+    /// Play, Pause, Next, Previous, Stop, Fast Forward, Rewind) in `on_key`, `El::on_key`,
+    /// `El::on_key_preview`, `El::on_key_up`, and `Chord`.
+    ///
+    /// Off by default so apps that do not control media playback receive no new keys and, on
+    /// macOS, never install the local `NSEventTypeSystemDefined` monitor that claims system
+    /// media keys while the window is key. Text fields ignore media keys so they still reach
+    /// `on_key` while typing.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, Key, MediaKey, el};
+    ///
+    /// let spec = AppSpec {
+    ///     on_key: Some(|playing: &mut bool, ev, _| {
+    ///         if ev.key == Key::Media(MediaKey::PlayPause) {
+    ///             *playing = !*playing;
+    ///             return true;
+    ///         }
+    ///         false
+    ///     }),
+    ///     ..AppSpec::new("Player", (480.0, 320.0), || false, |_, _| el())
+    /// };
+    /// App::new(spec).media_keys().run();
+    /// ```
+    pub fn media_keys(mut self) -> Self {
+        self.runtime.media_keys = true;
+        self
+    }
+
     /// Tab and Shift-Tab visit every focusable control, buttons included, whatever the system's
     /// keyboard navigation setting. Off (the default), Tab follows macOS: with Keyboard
     /// navigation off it visits only text fields and lists.
@@ -257,14 +467,118 @@ impl<S: 'static> App<S> {
 
     /// Native and portable options together, including `WindowOptions::launcher_panel()`.
     pub fn configured_options(mut self, options: crate::ConfiguredWindowOptions) -> Self {
-        self.window_options = options.options;
+        self.window_options = options.options; self.placement.override_from_options(&self.window_options);
         self.macos_window = options.native;
+        self.windows_window = options.windows;
         self
     }
 
     /// Native window policy, also retained by a single-window App.
     pub fn macos_window(mut self, options: crate::MacWindowOptions) -> Self {
         self.macos_window = options;
+        self
+    }
+
+    /// Win32 native window policy, retained across recreation and ignored on other platforms.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, WindowsWindowOptions, el};
+    ///
+    /// App::new(AppSpec::new("Panel", (320.0, 200.0), || (), |_, _| el()))
+    ///     .windows_window(WindowsWindowOptions::default().no_activate(true).tool_window(true))
+    ///     .run();
+    /// ```
+    pub fn windows_window(mut self, options: crate::WindowsWindowOptions) -> Self {
+        self.windows_window = options;
+        self
+    }
+
+    /// Excludes this window from screen captures on Windows (`WDA_EXCLUDEFROMCAPTURE`) and macOS
+    /// (`NSWindowSharingNone`), applied before the window first shows and reapplied on native
+    /// recreation. `false` explicitly restores normal capture visibility. Ignored on Linux and web.
+    ///
+    /// When set, this takes precedence over `WindowsWindowOptions::exclude_from_capture` and
+    /// `MacWindowOptions::exclude_from_capture`; when unset, those platform options still apply.
+    /// Toggle at runtime with [`WindowHandle::set_exclude_from_capture`](crate::WindowHandle::set_exclude_from_capture).
+    /// Capture exclusion is native best effort, not a security boundary.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Private Notes", (480.0, 360.0), || (), |_, _| el()))
+    ///     .exclude_from_capture(true)
+    ///     .run();
+    /// ```
+    pub fn exclude_from_capture(mut self, exclude: bool) -> Self {
+        self.exclude_from_capture = Some(exclude);
+        self
+    }
+
+    /// Preferred native light or dark chrome for this window, applied on creation and retained
+    /// across native recreation. Defaults to [`ColorScheme::System`](crate::ColorScheme::System).
+    ///
+    /// On Windows this controls the native titlebar (`DWMWA_USE_IMMERSIVE_DARK_MODE`), on macOS
+    /// `NSWindow.appearance`, on Wayland client-side decorations, and on X11
+    /// `_GTK_THEME_VARIANT`. Update at runtime with
+    /// [`Tx::set_color_scheme`](crate::Tx::set_color_scheme) or
+    /// [`WindowHandle::set_color_scheme`](crate::WindowHandle::set_color_scheme), or override
+    /// the whole app with [`AppHandle::set_color_scheme`](crate::AppHandle::set_color_scheme).
+    /// Ignored on web and headless.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, ColorScheme, el};
+    ///
+    /// App::new(AppSpec::new("Notes", (480.0, 360.0), || (), |_, _| el()))
+    ///     .color_scheme(ColorScheme::Dark)
+    ///     .run();
+    /// ```
+    pub fn color_scheme(mut self, scheme: crate::ColorScheme) -> Self {
+        self.color_scheme = scheme;
+        self
+    }
+
+    /// Opt-in whole-window system backdrop material ([`WindowBackdrop`](crate::WindowBackdrop)),
+    /// applied on creation and retained across native window recreation. Defaults to
+    /// [`WindowBackdrop::None`](crate::WindowBackdrop::None).
+    ///
+    /// On Windows 11 Build 22621+ transparent DirectComposition GPU windows
+    /// (`WindowOptions { transparent: true, .. }`), this applies the documented
+    /// `DWMWA_SYSTEMBACKDROP_TYPE` attribute. Views read [`Cx::window_backdrop`](crate::Cx::window_backdrop)
+    /// to see whether the OS accepted the backdrop attribute.
+    ///
+    /// By Microsoft design, Windows draws Mica, Mica Alt, and Desktop Acrylic only while the window
+    /// is the foreground window and shows its own solid neutral fallback when unfocused (so a
+    /// non-activating window or overlay that never takes focus never shows the live material, even
+    /// while `cx.window_backdrop().is_active()` is `true`). Pair `cx.window_backdrop()` with
+    /// [`App::on_focus`](Self::on_focus) or [`El::on_window_focus`](crate::El::on_window_focus)
+    /// when a view needs to distinguish "backdrop active and focused" from "backdrop active".
+    /// Update at runtime with [`Tx::set_window_backdrop`](crate::Tx::set_window_backdrop) or
+    /// [`WindowHandle::set_window_backdrop`](crate::WindowHandle::set_window_backdrop).
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, Color, WindowBackdrop, WindowOptions, el};
+    ///
+    /// struct State { focused: bool }
+    ///
+    /// let opts = WindowOptions { transparent: true, ..Default::default() };
+    /// let spec = AppSpec::new("Notes", (800.0, 600.0), || State { focused: true }, |s, cx| {
+    ///     // Check `s.focused` as well if you want a custom fill instead of Windows' flat
+    ///     // unfocused fallback while the window is in the background.
+    ///     let bg = if cx.window_backdrop().is_active() && s.focused {
+    ///         Color::TRANSPARENT
+    ///     } else {
+    ///         rune::tok::theme(cx.system_dark()).bg
+    ///     };
+    ///     el().w_full().h_full().fill(bg)
+    /// });
+    /// App::new(spec)
+    ///     .window_options(opts)
+    ///     .window_backdrop(WindowBackdrop::Mica)
+    ///     .on_focus(|s, focused, _| s.focused = focused)
+    ///     .run();
+    /// ```
+    pub fn window_backdrop(mut self, backdrop: crate::WindowBackdrop) -> Self {
+        self.window_backdrop = backdrop;
         self
     }
 
@@ -282,8 +596,14 @@ impl<S: 'static> App<S> {
     /// session's worktree and branch while Alt is down. Return nothing: it can't take the key
     /// from anyone, and [`Tx::live_only`] says the view reads nothing that changed.
     ///
-    /// ```ignore
+    /// ```
+    /// # use rune::{AppSpec, el};
+    /// # struct App { alt_held: bool }
+    /// # let spec = AppSpec::new("App", (640.0, 480.0), || App { alt_held: false }, |_, _| el());
+    /// # let app = rune::App::new(spec);
+    /// # let _ =
     /// app.on_modifiers(|s: &mut App, mods, _| s.alt_held = mods.alt)
+    /// # ;
     /// ```
     pub fn on_modifiers(mut self, f: fn(&mut S, crate::Mods, &mut Tx)) -> Self {
         self.runtime.on_mods = Some(f);
@@ -326,14 +646,60 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Fallback handler for a text field's context menu (right-click, Menu key, Shift+F10) on
+    /// platforms where [`crate::popup_menu_supported`] is false (such as Linux).
+    ///
+    /// When set and `!popup_menu_supported()`, Rune hands the ready-built
+    /// [`crate::FieldMenuRequest`] to `f` instead of queuing a native pop-up menu, so the app
+    /// can render it in-window (for example with `rune_kit::Menu`) and answer with
+    /// [`Tx::resolve_field_menu`]. On macOS and Windows (`popup_menu_supported()` is true),
+    /// native field menus continue to open as usual and `f` is not called.
+    ///
+    /// ```
+    /// use rune::{App, AppSpec, FieldMenuRequest, Tx, el};
+    ///
+    /// struct S { menu: Option<FieldMenuRequest> }
+    /// let _app = App::new(AppSpec::new("Notes", (480.0, 320.0), || S { menu: None }, |_, _| el()))
+    ///     .on_field_menu(|s: &mut S, req: FieldMenuRequest, _tx: &mut Tx| {
+    ///         s.menu = Some(req);
+    ///     });
+    /// ```
+    pub fn on_field_menu(mut self, f: fn(&mut S, crate::FieldMenuRequest, &mut Tx)) -> Self {
+        self.runtime.on_field_menu = Some(f);
+        self
+    }
+
     /// Adds a transparent overlay with its own state, hidden until `OverlayHandle::show`.
     /// Bare specs preserve primary-display edge placement and never request key focus;
     /// `OverlaySpec::options` selects displays, placement and native input policy.
-    /// Uses this app's fonts. Headless runs don't draw overlays.
+    /// Uses this app's fonts and font smoothing (`ConfiguredOverlay::font_smoothing` overrides it).
+    /// Headless runs don't draw overlays.
     pub fn overlay<T: 'static>(&mut self, spec: impl Into<crate::ConfiguredOverlay<T>>, state: T) -> crate::overlay::OverlayHandle<T> {
-        let (overlay, handle) = crate::overlay::OverlayHost::new(spec.into(), state, &self.spec);
-        self.overlays.push(Box::new(overlay));
-        handle
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut configured = spec.into();
+            if configured.runtime.emoji_family.is_none() {
+                configured.runtime.emoji_family = self.runtime.emoji_family.clone();
+            }
+            let defaults = crate::overlay::AppOverlayDefaults {
+                font_smoothing: self.runtime.font_smoothing,
+                wheel_glide: self.runtime.wheel_glide,
+                wheel_line: self.runtime.wheel_line,
+            };
+            let (mut overlay, handle) = crate::overlay::OverlayHost::new(configured, state, &self.spec, defaults);
+            overlay.set_prewarm_effects(self.prewarm_effects);
+            if let Some(latch) = &self.gpu_loss_latch {
+                overlay.set_gpu_loss_latch(Some(Arc::clone(latch)));
+            }
+            self.overlays.push(Box::new(overlay));
+            handle
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (spec, state);
+            self.has_overlays = true;
+            crate::overlay::OverlayHandle::disconnected()
+        }
     }
 
     /// Adds an ordinary window with its own state type to this app's event loop, such as a
@@ -375,8 +741,8 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Closing the window keeps the app, its state and its event loop running until
-    /// `AppHandle::quit` or `Tx::quit`.
+    /// Closing the window, or a failed window creation, keeps the app and event loop running
+    /// until `AppHandle::quit` or `Tx::quit` (for tray apps and apps that retry on `window_error`).
     pub fn keep_running(mut self) -> Self {
         self.keep_running = true;
         self
@@ -390,6 +756,67 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Controls CPU-first startup and GPU handover for this app's window ([`crate::CpuFirst`]).
+    ///
+    /// Defaults to [`crate::CpuFirst::Auto`], which opens opaque Windows/Linux windows and
+    /// full-window web pages on `CpuPainter` before handing over to the GPU in the background.
+    /// [`crate::CpuFirst::Only`] keeps opaque windows on `CpuPainter` without starting background
+    /// GPU handover on idle (on Windows and Linux, a frame that hits a GPU-only feature still
+    /// triggers GPU handover so it can render; on web, stays on the 2D canvas without requesting
+    /// WebGPU/WebGL2). [`crate::CpuFirst::Off`] skips CPU-first startup and opens directly on the
+    /// GPU without falling back to the CPU renderer. Transparent windows always open on the GPU
+    /// on Windows and whenever a GPU surface can be made on Linux; on Linux under `Auto` or `Only`
+    /// (with automatic adapter selection), a visible transparent window whose pre-swapchain GPU
+    /// startup fails falls back to `CpuPainter` with alpha buffers (or 24-bit opaque if X11 gives
+    /// no 32-bit visual). Ignored on macOS, iOS, headless runs, and inline/document web pages.
+    ///
+    /// `RUNE_CPU_FIRST` (or `globalThis.RUNE_CPU_FIRST` on web) overrides this setting without a
+    /// rebuild (`0`/`off`, `only`, `auto`), matching `RUNE_GPU_BACKEND`.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, CpuFirst, el};
+    ///
+    /// App::new(AppSpec::new("Plan", (960.0, 640.0), || (), |_, _| el()))
+    ///     .cpu_first(CpuFirst::Only)
+    ///     .run();
+    /// ```
+    pub fn cpu_first(mut self, mode: crate::CpuFirst) -> Self {
+        self.cpu_first = mode;
+        self
+    }
+
+
+
+    /// Names the optional effect GPU pipelines this app's windows and overlays compile in the
+    /// background before their first use ([`PrewarmEffects`](crate::PrewarmEffects)): isolated
+    /// layers (`Rgba16Float`), `Blend::PlusLighter`, Gaussian layer blur, and
+    /// `El::backdrop_blur`. `true` names all four.
+    ///
+    /// Defaults to none, so an app pays no background pipeline-compile CPU, driver memory, or
+    /// worker thread for effects it never draws. Name the effects the app does draw so that
+    /// the first frame that shows one (a frosted button fading in mid-scroll) does not stall
+    /// while the driver compiles its pipelines: they compile on a low-priority thread once
+    /// the window has drawn its first frames and rests, and a frame that needs one sooner
+    /// compiles it as before, once. Ignored on `wasm32`.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, PrewarmEffects, el};
+    ///
+    /// App::new(AppSpec::new("Frosted", (640.0, 480.0), || (), |_, _| el()))
+    ///     .prewarm_effects(PrewarmEffects::BACKDROP_BLUR)
+    ///     .run();
+    /// ```
+    pub fn prewarm_effects(mut self, effects: impl Into<crate::PrewarmEffects>) -> Self {
+        self.prewarm_effects = effects.into();
+        #[cfg(not(target_arch = "wasm32"))]
+        for overlay in &mut self.overlays {
+            overlay.set_prewarm_effects(self.prewarm_effects);
+        }
+        self
+    }
+
     /// Draws with `backend` on macOS. Without a call, a Mac app draws with Rune's native Metal
     /// backend (the `metal-backend` feature, on by default), so `GpuBackend::Wgpu` opts out;
     /// `GpuBackend::Metal` needs the feature. `RUNE_GPU_BACKEND=wgpu` or `=metal` overrides it
@@ -400,6 +827,36 @@ impl<S: 'static> App<S> {
     /// calls `rune::prewarm_gpu_on`. Does nothing elsewhere.
     pub fn gpu_backend(self, backend: crate::GpuBackend) -> Self {
         crate::render::choose_gpu_backend(backend);
+        self
+    }
+
+    /// Sets the startup GPU suballocation policy for wgpu devices ([`crate::GpuMemoryPolicy`]).
+    ///
+    /// Without a call, Rune uses [`crate::GpuMemoryPolicy::MemoryUsage`]. Call this (or
+    /// [`crate::set_gpu_memory_policy`] before [`crate::prewarm_gpu`], [`crate::warm_gpu`], or
+    /// [`crate::warm_gpu_cache`]) to pick [`crate::GpuMemoryPolicy::Performance`] or a
+    /// [`crate::GpuMemoryPolicy::Manual`] block-size range before windows or overlays create
+    /// their GPU devices.
+    ///
+    /// Applies process-wide to every wgpu device created from here on, and restarts or discards
+    /// any prewarmed or parked device built under a different policy. Honored by D3D12 (Windows)
+    /// and Vulkan (Linux); ignored by Rune's native Metal backend, wgpu's Metal backend, and
+    /// web backends. Resources larger than a `Manual` block range still succeed via dedicated
+    /// allocations.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, GpuMemoryPolicy, el};
+    ///
+    /// App::new(AppSpec::new("Low memory", (640.0, 480.0), || (), |_, _| el()))
+    ///     .gpu_memory_policy(GpuMemoryPolicy::Manual {
+    ///         block_size: (4 * 1024 * 1024)..(8 * 1024 * 1024),
+    ///     })
+    ///     .run();
+    /// ```
+    pub fn gpu_memory_policy(self, policy: crate::GpuMemoryPolicy) -> Self {
+        crate::render::set_gpu_memory_policy(policy);
         self
     }
 
@@ -437,16 +894,6 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Runs when the user asks to close the window (its close button, the system's Close
-    /// command or shortcut), before anything closes. Return true to close now; false keeps the
-    /// window open, and the app closes it later with `Tx::close_window` or `AppHandle::close`,
-    /// which don't ask again. Closes the app makes itself and app quits never run it. Native
-    /// windows only.
-    pub fn on_close_request(mut self, f: fn(&mut S, &mut Tx) -> bool) -> Self {
-        self.on_close_request = Some(f);
-        self
-    }
-
     /// Runs when assistive technology asks something of a node in a foreign tree an element
     /// grafts ([`El::accessibility_graft`](crate::El::accessibility_graft)): the request's
     /// `target_tree` names the tree and `target_node` the node, in that tree's ids. Requests on
@@ -466,15 +913,17 @@ impl<S: 'static> App<S> {
     }
 
     /// Runs once in every open window when the app starts to quit, before any window closes
-    /// for it: `Tx::quit` or `AppHandle::quit` from any window, the last window closing (in the
-    /// windows still open), macOS Quit (⌘Q, the Dock, logout, restart and shutdown), and a
-    /// Windows logoff or shutdown (`WM_QUERYENDSESSION`, or `WM_ENDSESSION` when no query came
-    /// first), as Electron's `before-quit` and `session-end` do between them. Save what must
-    /// survive the quit here, synchronously: a Windows session may end the process once the
-    /// hooks returned. From then on [`crate::quitting`] holds, so an `on_close` that follows
-    /// (macOS, the end of a Windows session) can tell the app ending from its window closing
-    /// alone. A Windows shutdown another app refuses clears it, and a later quit runs this again.
-    /// What it asks of its `Tx` beyond state is moot once the loop ends. Native windows only.
+    /// for it, and in the last main window whose close ends the app (after its `on_close`):
+    /// `Tx::quit` or `AppHandle::quit` from any window, the last main window closing, macOS
+    /// Quit (⌘Q, the Dock, logout, restart and shutdown), and a Windows logoff or shutdown
+    /// (`WM_QUERYENDSESSION`, or `WM_ENDSESSION` when no query came first), as Electron's
+    /// `before-quit` and `session-end` do between them. Save what must survive the quit here,
+    /// synchronously: a Windows session may end the process once the hooks returned. From then
+    /// on [`crate::quitting`] holds, so an `on_close` that follows (macOS, the end of a Windows
+    /// session, or another window closing for the quit) can tell the app ending from its window
+    /// closing alone. A Windows shutdown another app refuses clears it, and a later quit runs
+    /// this again. What it asks of its `Tx` beyond state is moot once the loop ends. Native
+    /// windows only.
     pub fn on_quit(mut self, f: fn(&mut S, &mut Tx)) -> Self {
         self.on_quit = Some(f);
         self
@@ -484,8 +933,12 @@ impl<S: 'static> App<S> {
     /// (an event, a wake, a frame, a hook), and `leave` after it, so state the app's windows
     /// share can move into the state of the window whose turn it is and back. The windows of
     /// one event loop take turns, never two at once. Native windows only.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     pub fn turn_scope(mut self, enter: fn(&mut S), leave: fn(&mut S)) -> Self {
-        self.turn_scope = Some(TurnScope { enter, leave });
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.turn_scope = Some(TurnScope { enter, leave }); }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (enter, leave);
         self
     }
 
@@ -500,8 +953,9 @@ impl<S: 'static> App<S> {
     /// in an accessory app. With several windows, every window's hook runs, in window order,
     /// and any true skips the default. Windows: runs when the app is launched again without a
     /// link while it runs, once `rune::single_instance` made it the app's one process; the
-    /// default then also brings the front window forward, restored. Never called on other
-    /// platforms. Headless scripts deliver it with `{"reopen": true}`.
+    /// default then also brings the front window forward, restored. Linux: the same, and on
+    /// `org.freedesktop.Application.Activate`; the default uses the launch's activation token.
+    /// Never called on other platforms. Headless scripts deliver it with `{"reopen": true}`.
     pub fn on_reopen(mut self, f: fn(&mut S, bool, &mut Tx) -> bool) -> Self {
         self.on_reopen = Some(f);
         self
@@ -520,19 +974,44 @@ impl<S: 'static> App<S> {
     /// Windows: the links among the launch arguments (`scheme://…`), as Windows passes a link to
     /// the process it starts, and with `rune::single_instance` the links of every later launch,
     /// which that launch hands to this process instead of opening a window. The app registers its
-    /// scheme itself (`HKEY_CURRENT_USER\Software\Classes\<scheme>`, usually at install). Never
-    /// called on other platforms (Linux passes links to a new process as arguments).
+    /// scheme itself (`HKEY_CURRENT_USER\Software\Classes\<scheme>`, usually at install), and
+    /// names it with `rune::url_schemes` so only arguments on it are links: without that a flag's
+    /// URL value (`--server http://localhost:4096`) is one too. Linux: the same (never a `file:`
+    /// URI), and `org.freedesktop.Application.Open`'s links; see the README. Never called on
+    /// other platforms.
     pub fn on_open_url(mut self, f: fn(&mut S, &str, &mut Tx)) -> Self {
         self.on_open_url = Some(f);
         self
     }
 
-    /// On web, routes [`Tx::open_url_same_tab`] links inside a single-page app: `route` gets the
-    /// absolute URL of each link on the page's own origin and returns true when it handled it
-    /// (`history.pushState` and a render), or false to let the browser load it with
-    /// `location.assign`. Links to other origins always load. Ignored on native.
-    pub fn same_tab_router(mut self, route: impl Fn(&str) -> bool + 'static) -> Self {
-        self.same_tab_router = Some(Box::new(route));
+    /// macOS: runs on the main thread with each batch of files the system opens with this app
+    /// (Finder double-click or "Open With", files dropped on the Dock icon, or `open -a MyApp
+    /// file.ext`), including the `kAEOpenDocuments` (`'odoc'`) Apple Event that launched it,
+    /// which runs before the window's first frame. Each batch runs in arrival order as an
+    /// `AppHandle::update`, so a window it opens through a handle opens in the same turn. Never
+    /// called with an empty slice (non-file URLs in the event are skipped). Paths come from
+    /// outside the app, so validate them before acting. Bringing a window forward is up to the app
+    /// (`AppHandle::open`). The app's bundle must declare its document types
+    /// (`CFBundleDocumentTypes`, see the README). With several windows whose apps have the hook,
+    /// the first still running receives files.
+    ///
+    /// Linux: the `file://` URIs among the launch arguments (`Exec=myapp %U`, not `%F`), with
+    /// `rune::single_instance` a later launch's too, and `org.freedesktop.Application.Open`'s;
+    /// see the README. Never called on Windows, which passes opened files to a new process as
+    /// launch arguments. Headless scripts deliver it with `{"open_files": ["a.torrent"]}`.
+    ///
+    /// ```no_run
+    /// use std::path::PathBuf;
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// let spec = AppSpec::new("Viewer", (640.0, 420.0), Vec::<PathBuf>::new, |_, _| el());
+    /// let app = App::new(spec).on_open_files(|opened, paths, _| {
+    ///     opened.extend(paths.iter().cloned());
+    /// });
+    /// let _ = app;
+    /// ```
+    pub fn on_open_files(mut self, f: fn(&mut S, &[std::path::PathBuf], &mut Tx)) -> Self {
+        self.on_open_files = Some(f);
         self
     }
 
@@ -555,29 +1034,156 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Runs on the UI thread after each frame of the app's window, saying what it came to
-    /// ([`FrameOutcome`](crate::FrameOutcome)): `Drawn` once it was encoded, submitted and
-    /// presented, the first frame during creation and a hidden launcher's frames included;
-    /// `Unchanged` for a frame only a timer asked for that drew what was on screen; `Skipped`
-    /// for one a covered, minimised or occluded window, or a drawable that never came, kept
-    /// from drawing. For logging frame timing: pair [`FrameEncoded::at`](crate::FrameEncoded::at)
-    /// with `Tx::input_time` for input latency. It changes nothing about when or what the window
-    /// draws; without it, each frame checks an `Option`. A single-window headless run reports
-    /// every frame on its virtual clock as `Drawn`, with wall-clock instants and `refresh_hz` at
-    /// its `--fps`, so an app's own meter reads its build and encode costs there too. Overlays,
-    /// multi-window headless runs and the web never call it.
-    pub fn on_frame_encoded(mut self, f: impl FnMut(&crate::FrameEncoded) + 'static) -> Self {
-        self.on_frame_encoded = Some(Box::new(f));
+    /// Runs once on the UI thread immediately before the event loop drops windows and tears down
+    /// the native display connection, after any `on_close` and `on_quit` hooks have run.
+    ///
+    /// Pair this with [`WindowHandle::with_raw_display_handle`](crate::WindowHandle::with_raw_display_handle)
+    /// to destroy foreign protocol proxies or event queues bound on winit's display (such as
+    /// Wayland objects created via `Backend::from_foreign_display`) before the display closes.
+    /// Runs on normal quits, OS-initiated termination, fast exit, and display or startup error
+    /// exits; closing one window while another window or `keep_running` keeps the event loop
+    /// alive does not run it until the loop itself exits. Native windows only (ignored on
+    /// headless and web).
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Display", (320.0, 200.0), || (), |_, _| el()))
+    ///     .on_window(|window| {
+    ///         let _ = window.with_raw_display_handle(|d| format!("{:?}", d.as_raw()));
+    ///     })
+    ///     .on_display_close(|| {
+    ///         // Destroy foreign display proxies before the event loop closes the display.
+    ///     })
+    ///     .run();
+    /// ```
+    pub fn on_display_close(mut self, f: impl FnOnce() + 'static) -> Self {
+        self.on_display_close = Some(Box::new(f));
         self
     }
 
-    /// Runs on the UI thread after each `Drawn` frame of the app's window, with the runtime as
-    /// that frame presented it (`Runtime::elements`, `Runtime::state`), for an app that watches
-    /// its own motion. Pair it with [`last_input`](crate::last_input) to tell motion the user
-    /// caused from motion they didn't. Like `on_frame_encoded`, it changes nothing about when
-    /// or what the window draws, and only desktop windows call it.
-    pub fn on_frame_drawn(mut self, f: impl FnMut(&crate::Runtime<S>) + 'static) -> Self {
-        self.on_frame_drawn = Some(Box::new(f));
+    /// Runs on the UI thread whenever a display is added, removed, or changes geometry, scale,
+    /// name, or primary status, with the [`DisplayEvent`](crate::DisplayEvent) and the updated
+    /// list of connected displays.
+    ///
+    /// Multiple changes observed together are delivered in order: removals first, then changes,
+    /// then additions. [`crate::displays`] already returns the updated list when `f` runs. Works
+    /// in windowless apps (`.windowless().keep_running()`) as well as apps with windows. Native
+    /// desktop runs only (ignored on headless and web).
+    pub fn on_displays(
+        mut self,
+        f: impl FnMut(&crate::DisplayEvent, &[crate::Display]) + 'static,
+    ) -> Self {
+        self.on_displays = Some(Box::new(f));
+        self
+    }
+
+    /// Cap frame pacing (Hz) for motion no recent user input is steering (`0.0`, default =
+    /// uncapped at the display's refresh rate; positive finite values clamp to at least `1.0` Hz,
+    /// and zero, negative, or non-finite values clear the cap back to uncapped).
+    ///
+    /// **What counts as steered.** Any live key, pointer, mouse-wheel, touch, trackpad gesture,
+    /// or file drag-and-drop event that reaches the window lifts the cap immediately on the very
+    /// next display refresh. Motion stays steered at the display's full rate for 600 ms after the
+    /// last input, and up to 2 s after that input while an unbroken run of presented frames
+    /// started within 100 ms of the input and keeps presenting with gaps of at most 100 ms.
+    /// Continuous pointer drags, wheel or trackpad scrolls, typing, and springs following a finger
+    /// keep refreshing the input timestamp and never cap. Motion that starts after a pause (such
+    /// as a streaming reply beginning after a wait) or continues past 2 s with no new input paces
+    /// at `fps`, and when motion ends the link coasts for ~150 ms and stops with zero idle draws.
+    ///
+    /// **Interaction with other caps.** When multiple caps apply, the lower rate (longer frame
+    /// period) wins: Low Power Mode (60 Hz on built-in ProMotion panels) always bounds both
+    /// steered and ambient frames, and combining this with `App::reveal_fps` lets reveal-only
+    /// tails wake on their timer at `reveal_fps` while any concurrent unsteered animation (such as
+    /// timeline growth or scroll following a stream) paces at `ambient_fps`.
+    ///
+    /// Enforced on macOS `DisplayLink` windows today; Windows, Linux, web, overlays, and
+    /// headless runs ignore it (matching [`FrameEncoded::presents_at`](crate::FrameEncoded::presents_at)).
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, text};
+    ///
+    /// let spec = AppSpec::new("Chat", (720.0, 540.0), String::new, |s, _| text(s.as_str()).wrap());
+    /// App::new(spec)
+    ///     .ambient_fps(60.0)
+    ///     .run();
+    /// ```
+    pub fn ambient_fps(mut self, fps: f32) -> Self {
+        self.ambient_period = ambient_period_from_fps(fps);
+        self
+    }
+
+    /// Cap frame pacing (Hz) for unsteered motion while the window is visible but unfocused
+    /// (`0.0`, default = no extra unfocused cap beyond [`Self::ambient_fps`], macOS Low Power
+    /// Mode, and macOS thermal pressure; positive finite values clamp to `>= 1.0` Hz, and
+    /// zero, negative, or non-finite values clear the cap).
+    ///
+    /// Keeps streaming updates live on secondary displays without pausing them (occluded and
+    /// minimized windows still stop their display link completely). Losing focus drops any
+    /// prior steered window immediately so this cap applies on the next tick; live input over
+    /// the unfocused window (such as trackpad scrolling) lifts the cap immediately. Composes
+    /// monotonically with `ambient_fps`, Low Power Mode, and thermal pressure (lowest rate
+    /// wins). Enforced on macOS `DisplayLink` windows today.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, text};
+    ///
+    /// let spec = AppSpec::new("Chat", (720.0, 540.0), String::new, |s, _| text(s.as_str()).wrap());
+    /// App::new(spec).ambient_fps(60.0).unfocused_fps(30.0).run();
+    /// ```
+    pub fn unfocused_fps(mut self, fps: f32) -> Self {
+        self.unfocused_period = ambient_period_from_fps(fps);
+        self
+    }
+
+    /// Cap the swap chain's frame latency on macOS (`1` = 2 drawables, `2` = 3 drawables;
+    /// clamped to `1..=2`, default `2`). Ignored on Windows, Linux, and the web.
+    ///
+    /// With two drawables a frame that runs late waits instead of overlapping the next; at
+    /// 120 Hz that can show as a dropped frame during fast animation, whereas for a rarely
+    /// animating window it is the right trade. Applied when the surface is created (and on
+    /// GPU surface reattach) rather than changed live (changing `CAMetalLayer.maximumDrawableCount`
+    /// while visible forces a synchronous reconfigure and can reallocate drawables or drop a frame).
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Panel", (488.0, 873.0), || (), |_, _| el()))
+    ///     .frame_latency(1)
+    ///     .run();
+    /// ```
+    pub fn frame_latency(mut self, frames: u32) -> Self {
+        self.frame_latency = Some(frames.clamp(1, 2));
+        self
+    }
+
+    /// Opt into wide-color extended-range linear sRGB output (`Rgba16Float` with
+    /// `kCGColorSpaceExtendedLinearSRGB` and EDR enabled on macOS) so Display P3 colours
+    /// ([`Color::p3`](crate::Color::p3), [`oklch_wide`](crate::oklch_wide)) render outside the
+    /// sRGB gamut without clamping. Off by default (standard 8-bit sRGB).
+    ///
+    /// Wide-color surfaces blend in linear light (`srgb_blend = false`) and supersede
+    /// [`MacColorSpace`](crate::MacColorSpace) on macOS. Platforms without extended-range sRGB
+    /// support keep their standard sRGB surface.
+    pub fn wide_color(mut self, enabled: bool) -> Self {
+        self.wide_color = enabled;
+        self
+    }
+
+    /// Keep the view's layout reads across launches, so the window's first frame builds the
+    /// view once. A view that reads a rect ([`Cx::layout`](crate::Cx::layout), `layout_with`,
+    /// `layout_size`) gets nothing in a window's first commit and runs again once layout knows
+    /// it. `keep` is given what the window's first view read (its first frame's reads, as layout
+    /// settled them: what the next launch's first frame reads again), once, when the window
+    /// rests, closes or quits, unless they are the seed's own: save it with the window's own
+    /// state, and pass it back here as `seed` at the next launch. The first view is then given
+    /// those rects, and runs once when layout agrees with them. A seed for another window size
+    /// or scale isn't used, and one from another state costs what no seed costs: every read is
+    /// still checked against the layout. Desktop windows only.
+    pub fn layout_seed(mut self, seed: Option<crate::LayoutSeed>, keep: impl FnMut(crate::LayoutSeed) + 'static) -> Self {
+        self.layout_seed = seed;
+        self.keep_layout = Some(Box::new(keep));
         self
     }
 
@@ -622,24 +1228,43 @@ impl<S: 'static> App<S> {
 
     /// Runs until the app quits. Agent-tooling arguments (`--snap`, `--tree`, ...) render
     /// headless instead: the window requests are ignored there, and updates apply each frame.
-    /// Prints the error to stderr and exits 1 when the app can't start, such as without a
-    /// display (wasm32 has no process exit, so there it panics); `try_run` returns that error.
+    /// Prints the error to stderr and exits 1 when the app can't start (no display, or the first
+    /// window can't be created) or loses its display connection, or exits 2 when a headless
+    /// tooling run (`--snap`, `--tree`, ...) fails (panics on wasm32); use [`App::try_run`] to
+    /// receive the error instead of exiting. See `keep_running`.
     pub fn run(self) {
+        #[cfg(target_arch = "wasm32")]
         crate::tooling::started(self.try_run());
+        #[cfg(target_os = "android")]
+        if let Err(err) = self.try_run() {
+            eprintln!("rune: android host failed to start: {err}");
+        }
+        #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+        crate::tooling::finish_start(self.try_run_start());
     }
 
-    /// `run`, returning an error instead of exiting when the event loop can't start (no
-    /// display over ssh or in CI, no Wayland or X11 server) or fails.
+    /// `run`, returning an error instead of exiting when the event loop can't start or fails, or
+    /// the first window can't be created (unless `keep_running` or `windowless` is set).
     #[cfg(target_arch = "wasm32")]
     pub fn try_run(mut self) -> Result<(), String> {
         if let Some(argv) = self.argv.take() {
-            let _ = Args::parse_from(argv);
+            crate::tooling::set_extra_args(argv);
         }
         crate::platform::web::run(self)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn try_run(mut self) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    pub fn try_run(self) -> Result<(), String> {
+        crate::platform::android::run(self)
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+    pub fn try_run(self) -> Result<(), String> {
+        self.try_run_start().map_err(crate::tooling::StartError::message)
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+    fn try_run_start(mut self) -> Result<(), crate::tooling::StartError> {
         // Windows' word dictionaries start loading now, on their own thread (`rune_text::segmenter`).
         #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
         rune_text::segmenter::install();
@@ -654,9 +1279,9 @@ impl<S: 'static> App<S> {
                 crate::tooling::try_headless(self, args)
             }
             #[cfg(not(any(feature = "tooling", debug_assertions)))]
-            Err(crate::tooling::WITHOUT_TOOLING.into())
+            Err(crate::tooling::StartError::Window(crate::tooling::WITHOUT_TOOLING.into()))
         } else {
-            crate::window::run(self, args)
+            crate::window::run(self, args).map_err(crate::tooling::StartError::Window)
         }
     }
 }
@@ -775,13 +1400,34 @@ impl<S: 'static> AppHandle<S> {
     #[inline]
     pub fn set_dock_icon(&self, visible: bool) { self.shared.core.set_dock_icon(visible); }
 
+    /// Override the native light or dark appearance across the whole application.
+    ///
+    /// On macOS this sets `NSApplication.sharedApplication.appearance` (`nil` for
+    /// [`ColorScheme::System`](crate::ColorScheme::System), `NSAppearanceNameAqua` for `Light`,
+    /// `NSAppearanceNameDarkAqua` for `Dark`), so native menus, open/save panels, traffic lights,
+    /// system materials, and windows with no per-window override follow it. On Windows and Linux
+    /// this applies to every window whose own color scheme is `ColorScheme::System`, including
+    /// windows created or recreated later. Windows with an explicit per-window `Light` or `Dark`
+    /// override keep their own scheme. Safe to call from any thread; no-op on web and headless.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, ColorScheme, el};
+    ///
+    /// let app = App::new(AppSpec::new("Notes", (480.0, 360.0), || (), |_, _| el()));
+    /// let handle = app.handle();
+    /// handle.set_color_scheme(ColorScheme::Dark);
+    /// app.run();
+    /// ```
+    #[inline]
+    pub fn set_color_scheme(&self, scheme: crate::ColorScheme) { self.shared.core.set_color_scheme(scheme); }
+
     /// Whether the window is on screen (shown, not hidden or closed). Minimized and occluded
     /// windows count as shown.
     #[inline]
     pub fn is_visible(&self) -> bool { self.shared.core.is_visible() }
 
-    /// Why the window couldn't be created the last time it was asked for (no display, no GPU
-    /// adapter or device), until a later creation succeeds. The app keeps running windowless.
+    /// Why the window couldn't be created last time (no display, no GPU adapter or device),
+    /// until a later creation succeeds. Needs `keep_running` or `windowless` to stay alive.
     #[inline]
     pub fn window_error(&self) -> Option<String> { self.shared.core.window_error() }
 
@@ -805,8 +1451,9 @@ impl<S: 'static> AppHandle<S> {
 }
 
 mod config;
-pub(crate) use config::RuntimeConfig;
+pub(crate) use config::{ambient_period_from_fps, normalize_wheel_line, RuntimeConfig};
 mod requests;
+mod settle;
 pub(crate) use requests::{window_request_order, Activation, Shared, SharedCore, WindowRequest, WindowRequests};
 
 #[cfg(test)]

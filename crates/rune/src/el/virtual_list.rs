@@ -7,51 +7,10 @@ use rune_taffy::CompactStyle;
 use taffy::style::{Display, FlexDirection, FlexWrap, LengthPercentage, LengthPercentageAuto, Position};
 
 use crate::El;
-use crate::runtime::{HashMap, HashSet};
+use crate::runtime::HashSet;
 
-/// Each row's place in `keys`, found by its key's hash: a table of indices, not a second copy
-/// of every key, so a list of 100,000 rows takes new keys without 100,000 allocations. A key whose
-/// hash another key took first is kept by name.
-#[derive(Debug, Default)]
-struct Places {
-    by_hash: HashMap<u64, usize>,
-    collided: HashMap<String, usize>,
-}
-
-impl Places {
-    fn hash(key: &str) -> u64 {
-        use std::hash::{BuildHasher, Hash, Hasher};
-        let mut h = rustc_hash::FxBuildHasher.build_hasher();
-        key.hash(&mut h);
-        h.finish()
-    }
-
-    /// The places of `keys`, which must be unique.
-    fn of(keys: &[String]) -> Places {
-        let mut places = Places { by_hash: HashMap::with_capacity_and_hasher(keys.len(), Default::default()), collided: HashMap::default() };
-        for (i, key) in keys.iter().enumerate() {
-            match places.by_hash.entry(Self::hash(key)) {
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(i);
-                }
-                std::collections::hash_map::Entry::Occupied(e) => {
-                    assert!(keys[*e.get()] != *key, "virtual row keys must be unique");
-                    assert!(places.collided.insert(key.clone(), i).is_none(), "virtual row keys must be unique");
-                }
-            }
-        }
-        places
-    }
-
-    /// Where `key` is in `keys` (those `self` was made of).
-    fn get(&self, keys: &[String], key: &str) -> Option<usize> {
-        match self.by_hash.get(&Self::hash(key)) {
-            Some(&i) if keys[i] == key => Some(i),
-            _ if self.collided.is_empty() => None,
-            _ => self.collided.get(key).copied(),
-        }
-    }
-}
+mod places;
+use places::Places;
 
 #[derive(Debug, Default)]
 pub(crate) struct VirtualList {
@@ -60,6 +19,9 @@ pub(crate) struct VirtualList {
     places: Places,
     /// Each row's measured height, once it has been laid out, in `keys` order.
     measured: Vec<Option<f32>>,
+    /// Rows excluded from scroll anchoring (`El::no_scroll_anchor`), in `keys` order; stays empty
+    /// (zero allocations) until a row opts out.
+    row_no_anchor: Vec<bool>,
     /// The commit each row in `keys` first appeared in.
     born: Vec<u64>,
     /// `keys` changed since the frame began ([`VirtualList::frame_begins`]).
@@ -82,6 +44,9 @@ pub(crate) struct VirtualList {
     /// Rows are built by index (`El::virtual_rows`), so a commit costs only the rows it mounts.
     /// Such a list moves its window in small steps and spreads rows new to it over frames.
     pub indexed: bool,
+    /// Opt-in `(overscan, edge)` in viewports (`El::virtual_overscan`), already clamped;
+    /// `None` keeps `OVERSCAN` and `INDEXED_EDGE` (or `EAGER_EDGE` for `virtualize`).
+    overscan_override: Option<(f32, f32)>,
     /// The rows the last applied commit mounted. Every measurement of a commit compares with
     /// these, not with the pass before it.
     pub shown: HashSet<String>,
@@ -112,7 +77,10 @@ pub(crate) struct VirtualList {
     pub pad_top: f32,
     pub pad_bottom: f32,
     gap: f32,
+    /// `El::no_scroll_anchor` on the virtual list or its scroll viewport: disables anchoring.
+    pub no_anchor: bool,
     pub anchor: Option<(String, f32)>,
+    anchor_offset: Option<f32>,
     /// The `El::virtual_rows_version` that `keys` came with.
     pub keys_version: Option<u64>,
     /// The visible row range last sent to `El::on_visible_rows`.
@@ -121,6 +89,13 @@ pub(crate) struct VirtualList {
     pub mounted: Option<Mounted>,
     /// What the last pass that built the rows read building them.
     pub row_reads: crate::memo::Reads,
+    /// Debug-only: this list took the `virtual_rows_append_only` fast path since its last full
+    /// rekey, so newly mounted old rows check their key against `RowSource::key`.
+    #[cfg(debug_assertions)]
+    pub append_only_fast: bool,
+    /// Debug-only: call site of `El::virtual_rows_append_only`.
+    #[cfg(debug_assertions)]
+    pub append_source: Option<&'static std::panic::Location<'static>>,
 }
 
 /// The rows a virtual list mounted and the padding standing in for the rest.
@@ -226,24 +201,42 @@ fn fixed_height(style: &CompactStyle) -> f32 {
     length(style.max_size().height).map_or(h, |m| h.min(m)).max(min)
 }
 
-/// How far ahead an index-built list keeps rows mounted, in viewports either side.
+/// How far ahead a virtual list keeps rows mounted by default, in viewports either side.
 const OVERSCAN: f32 = 2.0;
+/// Maximum opt-in overscan (`El::virtual_overscan`), in viewports either side.
+pub(crate) const MAX_OVERSCAN: f32 = 8.0;
 /// An index-built list moves its window once the viewport comes this close to its edge.
 const INDEXED_EDGE: f32 = 1.75;
+/// An eager `El::virtualize` list moves its window once the viewport comes this close to its edge.
+const EAGER_EDGE: f32 = 0.5;
 /// How much of an index-built list's overscan, in viewports per side, may be new in one commit.
 /// Rows past it mount over the next frames, so a jump or a prepended page doesn't shape it all
 /// in one frame.
 const INDEXED_BUDGET: f32 = 0.5;
-/// The fewest rows a list pinned to its end keeps mounted above the end, whatever its overscan.
+/// The fewest rows a list pinned to its end keeps mounted above the end when `El::virtual_overscan` is unset.
 const PINNED_ROWS: usize = 32;
+
+/// Clamps `(overscan, edge)` for `El::virtual_overscan`: returns `None` when either argument is
+/// non-finite, clamps `overscan` to `0.0..=MAX_OVERSCAN`, and keeps `edge` strictly below
+/// `overscan` when `overscan > 0.0` (or `0.0` when `overscan == 0.0`) so `needs_window` cannot
+/// oscillate on consecutive frames.
+pub(crate) fn clamp_virtual_overscan(overscan: f32, edge: f32) -> Option<(f32, f32)> {
+    if !overscan.is_finite() || !edge.is_finite() {
+        return None;
+    }
+    let overscan = if overscan <= 0.0 { 0.0 } else { overscan.min(MAX_OVERSCAN) };
+    let edge = if overscan == 0.0 {
+        0.0
+    } else {
+        let max_edge = (overscan - 0.05).min(overscan * 0.95).max(0.0);
+        if edge <= 0.0 { 0.0 } else { edge.min(max_edge) }
+    };
+    Some((overscan, edge))
+}
 
 impl VirtualList {
     pub fn height(&self, key: &str) -> f32 {
         self.index_of(key).and_then(|i| self.measured[i]).unwrap_or(self.estimate)
-    }
-
-    pub fn has(&self, key: &str) -> bool {
-        self.index_of(key).is_some()
     }
 
     pub fn index_of(&self, key: &str) -> Option<usize> {
@@ -282,34 +275,257 @@ impl VirtualList {
     /// Replaces the rows. Keys that stay keep their measured height and birth; new ones are born
     /// at `commit`. Returns the first row visible at `offset` (when given) that stays, with its
     /// top before the change, to anchor the reader to: none when no row in view stays.
+    #[cfg(test)]
     pub fn set_keys(&mut self, keys: Vec<String>, commit: u64, offset: Option<f32>) -> Option<(String, f32)> {
-        let places = Places::of(&keys);
-        let mut born = Vec::with_capacity(keys.len());
-        let mut heights = Vec::with_capacity(keys.len());
-        let mut measured = Vec::with_capacity(keys.len());
-        for key in &keys {
-            let old = self.index_of(key);
-            let height = old.and_then(|i| self.measured[i]);
-            born.push(old.map_or(commit, |i| self.born[i]));
-            heights.push(height.unwrap_or(self.estimate));
-            measured.push(height);
-        }
-        let stays = |k: &str| places.get(&keys, k).is_some();
-        // A change that keeps none of the rows in view (a filter) leaves nothing to hold.
-        let anchor = offset.and_then(|offset| self.first_visible(offset, &stays))
-            .filter(|(_, top)| offset.is_some_and(|offset| *top < offset + self.viewport));
-        if keys != self.keys {
-            self.keys_fresh = true;
-            self.held = if offset.is_some() { anchor.is_some() } else { self.keys.iter().any(|k| stays(k)) };
-        }
-        self.places = places;
-        self.measured = measured;
-        self.born = born;
-        self.keys = keys;
-        self.row_heights = heights;
-        self.sums_stale.set(true);
-        self.reported_visible = None;
+        let (anchor, renamed) = self.set_keys_deduping(keys, commit, offset, false);
+        assert!(renamed.is_empty(), "virtual row keys must be unique");
         anchor
+    }
+
+    /// Replaces the rows while deduplicating repeated keys in place (`key#dup1`, `key#dup2`, ...)
+    /// and building `Places` in a single pass. Skips empty-list probes on initial load, tracks
+    /// order equality and reorder membership inline, and bounds anchor lookup to the viewport.
+    pub(crate) fn set_keys_deduping(
+        &mut self,
+        mut keys: Vec<String>,
+        commit: u64,
+        offset: Option<f32>,
+        skip_anchor_on_reorder: bool,
+    ) -> (Option<(String, f32)>, Vec<(usize, String)>) {
+        let n = keys.len();
+        if self.keys.is_empty() {
+            let (places, renamed) = Places::from_keys_deduping(&mut keys);
+            if n > 0 { self.keys_fresh = true; self.held = false; }
+            self.finish_rekey(keys, places, vec![None; n], Vec::new(), vec![commit; n], vec![self.estimate; n]);
+            return (None, renamed);
+        }
+        let mut places = Places::with_capacity(n);
+        let track_no_anchor = !self.row_no_anchor.is_empty();
+        let (mut born, mut heights, mut measured, mut row_no_anchor) = (
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            if track_no_anchor { Vec::with_capacity(n) } else { Vec::new() },
+        );
+        let (mut all_existed, mut same_order, mut any_stayed) = (n == self.keys.len(), n == self.keys.len(), false);
+        let mut dups = Vec::new();
+        for (idx, key) in keys.iter().enumerate() {
+            let hash = Places::hash(key);
+            if !places.insert_or_dup(&keys, key, hash, idx) { dups.push(idx); continue; }
+            if !dups.is_empty() { continue; }
+            self.carry_row(idx, self.places.get_hashed(&self.keys, key, hash), commit, &mut born, &mut heights, &mut measured, track_no_anchor.then_some(&mut row_no_anchor), &mut all_existed, &mut same_order, &mut any_stayed);
+        }
+        let renamed = if dups.is_empty() {
+            Vec::new()
+        } else {
+            let renamed = places.finish_deduping(&mut keys, &dups, Places::hash);
+            born.clear(); heights.clear(); measured.clear(); row_no_anchor.clear();
+            all_existed = n == self.keys.len(); same_order = all_existed; any_stayed = false;
+            for (idx, key) in keys.iter().enumerate() {
+                self.carry_row(idx, self.index_of(key), commit, &mut born, &mut heights, &mut measured, track_no_anchor.then_some(&mut row_no_anchor), &mut all_existed, &mut same_order, &mut any_stayed);
+            }
+            renamed
+        };
+        if !row_no_anchor.iter().any(|&v| v) {
+            row_no_anchor = Vec::new();
+        }
+        let effective_offset = (!(skip_anchor_on_reorder && all_existed)).then_some(offset).flatten();
+        // A change that keeps none of the rows in view (a filter) leaves nothing to hold.
+        let anchor = if any_stayed && !self.no_anchor {
+            effective_offset.and_then(|o| self.first_visible_in_viewport(o, |k| places.get(&keys, k).is_some()))
+        } else { None };
+        if !same_order {
+            self.keys_fresh = true;
+            self.held = if let Some(o) = effective_offset {
+                anchor.is_some() || (any_stayed && self.any_visible_in_viewport(o, |k| places.get(&keys, k).is_some()))
+            } else {
+                any_stayed
+            };
+        }
+        self.finish_rekey(keys, places, measured, row_no_anchor, born, heights);
+        (anchor, renamed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn carry_row(
+        &self, idx: usize, old: Option<usize>, commit: u64,
+        born: &mut Vec<u64>, heights: &mut Vec<f32>, measured: &mut Vec<Option<f32>>, row_no_anchor: Option<&mut Vec<bool>>,
+        all_existed: &mut bool, same_order: &mut bool, any_stayed: &mut bool,
+    ) {
+        match old {
+            Some(i) => {
+                *any_stayed = true; *same_order &= i == idx;
+                let height = self.measured[i];
+                born.push(self.born[i]); heights.push(height.unwrap_or(self.estimate)); measured.push(height);
+                if let Some(flags) = row_no_anchor { flags.push(self.is_row_no_anchor(i)); }
+            }
+            None => {
+                *all_existed = false; *same_order = false;
+                born.push(commit); heights.push(self.estimate); measured.push(None);
+                if let Some(flags) = row_no_anchor { flags.push(false); }
+            }
+        }
+    }
+
+    fn finish_rekey(&mut self, keys: Vec<String>, places: Places, measured: Vec<Option<f32>>, row_no_anchor: Vec<bool>, born: Vec<u64>, heights: Vec<f32>) {
+        self.places = places; self.measured = measured; self.row_no_anchor = row_no_anchor; self.born = born;
+        self.keys = keys; self.row_heights = heights;
+        self.sums_stale.set(true); self.reported_visible = None;
+        #[cfg(debug_assertions)]
+        { self.append_only_fast = false; }
+    }
+
+    /// Attempts the `El::virtual_rows_append_only` fast path when `count > self.keys.len()` and
+    /// `self.keys` is non-empty: checks the existing prefix with [`Self::mismatch_before_append`]
+    /// (warning once in debug builds on a broken promise), reads only `self.keys.len()..count`,
+    /// and delegates to [`Self::append_keys`]. Returns `None` to fall back to the full path.
+    pub(crate) fn try_append_rows<'a>(
+        &mut self,
+        path: &str,
+        count: usize,
+        commit: u64,
+        offset: Option<f32>,
+        mut key_at: impl FnMut(usize) -> std::borrow::Cow<'a, str>,
+    ) -> Option<Option<(String, f32)>> {
+        if self.keys.is_empty() || count <= self.keys.len() {
+            return None;
+        }
+        if let Some((i, got)) = self.mismatch_before_append(&mut key_at) {
+            #[cfg(debug_assertions)]
+            crate::tooling::perf_warn::virtual_rows_append_broken(path, self.append_source, i, &self.keys[i], &got);
+            let _ = (path, i, got);
+            return None;
+        }
+        let new = (self.keys.len()..count).map(|i| key_at(i).into_owned()).collect();
+        self.append_keys(new, commit, offset)
+    }
+
+    /// Checks whether the existing rows still match `key_at` before taking the append-only fast
+    /// path. Always probes the start, midpoint and end of `self.keys` (at most 3 calls, O(1));
+    /// debug builds also check the currently mounted window (`self.range`). Returns the first
+    /// mismatched `(index, actual_key)`, or `None` when every checked row matches.
+    pub(crate) fn mismatch_before_append<'a>(
+        &self,
+        mut key_at: impl FnMut(usize) -> std::borrow::Cow<'a, str>,
+    ) -> Option<(usize, String)> {
+        let len = self.keys.len();
+        if len == 0 {
+            return None;
+        }
+        let mut prev = usize::MAX;
+        for i in [0, len / 2, len - 1] {
+            if i == prev { continue; }
+            prev = i;
+            let got = key_at(i);
+            if got.as_ref() != self.keys[i] {
+                return Some((i, got.into_owned()));
+            }
+        }
+        #[cfg(debug_assertions)]
+        {
+            let start = self.range.start.min(len);
+            let end = self.range.end.min(len);
+            for i in start..end {
+                if i == 0 || i == len / 2 || i == len - 1 { continue; }
+                let got = key_at(i);
+                if got.as_ref() != self.keys[i] {
+                    return Some((i, got.into_owned()));
+                }
+            }
+        }
+        None
+    }
+
+    /// Appends `new` rows after the current ones in O(`new.len()`), keeping every existing row's
+    /// index, measured height and birth commit. Returns `None`, changing nothing, when any new
+    /// key duplicates an existing row or another new key (the caller then falls back to
+    /// [`Self::set_keys`]). Otherwise returns `Some(anchor)`, matching [`Self::set_keys`].
+    pub fn append_keys(
+        &mut self,
+        new: Vec<String>,
+        commit: u64,
+        offset: Option<f32>,
+    ) -> Option<Option<(String, f32)>> {
+        if new.is_empty() {
+            return Some(
+                offset
+                    .and_then(|o| self.first_visible(o, |_| true))
+                    .filter(|(_, top)| offset.is_some_and(|o| *top < o + self.viewport)),
+            );
+        }
+        if new.len() == 1 {
+            if self.index_of(&new[0]).is_some() {
+                return None;
+            }
+        } else {
+            let mut seen = HashSet::with_capacity_and_hasher(new.len(), Default::default());
+            for k in &new {
+                if self.index_of(k).is_some() || !seen.insert(k.as_str()) {
+                    return None;
+                }
+            }
+        }
+        let anchor = offset
+            .and_then(|o| self.first_visible(o, |_| true))
+            .filter(|(_, top)| offset.is_some_and(|o| *top < o + self.viewport));
+        let held = offset.is_none_or(|o| anchor.is_some() || self.any_visible_in_viewport(o, |_| true));
+        let sums_fresh =
+            !self.sums_stale.get() && self.sums.borrow().len() == self.row_heights.len() + 1;
+        let added = new.len();
+        let track_no_anchor = !self.row_no_anchor.is_empty();
+        self.places.reserve(added);
+        self.keys.reserve(added);
+        self.measured.reserve(added);
+        if track_no_anchor { self.row_no_anchor.reserve(added); }
+        self.born.reserve(added);
+        self.row_heights.reserve(added);
+        if sums_fresh {
+            let mut sums = self.sums.borrow_mut();
+            sums.reserve(added);
+            let mut y = sums.last().copied().unwrap_or(0.0);
+            for _ in 0..added {
+                y += self.estimate + self.gap;
+                sums.push(y);
+            }
+        } else {
+            self.sums_stale.set(true);
+        }
+        for key in new {
+            let index = self.keys.len();
+            self.places.insert(&self.keys, &key, index);
+            self.keys.push(key);
+            self.measured.push(None);
+            if track_no_anchor { self.row_no_anchor.push(false); }
+            self.born.push(commit);
+            self.row_heights.push(self.estimate);
+        }
+        self.keys_fresh = true;
+        self.held = held;
+        self.reported_visible = None;
+        #[cfg(debug_assertions)]
+        { self.append_only_fast = true; }
+        Some(anchor)
+    }
+
+    /// Debug-only: warns once if a newly mounted existing row's key no longer matches what the
+    /// list recorded before an `El::virtual_rows_append_only` fast path.
+    #[cfg(debug_assertions)]
+    pub(crate) fn check_append_row_key<'a>(
+        &self,
+        path: &str,
+        i: usize,
+        commit: u64,
+        key_at: impl FnOnce(usize) -> std::borrow::Cow<'a, str>,
+    ) {
+        if !self.append_only_fast || self.born[i] >= commit || self.shown.contains(&self.keys[i]) {
+            return;
+        }
+        let actual = key_at(i);
+        if actual.as_ref() != self.keys[i] {
+            crate::tooling::perf_warn::virtual_rows_append_broken(
+                path, self.append_source, i, &self.keys[i], actual.as_ref(),
+            );
+        }
     }
 
     /// The list's own scroll offset, and whether its window is pinned to its end, for its
@@ -359,12 +575,64 @@ impl VirtualList {
         }
     }
 
+    pub(crate) fn set_overscan(&mut self, override_vp: Option<(f32, f32)>) -> bool {
+        let changed = self.overscan_override != override_vp;
+        self.overscan_override = override_vp;
+        changed
+    }
+
+    #[inline]
+    pub(crate) fn overscan_vp(&self) -> f32 {
+        self.overscan_override.map_or(OVERSCAN, |(o, _)| o)
+    }
+
+    #[inline]
+    pub(crate) fn edge_vp(&self) -> f32 {
+        self.overscan_override.map_or(if self.indexed { INDEXED_EDGE } else { EAGER_EDGE }, |(_, e)| e)
+    }
+
+    #[inline]
+    pub(crate) fn pinned_rows(&self) -> usize {
+        if self.overscan_override.is_some() { 0 } else { PINNED_ROWS }
+    }
+
     pub fn set_height(&mut self, key: &str, height: f32) {
         let Some(i) = self.index_of(key) else { return };
         self.measured[i] = Some(height);
         if self.row_heights[i] != height {
             self.row_heights[i] = height;
             self.sums_stale.set(true);
+        }
+    }
+
+    #[inline]
+    fn is_row_no_anchor(&self, index: usize) -> bool {
+        self.row_no_anchor.get(index).copied().unwrap_or(false)
+    }
+
+    pub fn set_row_no_anchor(&mut self, index: usize, excluded: bool) {
+        if index >= self.keys.len() { return; }
+        if excluded {
+            if self.row_no_anchor.len() < self.keys.len() {
+                self.row_no_anchor.resize(self.keys.len(), false);
+            }
+            self.row_no_anchor[index] = true;
+        } else if let Some(slot) = self.row_no_anchor.get_mut(index) {
+            *slot = false;
+        }
+    }
+
+    pub fn set_no_anchor(&mut self, key: &str, excluded: bool) {
+        if let Some(i) = self.index_of(key) { self.set_row_no_anchor(i, excluded); }
+    }
+
+    /// Re-picks `anchor` against pre-layout heights if the row chosen by `select`/`hold`
+    /// turned out to carry `El::no_scroll_anchor` once built.
+    pub fn reanchor_if_excluded(&mut self) {
+        let Some((key, _)) = &self.anchor else { return };
+        let excluded = self.no_anchor || self.index_of(key).is_some_and(|i| self.is_row_no_anchor(i));
+        if excluded {
+            self.anchor = if self.no_anchor { None } else { self.anchor_offset.and_then(|o| self.anchor_at(o)) };
         }
     }
 
@@ -392,18 +660,52 @@ impl VirtualList {
         if end == 0 { 0.0 } else { self.sums()[end] - self.gap }
     }
 
-    /// The first row still visible at `offset`, among those `keep` accepts, and its top.
+    /// The first anchor-eligible row still visible at `offset`, among those `keep` accepts, and its top.
     pub fn first_visible(&self, offset: f32, keep: impl Fn(&str) -> bool) -> Option<(String, f32)> {
+        if self.no_anchor { return None; }
         let sums = self.sums();
-        let first = sums[1..].partition_point(|&s| self.pad_top + s - self.gap <= offset);
+        let first = sums[1..].partition_point(|&s| self.pad_top + (s - self.gap) <= offset);
         (first..self.keys.len())
-            .find(|&i| keep(&self.keys[i]))
+            .find(|&i| !self.is_row_no_anchor(i) && keep(&self.keys[i]))
             .map(|i| (self.keys[i].clone(), self.pad_top + sums[i]))
+    }
+
+    /// Like `first_visible`, stopping once rows start at or past `offset + self.viewport`.
+    fn first_visible_in_viewport(&self, offset: f32, keep: impl Fn(&str) -> bool) -> Option<(String, f32)> {
+        if self.no_anchor { return None; }
+        let sums = self.sums();
+        let first = sums[1..].partition_point(|&s| self.pad_top + (s - self.gap) <= offset);
+        let limit = offset + self.viewport;
+        (first..self.keys.len())
+            .take_while(|&i| self.pad_top + sums[i] < limit)
+            .find(|&i| !self.is_row_no_anchor(i) && keep(&self.keys[i]))
+            .map(|i| (self.keys[i].clone(), self.pad_top + sums[i]))
+    }
+
+    /// Whether any visible row in the viewport satisfies `keep`, regardless of `no_anchor`.
+    fn any_visible_in_viewport(&self, offset: f32, keep: impl Fn(&str) -> bool) -> bool {
+        let sums = self.sums();
+        let first = sums[1..].partition_point(|&s| self.pad_top + (s - self.gap) <= offset);
+        let limit = offset + self.viewport;
+        (first..self.keys.len())
+            .take_while(|&i| self.pad_top + sums[i] < limit)
+            .any(|i| keep(&self.keys[i]))
     }
 
     /// The furthest the rows can scroll: their extent less the viewport.
     pub fn max_offset(&self) -> f32 {
         (self.pad_top + self.prefix(self.keys.len()) + self.pad_bottom - self.viewport).max(0.0)
+    }
+
+    /// The row index whose vertical span contains `y_in_list` (points from the list's top,
+    /// including `pad_top`), clamped to `0..keys.len()`. `None` when the list is empty.
+    pub fn row_at(&self, y_in_list: f32) -> Option<usize> {
+        if self.keys.is_empty() {
+            return None;
+        }
+        let sums = self.sums();
+        let idx = sums[1..].partition_point(|&s| self.pad_top + s <= y_in_list);
+        Some(idx.min(self.keys.len() - 1))
     }
 
     /// The row index range intersecting the scroll viewport (`offset .. offset + viewport`).
@@ -413,7 +715,7 @@ impl VirtualList {
         }
         let offset = if pinned { self.max_offset() } else { offset.clamp(0.0, self.max_offset()) };
         let sums = self.sums();
-        let start = sums[1..].partition_point(|&s| self.pad_top + s - self.gap <= offset);
+        let start = sums[1..].partition_point(|&s| self.pad_top + (s - self.gap) <= offset);
         let end = sums[..self.keys.len()].partition_point(|&s| self.pad_top + s < offset + self.viewport).max(start);
         start..end
     }
@@ -429,9 +731,9 @@ impl VirtualList {
             if let Some(shown) = budget.filter(|_| !pinned) {
                 let mounted = |k: &str| shown.contains(k);
                 // The viewport's own rows always mount; the overscan takes new rows up to a budget.
-                let first = sums[1..].partition_point(|&s| self.pad_top + s - self.gap <= offset).max(start);
+                let first = sums[1..].partition_point(|&s| self.pad_top + (s - self.gap) <= offset).max(start);
                 let last = sums[..self.keys.len()].partition_point(|&s| self.pad_top + s < offset + self.viewport).max(first);
-                let budget = self.viewport * INDEXED_BUDGET;
+                let budget = self.viewport * INDEXED_BUDGET.min(self.overscan_vp());
                 let mut spent = 0.0;
                 let mut from = first;
                 while from > start {
@@ -459,15 +761,21 @@ impl VirtualList {
         // Rows drawn in the viewport stay while motion still shows them where layout has moved
         // them out (rows below a fold gliding open), within an overscan of the window.
         let (mut lo, mut hi) = (start, end);
+        let overscan_px = self.viewport * self.overscan_vp();
         for i in self.drawn.iter().filter_map(|k| self.index_of(k)) {
-            if i < start && self.prefix(start) - self.prefix(i) <= self.viewport * OVERSCAN { lo = lo.min(i); }
-            if i >= end && self.row_end(i + 1) - self.row_end(end) <= self.viewport * OVERSCAN { hi = hi.max(i + 1); }
+            if i < start && self.prefix(start) - self.prefix(i) <= overscan_px { lo = lo.min(i); }
+            if i >= end && self.row_end(i + 1) - self.row_end(end) <= overscan_px { hi = hi.max(i + 1); }
         }
         (start, end) = (lo, hi);
         // A row still at its estimate grows or shrinks once measured; anchoring to it would move
         // the measured rows below, such as the reader's row under a page that just landed.
-        self.anchor = if pinned || self.passed { None } else { self.anchor_at(offset) };
-        if pinned { start = start.min(end.saturating_sub(PINNED_ROWS)); }
+        let disable = pinned || self.passed || self.no_anchor;
+        self.anchor_offset = (!disable).then_some(offset);
+        self.anchor = if disable { None } else { self.anchor_at(offset) };
+        if pinned {
+            let floor = self.pinned_rows();
+            if floor > 0 { start = start.min(end.saturating_sub(floor)); }
+        }
         end = end.max(start);
         self.place(start..end);
     }
@@ -476,7 +784,9 @@ impl VirtualList {
     /// [`select`](Self::select) does, and re-derives the space above and below them.
     pub fn hold(&mut self, offset: f32, pinned: bool) {
         let offset = if pinned { self.max_offset() } else { offset.min(self.max_offset()) };
-        self.anchor = if pinned || self.passed { None } else { self.anchor_at(offset) };
+        let disable = pinned || self.passed || self.no_anchor;
+        self.anchor_offset = (!disable).then_some(offset);
+        self.anchor = if disable { None } else { self.anchor_at(offset) };
         let len = self.keys.len();
         self.place(self.range.start.min(len)..self.range.end.min(len));
     }
@@ -490,9 +800,10 @@ impl VirtualList {
     }
 
     fn anchor_at(&self, offset: f32) -> Option<(String, f32)> {
+        if self.no_anchor { return None; }
         let range = self.visible_range(offset, false);
         let sums = self.sums();
-        range.into_iter().find(|&i| self.measured[i].is_some())
+        range.into_iter().find(|&i| !self.is_row_no_anchor(i) && self.measured[i].is_some())
             .map(|i| (self.keys[i].clone(), self.pad_top + sums[i]))
             .or_else(|| self.first_visible(offset, |_| true))
     }
@@ -500,10 +811,11 @@ impl VirtualList {
     /// The rows within the overscan around `offset`: rows ending at or above its top go, rows
     /// starting above its bottom stay.
     fn overscan(&self, offset: f32) -> (usize, usize) {
-        let lo = offset - self.viewport * OVERSCAN;
-        let hi = offset + self.viewport * (1.0 + OVERSCAN);
+        let overscan = self.overscan_vp();
+        let lo = offset - self.viewport * overscan;
+        let hi = offset + self.viewport * (1.0 + overscan);
         let sums = self.sums();
-        let start = sums[1..].partition_point(|&s| self.pad_top + s - self.gap <= lo);
+        let start = sums[1..].partition_point(|&s| self.pad_top + (s - self.gap) <= lo);
         (start, sums[..self.keys.len()].partition_point(|&s| self.pad_top + s < hi))
     }
 
@@ -526,26 +838,21 @@ impl VirtualList {
     pub fn needs_window(&self, offset: f32, pinned: bool) -> bool {
         if self.keys.is_empty() { return false; }
         if pinned { return self.range.end != self.keys.len(); }
-        let edge = self.viewport * if self.indexed { INDEXED_EDGE } else { 0.5 };
-        let top = self.pad_top + self.before;
-        let bottom = self.pad_top + self.row_end(self.range.end);
+        let edge = self.viewport * self.edge_vp();
+        let top = self.pad_top + self.row_end(self.range.start.min(self.keys.len()));
         (self.range.start > 0 && offset < top + edge)
-            || (self.range.end < self.keys.len() && offset + self.viewport > bottom - edge)
+            || (self.range.end < self.keys.len() && offset + self.viewport > self.pad_top + self.prefix(self.range.end) - edge)
     }
 
-    /// Whether the viewport at `offset` (or the end when `pinned`) reaches past the mounted rows,
-    /// leaving part of it blank.
+    /// Whether the viewport at `offset` (or the end when `pinned`) reaches an unmounted row,
+    /// leaving part of it blank. An edge inside the inter-row gap immediately before `range.start`
+    /// or after `range.end - 1` belongs to no row and is covered.
     pub fn viewport_uncovered(&self, offset: f32, pinned: bool) -> bool {
         if self.keys.is_empty() { return false; }
-        let end = self.row_end(self.range.end);
-        if pinned {
-            let mounted = (end - self.before).max(0.0);
-            self.range.end < self.keys.len() || (self.range.start > 0 && mounted < self.viewport)
-        } else {
-            let offset = offset.min(self.max_offset());
-            (self.range.start > 0 && offset < self.pad_top + self.before)
-                || (self.range.end < self.keys.len() && offset + self.viewport > self.pad_top + end)
-        }
+        let offset = if pinned { self.max_offset() } else { offset.min(self.max_offset()) };
+        let prev_end = self.pad_top + self.row_end(self.range.start.min(self.keys.len()));
+        (self.range.start > 0 && offset < prev_end)
+            || (self.range.end < self.keys.len() && offset + self.viewport > self.pad_top + self.prefix(self.range.end))
     }
 
     /// How many rows of the overscan around `offset` are still unmounted: zero when the window
@@ -553,12 +860,13 @@ impl VirtualList {
     /// progress from one whose heights keep changing under it. Only the overscan's own rows
     /// count: after a jump the mounted window may lie wholly above or below it, and the rows
     /// between the two are wanted by neither. A pinned list wants the overscan at its end, and
-    /// at least [`PINNED_ROWS`] rows, as [`select`](Self::select) mounts them.
+    /// at least [`Self::pinned_rows`] rows, as [`select`](Self::select) mounts them.
     pub(crate) fn unfilled(&self, offset: f32, pinned: bool) -> usize {
         if self.keys.is_empty() { return 0; }
         let (start, end) = if pinned {
             let (start, end) = self.overscan(self.max_offset());
-            (start.min(end.saturating_sub(PINNED_ROWS)), end)
+            let floor = self.pinned_rows();
+            (if floor > 0 { start.min(end.saturating_sub(floor)) } else { start }, end)
         } else {
             self.overscan(offset.min(self.max_offset()))
         };
@@ -566,6 +874,12 @@ impl VirtualList {
         end.saturating_sub(start) - mounted
     }
 }
+
+#[cfg(test)]
+mod overscan_tests;
+
+#[cfg(test)]
+mod rekey_tests;
 
 #[cfg(test)]
 mod tests {
@@ -687,5 +1001,73 @@ mod tests {
         v.set_estimate(105.0);
         // r26 was at 2500 (20*95 + 6*100); now at index 25 with 20*105 + 5*100 = 2600 -> delta +100.
         assert_eq!(v.anchor_delta(), 100.0);
+    }
+
+    #[test]
+    fn append_keys_matches_set_keys_prefix_sums_and_heights() {
+        let mut fast = VirtualList::default();
+        let mut full = VirtualList::default();
+        for v in [&mut fast, &mut full] {
+            v.viewport = 80.0;
+            v.set_estimate(20.0);
+            v.set_gap(5.0);
+            v.set_keys((0..10).map(|i| format!("r{i}")).collect(), 0, None);
+            v.set_height("r2", 35.0);
+            v.set_height("r7", 12.0);
+            let _ = v.prefix(10); // warm sums before appending
+        }
+        // Duplicate against existing or within new returns None and mutates nothing.
+        assert_eq!(fast.append_keys(vec!["r2".into()], 1, Some(50.0)), None);
+        assert_eq!(fast.append_keys(vec!["r10".into(), "r10".into()], 1, Some(50.0)), None);
+        assert_eq!(fast.keys.len(), 10);
+
+        let fast_anchor = fast.append_keys((10..15).map(|i| format!("r{i}")).collect(), 1, Some(50.0)).expect("unique");
+        let full_anchor = full.set_keys((0..15).map(|i| format!("r{i}")).collect(), 1, Some(50.0));
+        assert_eq!(fast_anchor, full_anchor);
+        assert_eq!(fast.keys, full.keys);
+        assert_eq!(fast.max_offset(), full.max_offset());
+        for i in 0..=15 {
+            assert_eq!(fast.prefix(i), full.prefix(i), "prefix({i})");
+            assert_eq!(fast.row_end(i), full.row_end(i), "row_end({i})");
+        }
+        for i in 0..15 {
+            let k = format!("r{i}");
+            assert_eq!(fast.index_of(&k), Some(i));
+            assert_eq!(fast.height(&k), full.height(&k));
+        }
+    }
+
+    #[test]
+    fn no_anchor_rows_are_preserved_across_rekey_and_skipped_for_anchoring() {
+        let mut v = VirtualList { viewport: 100.0, ..Default::default() };
+        v.set_estimate(20.0);
+        v.set_keys(vec!["loading".into(), "m0".into(), "m1".into(), "m2".into()], 0, None);
+        v.set_no_anchor("loading", true);
+        v.set_height("loading", 20.0);
+        v.set_height("m0", 20.0);
+        // Skipping "loading" anchors to "m0" at offset 0.
+        assert_eq!(v.first_visible(0.0, |_| true), Some(("m0".into(), 20.0)));
+        v.select(0.0, false, None);
+        assert_eq!(v.anchor, Some(("m0".into(), 20.0)));
+        // Prepending rows beneath "loading" anchors to "m0" and preserves "loading"'s opt-out.
+        let anchor = v.set_keys(
+            vec!["loading".into(), "old0".into(), "old1".into(), "m0".into(), "m1".into(), "m2".into()],
+            1,
+            Some(0.0),
+        );
+        assert_eq!(anchor, Some(("m0".into(), 20.0)));
+        v.anchor = anchor;
+        assert_eq!(v.anchor_delta(), 40.0);
+        assert_eq!(v.first_visible(0.0, |_| true), Some(("old0".into(), 20.0)));
+        // List-level no_anchor disables anchoring without falsely marking replaced_view.
+        v.no_anchor = true;
+        assert_eq!(v.first_visible(0.0, |_| true), None);
+        let anchor = v.set_keys(
+            vec!["new0".into(), "loading".into(), "old0".into(), "old1".into(), "m0".into(), "m1".into(), "m2".into()],
+            2,
+            Some(0.0),
+        );
+        assert_eq!(anchor, None);
+        assert!(!v.replaced_view(), "visible rows survived even with list-level no_anchor");
     }
 }

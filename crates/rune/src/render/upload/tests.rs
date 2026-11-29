@@ -27,7 +27,7 @@ fn pixel(pixels: &[u8], x: u32, y: u32) -> [u8; 4] {
 #[cfg(feature = "test-gpu-counters")]
 #[test]
 fn a_steady_animating_frame_creates_no_buffers_and_skips_unchanged_globals() {
-    let gpu = Gpu::headless();
+    let Some(gpu) = Gpu::test_headless() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
@@ -63,7 +63,7 @@ fn a_steady_animating_frame_creates_no_buffers_and_skips_unchanged_globals() {
 /// write lands: the frame draws each square where it is now.
 #[test]
 fn instances_are_written_in_the_spans_that_changed() {
-    let gpu = Gpu::headless();
+    let Some(gpu) = Gpu::test_headless() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
@@ -104,7 +104,7 @@ fn instances_are_written_in_the_spans_that_changed() {
 /// caller may submit without `Renderer::submit`.
 #[test]
 fn uploads_land_before_a_draw_into_a_callers_pass() {
-    let gpu = Gpu::headless();
+    let Some(gpu) = Gpu::test_headless() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
@@ -134,7 +134,7 @@ fn uploads_land_before_a_draw_into_a_callers_pass() {
 /// it would otherwise skip as unchanged.
 #[test]
 fn a_dropped_encoder_makes_the_next_frame_resend_everything() {
-    let gpu = Gpu::headless();
+    let Some(gpu) = Gpu::test_headless() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
@@ -157,7 +157,7 @@ fn a_dropped_encoder_makes_the_next_frame_resend_everything() {
 #[cfg(feature = "test-gpu-counters")]
 #[test]
 fn compositor_buffer_writes_land_in_order_and_reuse_staging() {
-    let gpu = Gpu::headless();
+    let Some(gpu) = Gpu::test_headless() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
@@ -198,7 +198,7 @@ fn compositor_buffer_writes_land_in_order_and_reuse_staging() {
 
 #[test]
 fn a_frame_with_nothing_to_upload_never_touches_the_staging() {
-    let gpu = Gpu::headless();
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     renderer.upload_images(device, queue, &mut ImageAtlas::default());
@@ -222,11 +222,11 @@ fn a_frame_with_nothing_to_upload_never_touches_the_staging() {
 /// draw with `set_immediates`, no buffer written.
 #[test]
 fn a_device_asked_for_immediates_draws_with_them() {
-    let Ok(gpu) = Gpu::try_with_features(Gpu::instance(), None, wgpu::Features::IMMEDIATES) else { return };
+    let Some(gpu) = Gpu::test_with_features(wgpu::Features::IMMEDIATES) else { return };
     let device = &gpu.device;
     if !device.features().contains(wgpu::Features::IMMEDIATES) { return; }
     assert!(device.limits().max_immediate_size >= 16, "the limit came with the feature");
-    let plain = Gpu::headless();
+    let Some(plain) = Gpu::test_headless() else { return };
     if crate::gpu::backend::native(&plain.device) {
         assert!(plain.device.features().contains(wgpu::Features::IMMEDIATES), "free on the native backend, so always there");
     } else {
@@ -306,7 +306,7 @@ fn same_takes_lists_at_any_word_offset() {
 /// start one.
 #[test]
 fn batches_break_only_where_the_bound_page_changes() {
-    let gpu = Gpu::headless();
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
@@ -328,7 +328,7 @@ fn batches_break_only_where_the_bound_page_changes() {
 /// a changed `params`, a longer list or a lost staging batches again.
 #[test]
 fn only_a_changed_params_or_length_batches_again() {
-    let gpu = Gpu::headless();
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
@@ -351,4 +351,446 @@ fn only_a_changed_params_or_length_batches_again() {
     renderer.uploads.forget_instances();
     assert_eq!(prepare(&mut renderer, &frame(5.0, 0.0, 2)).0, 1, "forgotten");
     assert_eq!(prepare(&mut renderer, &[]), (1, vec![], vec![]), "emptied");
+}
+
+/// Idle rest (`give_back(false)`) drops GPU textures (and layer image bind groups) for image
+/// pages `ImageAtlas::rest` emptied while keeping visible pages resident; hidden/covered rest
+/// (`give_back(true)`) drops every image GPU texture, and the first drawn frame on wake
+/// recreates and uploads them with pixel-exact output.
+#[test]
+fn give_back_drops_freed_image_pages_at_rest_and_all_pages_when_hidden_and_wakes_cleanly() {
+    use std::sync::Arc;
+    use crate::el::{El, el};
+    use crate::image::ImageCache;
+    use crate::pixels::Pixels;
+    use crate::runtime::{Cx, Env, Runtime};
+
+    struct State {
+        small: Pixels,
+        large: Pixels,
+        show_small: bool,
+        show_large: bool,
+    }
+    // Wrap in an opacity layer so layer targets also hold image bind groups referencing the
+    // atlas textures: pruning/clearing must drop those bind groups too so HAL textures free.
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut inner = el().size(16.0, 16.0);
+        if s.show_small {
+            inner = inner.child(el().size(8.0, 8.0).pixels(&s.small));
+        }
+        if s.show_large {
+            inner = inner.child(el().size(8.0, 8.0).pixels(&s.large));
+        }
+        el().size(16.0, 16.0).opacity(0.95).child(inner)
+    }
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let small_img = cache.rgba(4, 4, [240, 30, 80, 255].repeat(16));
+    small_img.wait().unwrap();
+    let large = Pixels::new();
+    large.set(1025, 64, [20, 210, 90, 255].repeat(1025 * 64));
+
+    let mut rt = Runtime::new(
+        State { small: small_img.pixels().clone(), large, show_small: true, show_large: true },
+        view,
+        (16.0, 16.0),
+        Env::new(true, 1.0),
+    );
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, 16, 16);
+
+    #[cfg(feature = "test-gpu-counters")]
+    let (base_tex, base_mem) = {
+        let c = gpu.device.get_internal_counters().hal;
+        (c.textures.read(), c.texture_memory.read())
+    };
+
+    let draw_read = |rt: &mut Runtime<State>, renderer: &mut Renderer| -> Vec<u8> {
+        renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+        renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (16, 16));
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+        target.copy(&mut enc);
+        renderer.submit(&gpu.queue, enc);
+        target.read(&gpu.device)
+    };
+
+    // Frame 1: small image on shelf page 0 (1024x128 = 524,288 B) + large standalone page 1 (1025x64 = 262,400 B).
+    let page0_bytes = 1024u64 * 128 * 4;
+    let page1_bytes = 1025u64 * 64 * 4;
+    rt.frame(0.0);
+    let _ = draw_read(&mut rt, &mut renderer);
+    assert_eq!(rt.images.pages.len(), 2);
+    assert_eq!(renderer.image_texture_count(), 2);
+    assert_eq!(renderer.image_texture_bytes(), page0_bytes + page1_bytes);
+
+    // Frame 2: remove small image while keeping large image; shelf page 0 stays warm until rest.
+    rt.state.show_small = false;
+    rt.invalidate();
+    rt.frame(0.0);
+    let before_hide = draw_read(&mut rt, &mut renderer);
+    assert_eq!(renderer.image_texture_count(), 2);
+    assert_eq!(renderer.image_texture_bytes(), page0_bytes + page1_bytes);
+    #[cfg(feature = "test-gpu-counters")]
+    let (tex_before_rest, mem_before_rest) = {
+        let c = gpu.device.get_internal_counters().hal;
+        (c.textures.read(), c.texture_memory.read())
+    };
+
+    // Idle rest (Host::give_back(false)): interior page 0 is emptied by rest() and pruned from GPU;
+    // visible page 1 stays resident (with zero retained CPU page buffer after GPU upload).
+    rt.images.rest();
+    assert_eq!(rt.images.pages.len(), 2);
+    assert!(!rt.images.pages[0].is_active());
+    assert!(rt.images.pages[1].is_active());
+    assert_eq!(rt.images.cpu_bytes(), 0);
+    renderer.give_back(false, &mut rt.text.atlas.resident_caches, &rt.images);
+    assert!(renderer.has_images(), "visible image page stays resident at idle rest");
+    assert_eq!(renderer.image_texture_count(), 1);
+    assert_eq!(renderer.image_texture_bytes(), page1_bytes);
+    #[cfg(feature = "test-gpu-counters")]
+    {
+        let c = gpu.device.get_internal_counters().hal;
+        assert_eq!(c.textures.read(), tex_before_rest - 1, "idle rest frees emptied page 0 HAL texture");
+        if mem_before_rest > base_mem {
+            assert!(c.texture_memory.read() < mem_before_rest, "idle rest reclaims page 0 HAL texture memory");
+        }
+    }
+
+    // Hidden / covered (Host::give_back(true)): every image texture (and scratch layer target) drops.
+    rt.images.rest();
+    renderer.give_back(true, &mut rt.text.atlas.resident_caches, &rt.images);
+    gpu.queue.submit(std::iter::empty());
+    gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    renderer.trim_uploads();
+    assert!(!renderer.has_images(), "give_back(true) drops all GPU image textures");
+    assert_eq!(renderer.image_texture_count(), 0);
+    assert_eq!(renderer.image_texture_bytes(), 0);
+    #[cfg(feature = "test-gpu-counters")]
+    {
+        let c = gpu.device.get_internal_counters().hal;
+        assert_eq!(c.textures.read(), base_tex, "give_back(true) restores baseline HAL texture count");
+        assert_eq!(c.texture_memory.read(), base_mem, "give_back(true) restores baseline HAL texture memory");
+    }
+
+    // Wake from give_back(true): first frame draws identically with no rt.frame or manual invalidate.
+    let after_wake = draw_read(&mut rt, &mut renderer);
+    assert_eq!(after_wake, before_hide, "waking from give_back(true) draws identically on first frame");
+    assert_eq!(renderer.image_texture_count(), 1);
+    assert_eq!(renderer.image_texture_bytes(), page1_bytes);
+    assert!(small_img.is_ready(), "content-addressed ImageCache entry remains untouched");
+}
+
+/// Idle rest (`give_back(false)`) truncates `Renderer::images` and frees the GPU texture when
+/// `ImageAtlas::rest` truncates trailing empty pages (such as a warm first shelf page).
+#[test]
+fn give_back_truncates_trailing_empty_image_pages_at_rest() {
+    use crate::el::{El, el};
+    use crate::pixels::Pixels;
+    use crate::runtime::{Cx, Env, Runtime};
+
+    struct State {
+        px: Pixels,
+        show: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = el().size(8.0, 8.0);
+        if s.show {
+            root = root.child(el().size(4.0, 4.0).pixels(&s.px));
+        }
+        root
+    }
+
+    let px = Pixels::new();
+    px.set(4, 4, [180, 90, 220, 255].repeat(16));
+    let mut rt = Runtime::new(State { px, show: true }, view, (8.0, 8.0), Env::new(true, 1.0));
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, 8, 8);
+
+    #[cfg(feature = "test-gpu-counters")]
+    let (base_tex, base_mem) = {
+        let c = gpu.device.get_internal_counters().hal;
+        (c.textures.read(), c.texture_memory.read())
+    };
+
+    let draw_once = |rt: &mut Runtime<State>, renderer: &mut Renderer| {
+        renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+        renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (8, 8));
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, [0.0; 4]);
+        renderer.submit(&gpu.queue, enc);
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    };
+
+    // Frame 1: shelf page 0 uploaded (1024x128 = 524,288 B).
+    let page0_bytes = 1024u64 * 128 * 4;
+    rt.frame(0.0);
+    draw_once(&mut rt, &mut renderer);
+    assert_eq!(renderer.image_texture_count(), 1);
+    assert_eq!(renderer.image_texture_bytes(), page0_bytes);
+    #[cfg(feature = "test-gpu-counters")]
+    assert_eq!(gpu.device.get_internal_counters().hal.textures.read(), base_tex + 1);
+
+    // Frame 2: image removed and settled, first shelf page stays warm until rest.
+    rt.state.show = false;
+    rt.invalidate();
+    rt.settle_all();
+    rt.frame(0.0);
+    draw_once(&mut rt, &mut renderer);
+    assert_eq!(rt.images.pages.len(), 1);
+    assert_eq!(renderer.image_texture_count(), 1);
+
+    // Idle rest: rest() truncates rt.images.pages to 0, give_back(false) truncates and drops GPU page.
+    rt.images.rest();
+    assert!(rt.images.pages.is_empty());
+    renderer.give_back(false, &mut rt.text.atlas.resident_caches, &rt.images);
+    assert!(!renderer.has_images(), "give_back(false) drops truncated trailing page GPU texture");
+    assert_eq!(renderer.image_texture_count(), 0);
+    assert_eq!(renderer.image_texture_bytes(), 0);
+    #[cfg(feature = "test-gpu-counters")]
+    {
+        let c = gpu.device.get_internal_counters().hal;
+        assert_eq!(c.textures.read(), base_tex, "truncated page HAL texture freed at idle rest");
+        assert_eq!(c.texture_memory.read(), base_mem, "truncated page HAL texture memory reclaimed at idle rest");
+    }
+}
+
+/// A steady scene showing more than `IMAGE_ATLAS_MAX_PAGES` (16) pages on every frame must keep
+/// all overflow pages resident with zero CPU re-copies and zero GPU texture uploads per frame,
+/// and still compact back under the bound once the visible set shrinks.
+#[test]
+fn steady_overflow_image_atlas_uploads_zero_pages_per_frame() {
+    use crate::pixels::{IMAGE_ATLAS_MAX_PAGES, ImageAtlas, Pixels};
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let target = Offscreen::new(device, 8, 8);
+
+    let count = IMAGE_ATLAS_MAX_PAGES + 4;
+    let (w, h) = (900u32, 900u32);
+    let imgs: Vec<Pixels> = (0..count)
+        .map(|i| {
+            let p = Pixels::new();
+            p.set(w, h, [10 + i as u8 * 10, 120, 200, 255].repeat((w * h) as usize));
+            p
+        })
+        .collect();
+
+    let mut images = ImageAtlas::default();
+    // Frame 0: initial placement and GPU upload of all 20 pages.
+    let mut prev_placed: Vec<_> = imgs.iter().map(|p| images.place(p, [w as f32, h as f32]).unwrap()).collect();
+    images.end_frame();
+    renderer.upload_images(device, queue, &mut images);
+    assert_eq!(images.pages.len(), count);
+    assert_eq!(renderer.image_texture_count(), count);
+
+    #[cfg(feature = "test-gpu-counters")]
+    let steady_hal_textures = device.get_internal_counters().hal.textures.read();
+
+    // Frames 1..=5: steady scene past the 16-page / 64 MiB bound.
+    for frame in 1..=5usize {
+        let mut slots_moved = 0usize;
+        for (i, img) in imgs.iter().enumerate() {
+            let placed = images.place(img, [w as f32, h as f32]).unwrap();
+            if placed != prev_placed[i] {
+                slots_moved += 1;
+                prev_placed[i] = placed;
+            }
+        }
+        images.end_frame();
+        let dirty_pages = images.pages.iter().filter(|p| p.dirty.is_some()).count();
+        let stats_before = renderer.uploads.stats();
+        renderer.upload_images(device, queue, &mut images);
+        let stats_after = renderer.uploads.stats();
+        let upload_writes = stats_after.writes - stats_before.writes;
+        let upload_bytes = stats_after.bytes - stats_before.bytes;
+        assert_eq!(slots_moved, 0, "frame {frame}: steady overflow must move 0 slots");
+        assert_eq!(dirty_pages, 0, "frame {frame}: steady overflow must dirty 0 pages");
+        assert_eq!(upload_writes, 0, "frame {frame}: steady overflow must perform 0 GPU texture writes");
+        assert_eq!(upload_bytes, 0, "frame {frame}: steady overflow must upload 0 bytes to GPU");
+        #[cfg(feature = "test-gpu-counters")]
+        assert_eq!(
+            device.get_internal_counters().hal.textures.read(),
+            steady_hal_textures,
+            "frame {frame}: steady overflow must not churn HAL textures",
+        );
+    }
+
+    // Shrink to 10 visible images (6 from 0..16 + the 4 overflow images 16..20): overflow images
+    // relocate onto freed pages < 16 and GPU texture count drops from 20 to 10.
+    let kept: Vec<usize> = (0..6).chain(IMAGE_ATLAS_MAX_PAGES..count).collect();
+    for _ in 0..2 {
+        for &i in &kept {
+            images.place(&imgs[i], [w as f32, h as f32]).unwrap();
+        }
+        images.end_frame();
+        renderer.upload_images(device, queue, &mut images);
+    }
+    assert!(images.pages.len() <= IMAGE_ATLAS_MAX_PAGES);
+    assert_eq!(renderer.image_texture_count(), kept.len());
+
+    // Draw one of the relocated overflow images (imgs[16]) and verify exact pixels on GPU.
+    let relocated = images.place(&imgs[IMAGE_ATLAS_MAX_PAGES], [w as f32, h as f32]).unwrap();
+    assert!(relocated.page < IMAGE_ATLAS_MAX_PAGES);
+    images.end_frame();
+    renderer.upload_images(device, queue, &mut images);
+    let inst = Instance {
+        rect: [0.0, 0.0, 8.0, 8.0],
+        radii: [0.0; 4],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        border: [0.0; 4],
+        params: [relocated.page as f32, KIND_IMAGE, 0.0, 1.0],
+        uv: relocated.rect.map(|v| v as f32),
+        clip: NO_CLIP,
+        fade: [0; 4],
+    };
+    renderer.prepare(device, queue, &mut text.atlas, std::slice::from_ref(&inst), (8, 8));
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target.view, [0.0; 4]);
+    target.copy(&mut enc);
+    renderer.submit(queue, enc);
+    let out = target.read(device);
+    let want = [10 + IMAGE_ATLAS_MAX_PAGES as u8 * 10, 120, 200, 255];
+    for (got, want) in out[..4].iter().zip(want) {
+        assert!(got.abs_diff(want) <= 1, "relocated pixel {got} != {want}");
+    }
+}
+
+/// Uploading images to GPU releases all CPU `ImagePage::data` shadow buffers (0 bytes retained),
+/// incremental sub-rect updates preserve neighbors on the same shelf row, shelf growth / hide-wake
+/// / lost-device recovery re-upload exact pixels from live `Pixels` slots, and `cpu_boot::Scene`
+/// still paints accurately on demand.
+#[test]
+fn gpu_upload_drops_cpu_page_buffers_and_survives_growth_device_loss_and_cpu_paint() {
+    use std::sync::Arc;
+    use crate::image::ImageCache;
+    use crate::pixels::{Backing, ImageAtlas, Pixels};
+    use crate::render::cpu_boot::{Scene, Target, paint};
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::Atlas::new();
+    let target = Offscreen::new(device, 32, 8);
+
+    let left = Pixels::new();
+    left.set(32, 32, [220, 40, 30, 255].repeat(32 * 32));
+    let right = Pixels::new();
+    right.set(32, 32, [30, 210, 60, 255].repeat(32 * 32));
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let mip = cache.rgba(64, 64, [40, 80, 230, 255].repeat(64 * 64));
+    mip.wait().unwrap();
+    let big = Pixels::new();
+    big.set(1025, 16, [230, 190, 20, 255].repeat(1025 * 16));
+
+    let mut images = ImageAtlas::default();
+    let p_left = images.place(&left, [32.0; 2]).unwrap();
+    let p_right = images.place(&right, [32.0; 2]).unwrap();
+    let p_mip = images.place(mip.pixels(), [16.0; 2]).unwrap();
+    let p_big = images.place(&big, [1025.0, 16.0]).unwrap();
+    assert_eq!(p_left.page, 0);
+    assert_eq!(p_right.page, 0);
+    assert_eq!(p_left.rect[1], p_right.rect[1], "left and right share the same shelf row");
+    assert_eq!(p_big.page, 1);
+    images.end_frame();
+    assert!(images.cpu_bytes() > 0, "default CPU backing allocates page buffers before first GPU upload");
+
+    let mk_inst = |x: f32, placed: crate::pixels::Placed| Instance {
+        rect: [x, 0.0, 8.0, 8.0],
+        radii: [0.0; 4],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        border: [0.0; 4],
+        params: [placed.page as f32, KIND_IMAGE, placed.premultiplied as u8 as f32, 1.0],
+        uv: placed.rect.map(|v| v as f32),
+        clip: NO_CLIP,
+        fade: [0; 4],
+    };
+    let insts = [mk_inst(0.0, p_left), mk_inst(8.0, p_right), mk_inst(16.0, p_mip), mk_inst(24.0, p_big)];
+    let draw = |r: &mut Renderer, imgs: &mut ImageAtlas, atlas: &mut crate::text::Atlas| -> Vec<u8> {
+        r.upload_images(device, queue, imgs);
+        r.prepare(device, queue, atlas, &insts, (32, 8));
+        let mut enc = device.create_command_encoder(&Default::default());
+        r.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+        target.copy(&mut enc);
+        r.submit(queue, enc);
+        target.read(device)
+    };
+    let near = |out: &[u8], x: usize, want: [u8; 4], label: &str| {
+        let off = (4 * 32 + x) * 4;
+        let got: [u8; 4] = out[off..off + 4].try_into().unwrap();
+        assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 2), "{label}: got {got:?}, want {want:?}");
+    };
+
+    // 1. First GPU upload drops all CPU page buffers and switches to Backing::Gpu.
+    let out1 = draw(&mut renderer, &mut images, &mut atlas);
+    assert_eq!(images.backing(), Backing::Gpu);
+    assert_eq!(images.cpu_bytes(), 0, "GPU upload must release all CPU ImagePage::data buffers");
+    assert!(images.pages.iter().all(|p| p.data.is_empty() && p.data.capacity() == 0));
+    near(&out1, 4, [220, 40, 30, 255], "initial left");
+    near(&out1, 12, [30, 210, 60, 255], "initial right");
+    near(&out1, 20, [40, 80, 230, 255], "initial mip");
+    near(&out1, 28, [230, 190, 20, 255], "initial standalone");
+
+    // 2. Incremental sub-rect update to left must NOT clobber right on the same shelf row.
+    left.set(32, 32, [180, 20, 210, 255].repeat(32 * 32));
+    assert_eq!(images.place(&left, [32.0; 2]), Some(p_left));
+    assert_eq!(images.place(&right, [32.0; 2]), Some(p_right));
+    assert_eq!(images.place(mip.pixels(), [16.0; 2]), Some(p_mip));
+    assert_eq!(images.place(&big, [1025.0, 16.0]), Some(p_big));
+    images.end_frame();
+    assert_eq!(images.cpu_bytes(), 0, "GPU-backed place allocates zero CPU page bytes");
+    let out2 = draw(&mut renderer, &mut images, &mut atlas);
+    near(&out2, 4, [180, 20, 210, 255], "updated left");
+    near(&out2, 12, [30, 210, 60, 255], "same-row neighbor right preserved");
+    near(&out2, 20, [40, 80, 230, 255], "mip preserved");
+    near(&out2, 28, [230, 190, 20, 255], "standalone preserved");
+
+    // 3. Shelf growth (128 -> 256 rows) recreates GPU texture and re-uploads all existing live slots.
+    let tall = Pixels::new();
+    tall.set(256, 200, [90, 90, 90, 255].repeat(256 * 200));
+    assert_eq!(images.place(&left, [32.0; 2]), Some(p_left));
+    assert_eq!(images.place(&right, [32.0; 2]), Some(p_right));
+    assert_eq!(images.place(mip.pixels(), [16.0; 2]), Some(p_mip));
+    assert_eq!(images.place(&big, [1025.0, 16.0]), Some(p_big));
+    assert_eq!(images.place(&tall, [256.0, 200.0]).unwrap().page, 0);
+    images.end_frame();
+    assert_eq!(images.pages[0].height, 256);
+    assert_eq!(images.cpu_bytes(), 0, "shelf growth in GPU mode allocates zero CPU page bytes");
+    let out3 = draw(&mut renderer, &mut images, &mut atlas);
+    assert_eq!(renderer.images[0].as_ref().unwrap().0.height(), 256);
+    near(&out3, 4, [180, 20, 210, 255], "left survives shelf growth");
+    near(&out3, 12, [30, 210, 60, 255], "right survives shelf growth");
+    near(&out3, 20, [40, 80, 230, 255], "mip survives shelf growth");
+    near(&out3, 28, [230, 190, 20, 255], "standalone survives shelf growth");
+
+    // 4. Simulated lost device / new renderer + invalidate(): re-uploads everything with 0 CPU backing.
+    drop(renderer);
+    images.invalidate();
+    let mut recovered = Renderer::new(device, OFFSCREEN_FORMAT);
+    let out4 = draw(&mut recovered, &mut images, &mut atlas);
+    assert_eq!(images.cpu_bytes(), 0);
+    near(&out4, 4, [180, 20, 210, 255], "left after device-loss recovery");
+    near(&out4, 12, [30, 210, 60, 255], "right after device-loss recovery");
+    near(&out4, 20, [40, 80, 230, 255], "mip after device-loss recovery");
+    near(&out4, 28, [230, 190, 20, 255], "standalone after device-loss recovery");
+
+    // 5. CPU renderer (cpu_boot::Scene) still paints accurately when page.data is empty.
+    let mut cpu_buf = vec![0u8; 32 * 8 * 4];
+    let scene = Scene::new(&insts, &atlas, &images, (32, 8), [0.0, 0.0, 0.0, 1.0]).srgb_blend(true);
+    paint(&scene, &mut Target::new(&mut cpu_buf, 32, 8), 1).expect("CPU paints GPU-backed atlas");
+    // Target is BGRA8; check channels (B, G, R, A).
+    let cpu_near = |x: usize, want_rgba: [u8; 4], label: &str| {
+        let off = (4 * 32 + x) * 4;
+        let got_rgba = [cpu_buf[off + 2], cpu_buf[off + 1], cpu_buf[off], cpu_buf[off + 3]];
+        assert!(got_rgba.iter().zip(want_rgba).all(|(a, b)| a.abs_diff(b) <= 2), "{label}: got {got_rgba:?}, want {want_rgba:?}");
+    };
+    cpu_near(4, [180, 20, 210, 255], "CPU paint left");
+    cpu_near(12, [30, 210, 60, 255], "CPU paint right");
+    cpu_near(20, [40, 80, 230, 255], "CPU paint mip");
+    cpu_near(28, [230, 190, 20, 255], "CPU paint standalone");
+    assert_eq!(images.cpu_bytes(), 0, "on-demand CPU paint does not retain page buffers on the atlas");
 }

@@ -125,12 +125,43 @@ class ArgumentTests(unittest.TestCase):
         with self.assertRaises(SystemExit), patch("sys.stderr"):
             dev.parse([*argv, "--local", "--desk"])
 
+    def test_builds_leave_the_checkout_for_an_app_and_take_the_jobs_from_the_environment(self):
+        app = dev.parse(["--manifest-path", "app/Cargo.toml", "--patch", "src/view.rs", "--local"])
+        example = dev.parse(["settings", "--local"])
+        with tempfile.TemporaryDirectory() as temp, patch.object(dev, "ROOT", Path(temp) / "rune"), patch.dict(os.environ, {"XDG_CACHE_HOME": temp}, clear=False):
+            for name in ["RUNE_DEV_TARGET_DIR", "RUNE_DEV_JOBS", "CARGO_BUILD_JOBS"]:
+                os.environ.pop(name, None)
+            self.assertEqual(dev.build_env(example)["CARGO_TARGET_DIR"], str(Path(temp) / "rune/target/live-edit-build"))
+            self.assertEqual(Path(dev.build_env(app)["CARGO_TARGET_DIR"]).parent, Path(temp) / "rune-dev")
+            self.assertEqual(dev.build_env(app)["CARGO_BUILD_JOBS"], "2")
+            os.environ.update(RUNE_DEV_TARGET_DIR=str(Path(temp) / "out"), CARGO_BUILD_JOBS="12")
+            env = dev.build_env(app)
+            self.assertEqual((env["CARGO_TARGET_DIR"], env["CARGO_BUILD_JOBS"]), (str(Path(temp) / "out"), "12"))
+            os.environ["RUNE_DEV_JOBS"] = "6"
+            self.assertEqual(dev.build_env(example)["CARGO_BUILD_JOBS"], "6")
+
     def test_a_local_run_rebuilds_after_a_restart_and_returns_the_apps_exit(self):
         with patch.dict(os.environ, {}, clear=False), patch.object(dev, "run", side_effect=[dev.Restart(), dev.Restart(), 3]) as run, patch("sys.stdout", io.StringIO()) as out:
             os.environ.pop("RUNE_DEV_WRAP", None)
             self.assertEqual(dev.local(["--local"]), 3)
         self.assertEqual(run.call_count, 3)
         self.assertEqual(out.getvalue().count("rune-dev: restarting with the new build"), 2)
+
+    def test_a_refused_edit_relaunches_a_local_run_but_a_syntax_error_waits(self):
+        def guard(code):
+            return patch.object(dev.subprocess, "run", return_value=Mock(returncode=code))
+        with guard(0), patch("sys.stdout", io.StringIO()) as out:
+            self.assertTrue(dev.guarded("g", "a.rs", "b.rs", "src/view.rs", True))
+            self.assertTrue(dev.guarded("g", "a.rs", "b.rs", "src/view.rs", False))
+        self.assertEqual(out.getvalue(), "")
+        with guard(2), patch("sys.stdout", io.StringIO()):
+            self.assertFalse(dev.guarded("g", "a.rs", "b.rs", "src/view.rs", True))
+        with guard(3), patch("sys.stdout", io.StringIO()) as out, self.assertRaises(dev.Restart):
+            dev.guarded("g", "a.rs", "b.rs", "src/view.rs", True)
+        self.assertIn("rune-dev: restart needed (guard): src/view.rs", out.getvalue())
+        with guard(3), patch("sys.stdout", io.StringIO()) as out:
+            self.assertFalse(dev.guarded("g", "a.rs", "b.rs", "src/view.rs", False))
+        self.assertIn("rerun rune-dev", out.getvalue())
 
     def test_a_local_run_execs_itself_once_under_the_wrap_prefix(self):
         with patch.dict(os.environ, {"RUNE_DEV_WRAP": "lease --kind build --"}, clear=False), patch.object(dev.os, "execvp") as execvp:
@@ -256,6 +287,27 @@ class ExternalTests(unittest.TestCase):
                     "external/work/app/Cargo.toml", "external/work/ui/src/ui/list.rs", "external/work/application/src/ui/list.rs",
                     "external/rune/crates/rune/src/runtime.rs"]:
             self.assertFalse(allowed(key), key)
+
+    def test_glob_fallback_matches_full_match_before_python_3_13(self):
+        globs = ["src/ui/*.rs", "src/views/**/*.rs", "src/**", "**", "**/*.rs", "*", "crates/*", "a?c", "[ab]*/x", "[!a]*",
+                 "src/**/mod.rs", "x.rs", "[!]", "[!]a]", "[]]", "[]a]x", "**/**", "[!a]/x"]
+        paths = ["src/ui/list.rs", "src/ui/nested/list.rs", "src/views/c.rs", "src/views/a/b/c.rs", "src", "src/a", "src/a/b",
+                 "main.rs", "crates/rune", "crates/rune/src", "abc", "a/c", "b/x", "c/x", "bin", "src/mod.rs", "src/a/mod.rs",
+                 "x.rs", "xyrs", "a/x.rs", "[!]", "!", "]", "a", "b", "]x", "ax", "."]
+        has_full_match = hasattr(dev.PurePosixPath, "full_match")
+        for glob in globs:
+            for path in paths:
+                fallback = dev.glob_regex(glob).match(dev.posix_str(path)) is not None
+                self.assertEqual(fallback, dev.full_match(path, glob), (glob, path))
+                if has_full_match:
+                    self.assertEqual(fallback, dev.PurePosixPath(path).full_match(glob), (glob, path))
+        # Fixed answers from Python 3.13's full_match, so the fallback is checked where it runs.
+        for glob, path, expected in [("src/views/**/*.rs", "src/views/c.rs", True), ("src/ui/*.rs", "src/ui/nested/list.rs", False),
+                                     ("**", "src", True), ("**", "src/a", True), ("src/**", "src", False), ("src/**", "src/a/b", True),
+                                     ("a/**/b", "a/b", True), ("[!a]*", "abc", False), ("[!a]*", "bin", True), ("[!]", "!", False),
+                                     ("[!]", "[!]", True), ("[!]a]", "b", True), ("[!]a]", "]", False), ("[]]", "]", True),
+                                     ("**", ".", True), ("*", ".", False), ("**/**", ".", True)]:
+            self.assertEqual(dev.glob_regex(glob).match(dev.posix_str(path)) is not None, expected, (glob, path))
 
 
 def ws_frame(opcode, payload, fin=True):
@@ -406,6 +458,36 @@ class DeskTests(unittest.TestCase):
         self.assertEqual(json.loads(frames[1][2])["HotReload"]["jump_table"]["lib"], "/desk/p.dylib")
         self.assertEqual(frames[2], (True, 1, long))
         self.assertEqual(seen["client"], (True, 10, b"pong"), "the app's frames reach dx unchanged")
+
+
+class BinEntryTouchTests(unittest.TestCase):
+    def test_bin_entry_keys_handles_default_custom_and_named_bins(self):
+        data = {
+            "external/app/Cargo.toml": b'[package]\nname = "app"\ndefault-run = "tool"\n[[bin]]\nname = "custom"\npath = "src/entry.rs"\n',
+            "external/app/src/main.rs": b"fn main() {}",
+            "external/app/src/entry.rs": b"fn main() {}",
+            "external/app/src/bin/tool.rs": b"fn main() {}",
+            "external/app/src/bin/worker/main.rs": b"fn main() {}",
+        }
+        self.assertEqual(dev.bin_entry_keys("external/app", data), ["external/app/src/bin/tool.rs"])
+        self.assertEqual(dev.bin_entry_keys("external/app", data, bin_name="custom"), ["external/app/src/entry.rs"])
+        self.assertEqual(dev.bin_entry_keys("external/app", data, bin_name="worker"), ["external/app/src/bin/worker/main.rs"])
+
+    def test_touch_bin_entries_preserves_bytes_and_advances_mtime(self):
+        with tempfile.TemporaryDirectory() as temp:
+            mirror = Path(temp)
+            entry = mirror / "external/app/src/main.rs"
+            entry.parent.mkdir(parents=True, exist_ok=True)
+            entry.write_bytes(b"fn main() {}")
+            before_ns = entry.stat().st_mtime_ns
+            data = {
+                "external/app/Cargo.toml": b'[package]\nname = "app"\n',
+                "external/app/src/main.rs": b"fn main() {}",
+            }
+            touched = dev.touch_bin_entries(mirror, "external/app", data)
+            self.assertEqual(touched, [entry])
+            self.assertEqual(entry.read_bytes(), b"fn main() {}")
+            self.assertGreater(entry.stat().st_mtime_ns, before_ns)
 
 
 if __name__ == "__main__":

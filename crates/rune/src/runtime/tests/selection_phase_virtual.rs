@@ -142,6 +142,8 @@ impl Dev {
         let clicks = self.press_count(&path(row), point(spot)).min(3);
         let unit = match clicks { 1 => U::Char, 2 => U::Word, _ => U::Paragraph };
         let origin = unit_at(at, unit);
+        // On Windows a double-click on "row" takes the space after it (`selectable::with_trailing_space`).
+        let origin = if cfg!(target_os = "windows") && unit == U::Word && origin == (0, 3) { (0, 4) } else { origin };
         (self.unit, self.origin) = (unit, origin);
         (self.anchor, self.focus) = origin;
         self.path = Some(path(row));
@@ -280,7 +282,7 @@ impl Walk {
         let dev = &self.dev;
         match (&self.rt.edit.selectable.phase, &dev.path) {
             (Phase::Empty, None) if !dev.dragging && self.rt.edit.selectable.mounted_between.is_empty() => {}
-            (phase @ (Phase::Placed(sel) | Phase::Dragging { selection: sel, .. }), Some(path)) => {
+            (phase @ (Phase::Placed(sel) | Phase::Keyboard(sel) | Phase::Dragging { selection: sel, .. }), Some(path)) => {
                 let unit = match phase {
                     Phase::Dragging { unit, .. } => Some(match unit { Unit::Char => U::Char, Unit::Word => U::Word, Unit::Paragraph => U::Paragraph }),
                     _ => None,
@@ -309,7 +311,7 @@ impl Walk {
                 }
             }
             (phase, _) => {
-                let phase = match phase { Phase::Empty => "empty", Phase::Placed(_) => "placed", Phase::Dragging { .. } => "dragging" };
+                let phase = match phase { Phase::Empty => "empty", Phase::Placed(_) => "placed", Phase::Keyboard(_) => "keyboard", Phase::Armed { .. } => "armed", Phase::Dragging { .. } => "dragging" };
                 return Err(format!("after {letter:?}: {phase}, dev path {:?} dragging {}", dev.path, dev.dragging));
             }
         }

@@ -40,6 +40,20 @@ fn a_stream_with_no_pictures_has_none_to_go_back_for() {
     assert_eq!(Landing::at(10.0).ended(), None);
 }
 
+#[test]
+fn a_keyframe_landing_keeps_the_first_picture_without_discarding_frames() {
+    let mut landing = Landing::keyframe();
+    assert!(!landing.landed());
+    // Keeps a keyframe well before any scrub target (and even a small negative edit-list PTS)
+    // without discarding a single frame.
+    assert_eq!(kept(&mut landing, &[-0.02, 0.0, 0.033, 0.066]), vec![-0.02, 0.0, 0.033, 0.066]);
+    assert!(landing.landed());
+    assert_eq!(landing.ended(), None);
+
+    let mut empty = Landing::keyframe();
+    assert_eq!(empty.ended(), None);
+}
+
 const SIXTIETH: f64 = 1.0 / 60.0;
 
 #[test]
@@ -243,13 +257,13 @@ fn land_at_the_duration() -> (Vec<f64>, u32, f64, f64) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures/rgbw.mp4");
     let lib = mf::library().unwrap();
     let source = lib.resolve(&mf::Target::from_source(&MediaSource::File(path)).unwrap()).unwrap();
-    let opened = mf::open(lib, &source, Kind::Video, Decode::Cpu, false).unwrap();
-    let (video, frame) = (opened.video.unwrap(), opened.picture.unwrap().frame);
+    let mut opened = mf::open(lib, source, Kind::Video, Decode::Cpu, false).unwrap();
+    let (video, frame) = (opened.video.unwrap(), opened.picture.unwrap().frame());
     let mut landing = Landing::at(opened.duration);
-    mf::seek(&opened.reader, opened.duration).unwrap();
+    mf::seek(&mut opened.reader, opened.duration).unwrap();
     let (mut kept, mut went_back) = (Vec::new(), 0);
     loop {
-        let read = mf::read(&opened.reader, video).unwrap();
+        let read = mf::read(&mut opened.reader, video).unwrap();
         if read.sample.is_some() && landing.keeps(read.time, frame) {
             kept.push(read.time);
         }
@@ -257,7 +271,7 @@ fn land_at_the_duration() -> (Vec<f64>, u32, f64, f64) {
             match landing.ended() {
                 Some(last) => {
                     went_back += 1;
-                    mf::seek(&opened.reader, last).unwrap();
+                    mf::seek(&mut opened.reader, last).unwrap();
                 }
                 None => break,
             }
@@ -283,22 +297,395 @@ fn a_real_clips_sound_reads_a_second_ahead_of_its_pictures_stream_by_stream() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/rune.mp4");
     let lib = mf::library().unwrap();
     let source = lib.resolve(&mf::Target::from_source(&MediaSource::File(path)).unwrap()).unwrap();
-    let opened = mf::open(lib, &source, Kind::Video, Decode::Cpu, true).unwrap();
+    let mut opened = mf::open(lib, source, Kind::Video, Decode::Cpu, true).unwrap();
     let (video, audio) = (opened.video.unwrap(), opened.audio.unwrap());
     // The sound alone, a second of it: no picture is read for it.
     let mut heard = Vec::new();
     while heard.last().is_none_or(|time| *time < 1.0) {
-        let read = mf::read(&opened.reader, audio).unwrap();
+        let read = mf::read(&mut opened.reader, audio).unwrap();
         assert_eq!(read.stream, audio);
         assert!(read.sample.is_some() && read.flags & MF_SOURCE_READERF_ENDOFSTREAM.0 == 0);
         heard.push(read.time);
     }
     assert!(heard[0] < 0.05 && heard.is_sorted(), "{heard:?}");
     // The pictures then read from the clip's start.
-    let picture = mf::read(&opened.reader, video).unwrap();
+    let picture = mf::read(&mut opened.reader, video).unwrap();
     assert_eq!(picture.stream, video);
     assert!(picture.sample.is_some() && picture.time < 0.1, "{}", picture.time);
     // And the sound goes on from where it was.
-    let next = mf::read(&opened.reader, audio).unwrap();
+    let next = mf::read(&mut opened.reader, audio).unwrap();
     assert!((1.0..1.1).contains(&next.time), "{}", next.time);
 }
+
+#[test]
+fn a_muted_clip_keeps_its_audio_stream_selected_and_with_no_sound_output() {
+    // SAFETY: COM on this test's thread for the reader; left initialised, as the thread may open more.
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().ok();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/rune.mp4");
+    let job = Job {
+        source: MediaSource::File(path),
+        kind: Kind::Video,
+        start: 0.0,
+        exact: true,
+        generation: 0,
+        looping: false,
+        sound: None,
+        notify: Box::new(|| {}),
+        clock: Arc::new(audio::Clock::default()),
+        started: rune_core::time::now(),
+    };
+    let d = Decoder::open(&job).unwrap();
+    // Muted: no WASAPI output opened (matching Chrome's suspended real sink).
+    assert!(d.output.is_none());
+    // Audio stream stays selected so unmuting mid-clip does not restart from 0.
+    let audio = d.audio.expect("demo/rune.mp4 has an audio track");
+    assert!(d.audio_open, "muted clip deselected its audio stream");
+    // SAFETY: plain selection query on this thread's reader.
+    let selected = unsafe { d.reader.raw().GetStreamSelection(audio) }.unwrap();
+    assert!(selected.as_bool(), "Media Foundation audio stream was deselected while muted");
+}
+
+#[test]
+fn muted_audio_target_stays_behind_both_clock_and_video_position() {
+    // 60 fps off-layer: front is one frame ahead of screen, capped by both clock and screen.
+    let t = muted_audio_target(Some(60.008), Some(60.017), SIXTIETH, false, true).unwrap();
+    assert!((t - (60.017 - SIXTIETH - MUTE_MARGIN)).abs() < 1e-6, "{t}");
+
+    // 1 fps off-layer: front is 1 s ahead, so clock caps it and future sound isn't dropped.
+    let t = muted_audio_target(Some(60.2), Some(61.0), 1.0, false, true).unwrap();
+    assert!((t - (60.0 - MUTE_MARGIN)).abs() < 1e-6, "{t}");
+
+    // Undrawn muted clip: clock ran ahead while picture queue froze at 1.017; stops at screen.
+    let t = muted_audio_target(Some(3.0), Some(1.017), SIXTIETH, false, true).unwrap();
+    assert!((t - (1.017 - SIXTIETH - MUTE_MARGIN)).abs() < 1e-6, "{t}");
+
+    // On the layer: front is the presented picture itself.
+    let t = muted_audio_target(Some(60.002), Some(60.0), SIXTIETH, true, true).unwrap();
+    assert!((t - (60.0 - MUTE_MARGIN)).abs() < 1e-6, "{t}");
+
+    // Paused after seek to 60.0 (no clock): advances up to 60.0 - frame - margin, then stops.
+    let t = muted_audio_target(None, Some(60.0), SIXTIETH, false, true).unwrap();
+    assert!((t - (60.0 - SIXTIETH - MUTE_MARGIN)).abs() < 1e-6, "{t}");
+    assert!(!muted_audio_want(Some(t), 0.0, Some(t)));
+
+    // Paused at 0.0: target is below 0, so no audio is read at all.
+    let t = muted_audio_target(None, Some(0.0), SIXTIETH, false, true);
+    assert!(!muted_audio_want(None, 0.0, t));
+
+    // Loop transition (epoch = 10.0) while last frames of loop 1 still show (9.95):
+    // does not read or discard loop 2's first packet.
+    let t = muted_audio_target(Some(9.95), Some(9.967), SIXTIETH, false, true);
+    assert!(!muted_audio_want(None, 10.0, t));
+
+    // Audio-only clip muted follows the clock while playing and stops when paused.
+    assert_eq!(muted_audio_target(Some(5.0), None, FRAME, false, false), Some(5.0 - MUTE_MARGIN));
+    assert_eq!(muted_audio_target(None, None, FRAME, false, false), None);
+}
+
+#[test]
+fn clip_done_ends_muted_video_with_pictures_and_waits_for_sound_when_unmuted_or_audio_only() {
+    // Muted video ends/loops as soon as video hits EOS even if audio is still open.
+    assert!(clip_done(false, true, true, false));
+    assert!(!clip_done(true, false, true, false));
+    // Unmuted video waits for both streams.
+    assert!(!clip_done(false, true, true, true));
+    assert!(clip_done(false, false, true, true));
+    // Audio-only clip (muted or unmuted) waits for its audio stream.
+    assert!(!clip_done(false, true, false, false));
+    assert!(clip_done(false, false, false, false));
+    assert!(!clip_done(false, true, false, true));
+    assert!(clip_done(false, false, false, true));
+}
+
+#[test]
+fn trailing_audio_extends_drain_end_and_next_loop_epoch() {
+    // Audio ends at 12.5 s on a 10 s video clip: drain_end and next_loop_epoch reach 12.5 s.
+    assert_eq!(drain_end(0.0, 10.0, Some(10.0), Some(12.5)), Some(12.5));
+    assert_eq!(next_loop_epoch(0.0, 10.0, Some(12.5)), 12.5);
+    // Audio shorter than video keeps duration end and regular loop epoch.
+    assert_eq!(drain_end(0.0, 10.0, Some(10.0), Some(8.0)), Some(10.0));
+    assert_eq!(next_loop_epoch(0.0, 10.0, Some(8.0)), 10.0);
+    // Muted (no active audio end) uses duration/video end.
+    assert_eq!(drain_end(0.0, 10.0, Some(10.0), None), Some(10.0));
+    assert_eq!(next_loop_epoch(0.0, 10.0, None), 10.0);
+    // Unknown duration (0.0) falls back to max(video_end, audio_end).
+    assert_eq!(drain_end(0.0, 0.0, Some(9.967), Some(12.5)), Some(12.5));
+}
+
+#[test]
+fn layer_due_follows_nudged_clock_at_same_rate_and_stops_on_pause_or_rate_change() {
+    let at = rune_core::time::now();
+    let initial = Anchor { at, pos: 2.0, rate: 1.0 };
+    let base_due = layer_due(initial, Some(initial), 2.5).unwrap();
+    // Audio nudged clock forward by 10 ms: picture at 2.5 s is due 10 ms earlier.
+    let nudged = Anchor { pos: 2.01, ..initial };
+    let nudged_due = layer_due(initial, Some(nudged), 2.5).unwrap();
+    let shift = base_due.saturating_duration_since(nudged_due).as_secs_f64();
+    assert!((shift - 0.010).abs() < 1e-6, "expected 10 ms earlier due, got {shift}");
+    // Paused or rate changed: returns None so the window takes over.
+    assert_eq!(layer_due(initial, None, 2.5), None);
+    assert_eq!(layer_due(initial, Some(Anchor { rate: 2.0, ..initial }), 2.5), None);
+}
+
+#[test]
+fn a_real_clip_unmuted_mid_clip_reads_audio_at_playback_position_without_seeking_video() {
+    // SAFETY: COM on this test's thread for the reader; left initialised, as the thread may open more.
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().ok();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/rune.mp4");
+    let lib = mf::library().unwrap();
+    let source = lib.resolve(&mf::Target::from_source(&MediaSource::File(path)).unwrap()).unwrap();
+    let mut opened = mf::open(lib, source, Kind::Video, Decode::Cpu, true).unwrap();
+    let (video, audio, frame) = (opened.video.unwrap(), opened.audio.unwrap(), opened.picture.unwrap().frame());
+
+    // Play muted up to 3.0 s: audio stream stays selected and advances via muted_audio_target,
+    // without queuing samples or opening WASAPI.
+    let mut video_pts = 0.0;
+    let mut audio_pts: Option<f64> = None;
+    let mut audio_reads = 0u32;
+    while video_pts < 3.0 {
+        let pic = mf::read(&mut opened.reader, video).unwrap();
+        assert_eq!(pic.stream, video);
+        assert!(pic.sample.is_some());
+        video_pts = pic.time;
+        let target = muted_audio_target(Some(video_pts), Some(video_pts), frame, false, true);
+        while muted_audio_want(audio_pts, 0.0, target) {
+            let snd = mf::read(&mut opened.reader, audio).unwrap();
+            assert_eq!(snd.stream, audio);
+            assert!(snd.sample.is_some());
+            audio_pts = Some(snd.time);
+            audio_reads += 1;
+        }
+    }
+    assert!(audio_reads > 0);
+
+    // Unmute at 3.0 s: the very next audio sample is right behind 3.0 s (not 0.0 s), and the
+    // video stream continues past 3.0 s without any seek or gap.
+    let next_audio = mf::read(&mut opened.reader, audio).unwrap();
+    assert_eq!(next_audio.stream, audio);
+    assert!(
+        (2.8..3.05).contains(&next_audio.time),
+        "expected audio near 3.0 s on mid-clip unmute, got {} s",
+        next_audio.time
+    );
+    let next_video = mf::read(&mut opened.reader, video).unwrap();
+    assert_eq!(next_video.stream, video);
+    assert!(
+        next_video.time >= video_pts && next_video.time < video_pts + frame * 2.0,
+        "video jumped on unmute: was {video_pts} s, next {} s",
+        next_video.time
+    );
+}
+
+#[test]
+fn a_real_clip_keyframe_seek_lands_on_the_first_decoded_frame_without_skipping_forward() {
+    // SAFETY: COM on this test's thread for the reader; left initialised, as the thread may open more.
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().ok();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/rune.mp4");
+    let lib = mf::library().unwrap();
+    let source = lib.resolve(&mf::Target::from_source(&MediaSource::File(path)).unwrap()).unwrap();
+    let mut opened = mf::open(lib, source, Kind::Video, Decode::Cpu, false).unwrap();
+    let (video, frame) = (opened.video.unwrap(), opened.picture.unwrap().frame());
+
+    // Pick a target mid-clip where MF seeks back to an earlier keyframe.
+    let target = (opened.duration * 0.5).min(1.5);
+    assert!(target > frame * 2.0, "fixture too short: {}", opened.duration);
+
+    // Keyframe-only seek: keeps the very first picture returned after mf::seek.
+    mf::seek(&mut opened.reader, target).unwrap();
+    let mut fast = Landing::keyframe();
+    let mut fast_reads = 0u32;
+    let fast_pts = loop {
+        let read = mf::read(&mut opened.reader, video).unwrap();
+        assert!(read.flags & MF_SOURCE_READERF_ENDOFSTREAM.0 == 0, "unexpected EOS during fast seek");
+        if read.sample.is_some() {
+            fast_reads += 1;
+            if fast.keeps(read.time, frame) {
+                break read.time;
+            }
+        }
+    };
+    assert_eq!(fast_reads, 1, "keyframe seek must keep the first decoded picture");
+    assert!(fast_pts <= target + frame * 0.5, "keyframe at {fast_pts} s should be at or before target {target} s");
+
+    // Exact seek to the same target: lands within half a frame of target, reading at least as many frames.
+    mf::seek(&mut opened.reader, target).unwrap();
+    let mut exact = Landing::at(target);
+    let mut exact_reads = 0u32;
+    let exact_pts = loop {
+        let read = mf::read(&mut opened.reader, video).unwrap();
+        assert!(read.flags & MF_SOURCE_READERF_ENDOFSTREAM.0 == 0, "unexpected EOS during exact seek");
+        if read.sample.is_some() {
+            exact_reads += 1;
+            if exact.keeps(read.time, frame) {
+                break read.time;
+            }
+        }
+    };
+    assert!((exact_pts - target).abs() <= frame, "exact seek landed at {exact_pts} s for target {target} s");
+    assert!(exact_reads >= fast_reads, "exact seek ({exact_reads}) must read at least as many frames as keyframe seek ({fast_reads})");
+    if fast_pts + frame * 0.5 < target {
+        assert!(exact_reads > 1, "mid-GOP target {target} s after keyframe {fast_pts} s should decode intermediate frames for exact seek");
+    }
+}
+
+#[test]
+fn reader_state_rebuilds_only_streaming_software_video_seeks() {
+    use mf::{ReaderEvent, ReaderState, SeekAction, step_reader};
+
+    // Fresh reader seeks in place (initial open seek or consecutive seeks before reading).
+    let mut state = ReaderState::Fresh;
+    assert_eq!(step_reader(&mut state, ReaderEvent::Seek { has_video: true }), Some(SeekAction::InPlace));
+    assert_eq!(state, ReaderState::Fresh);
+
+    // Once ReadSample has run, a software video seek rebuilds the reader and resets to Fresh.
+    assert_eq!(step_reader(&mut state, ReaderEvent::Read), None);
+    assert_eq!(state, ReaderState::Streaming { hardware_video: false });
+    assert_eq!(step_reader(&mut state, ReaderEvent::Seek { has_video: true }), Some(SeekAction::RebuildThenSeek));
+    assert_eq!(state, ReaderState::Fresh);
+
+    // Audio-only clips seek in place even while streaming.
+    assert_eq!(step_reader(&mut state, ReaderEvent::Read), None);
+    assert_eq!(step_reader(&mut state, ReaderEvent::Seek { has_video: false }), Some(SeekAction::InPlace));
+
+    // Hardware DXVA video decoders seek in place once confirmed.
+    assert_eq!(step_reader(&mut state, ReaderEvent::HardwareConfirmed), None);
+    assert_eq!(state, ReaderState::Streaming { hardware_video: true });
+    assert_eq!(step_reader(&mut state, ReaderEvent::Seek { has_video: true }), Some(SeekAction::InPlace));
+    assert_eq!(state, ReaderState::Streaming { hardware_video: true });
+}
+
+/// Multiple Media Foundation CPU readers seeking concurrently must never deadlock inside
+/// `IMFSourceReader::ReadSample`. Tracks each worker's phase and last-advance timestamp so a
+/// stall dumps every worker's state and distinguishes deadlock from slow progress under load.
+#[test]
+fn parallel_cpu_readers_seeking_repeatedly_complete_within_timeout() {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Barrier, mpsc};
+    const WORKERS: usize = 6;
+    const STALL_LIMIT: Duration = Duration::from_secs(10);
+    const TOTAL_LIMIT: Duration = Duration::from_secs(30);
+
+    let phase_name = |p: usize| match p {
+        0 => "init",
+        1 => "resolve",
+        2 => "open",
+        3 => "barrier",
+        4 => "seek",
+        5 => "read",
+        6 => "drop",
+        7 => "done",
+        _ => "unknown",
+    };
+
+    let rgbw = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures/rgbw.mp4");
+    let demo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/rune.mp4");
+    let barrier = Arc::new(Barrier::new(WORKERS));
+    let (tx, rx) = mpsc::channel();
+    let started = rune_core::time::now();
+    let phases: Arc<[AtomicUsize; WORKERS]> = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+    let steps: Arc<[AtomicUsize; WORKERS]> = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+    let last_ms: Arc<[AtomicU64; WORKERS]> = Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
+
+    for id in 0..WORKERS {
+        let path = if id % 2 == 0 { rgbw.clone() } else { demo.clone() };
+        let barrier = barrier.clone();
+        let tx = tx.clone();
+        let phases = phases.clone();
+        let steps = steps.clone();
+        let last_ms = last_ms.clone();
+        std::thread::spawn(move || {
+            let mark = |ph: usize, st: usize| {
+                phases[id].store(ph, Ordering::Release);
+                steps[id].store(st, Ordering::Release);
+                last_ms[id].store(started.elapsed().as_millis() as u64, Ordering::Release);
+            };
+            // SAFETY: MTA COM for this worker thread; matched on exit after all COM objects drop.
+            let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+            let result = (|| -> Result<(), String> {
+                mark(1, 0);
+                let lib = mf::library()?;
+                let source = lib.resolve(&mf::Target::from_source(&MediaSource::File(path))?)?;
+                mark(2, 0);
+                let mut opened = mf::open(lib, source, Kind::Video, Decode::Cpu, false)?;
+                let video = opened.video.ok_or("no video track")?;
+                let targets: &[f64] = if id % 2 == 0 {
+                    &[0.125, 0.375, 0.125, 0.625, 0.375, 0.125, 0.875, 0.375]
+                } else {
+                    &[0.5, 0.0, 1.0, 0.25, 0.75, 0.0]
+                };
+                mark(3, 0);
+                barrier.wait();
+                let mut step = 0usize;
+                for _round in 0..3 {
+                    for &at in targets {
+                        step += 1;
+                        mark(4, step);
+                        mf::seek(&mut opened.reader, at)?;
+                        loop {
+                            step += 1;
+                            mark(5, step);
+                            let read = mf::read(&mut opened.reader, video)?;
+                            if read.sample.is_some() || read.flags & MF_SOURCE_READERF_ENDOFSTREAM.0 != 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                mark(6, step);
+                drop(opened);
+                Ok(())
+            })();
+            if com {
+                // SAFETY: matches `CoInitializeEx` above after `opened` dropped.
+                unsafe { CoUninitialize() };
+            }
+            mark(7, steps[id].load(Ordering::Acquire) + 1);
+            // The receiver may have already timed out and dropped.
+            tx.send((id, result)).ok();
+        });
+    }
+    drop(tx);
+
+    let mut completed = 0usize;
+    let dump = |now_ms: u64| -> String {
+        (0..WORKERS)
+            .map(|i| {
+                let ph = phases[i].load(Ordering::Acquire);
+                let st = steps[i].load(Ordering::Acquire);
+                let stuck = now_ms.saturating_sub(last_ms[i].load(Ordering::Acquire));
+                format!("w{i}:{}#{st}({stuck}ms)", phase_name(ph))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    while completed < WORKERS {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok((id, Ok(()))) => {
+                let _ = id;
+                completed += 1;
+            }
+            Ok((id, Err(e))) => panic!("parallel MF seek worker {id} failed: {e}"),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let elapsed = started.elapsed();
+                let now_ms = elapsed.as_millis() as u64;
+                let stalled = (0..WORKERS).any(|i| {
+                    phases[i].load(Ordering::Acquire) != 7
+                        && now_ms.saturating_sub(last_ms[i].load(Ordering::Acquire)) >= STALL_LIMIT.as_millis() as u64
+                });
+                if stalled || elapsed >= TOTAL_LIMIT {
+                    panic!(
+                        "parallel MF seek stalled after {:.1}s ({completed}/{WORKERS} completed): [{}]",
+                        elapsed.as_secs_f64(),
+                        dump(now_ms)
+                    );
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("parallel MF seek worker panicked ({completed}/{WORKERS} completed)");
+            }
+        }
+    }
+}
+
+

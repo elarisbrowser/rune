@@ -8,13 +8,19 @@
 
 use std::rc::Rc;
 
-use rune::{Align, Color, El, Shadow, Side, TextStyle, Transition, col, el, row, text};
+use rune::{Align, Color, El, Shadow, Side, TextStyle, Transition, Tx, col, el, row, text};
 use rune_motion::{Spring, Vec2};
 
-use super::popover::{fit, raised};
+use super::popover::{fit, raised_with};
 use crate::{Acts, ControlSize, IconButton, IconButtonVariant, Kit};
 
-/// Where an overlay sits relative to its trigger (Kobalte/Floating UI placements).
+/// Where an overlay sits relative to its trigger (Kobalte/Floating UI's 12 placements).
+///
+/// ```
+/// use rune_kit::{HoverCard, Placement};
+///
+/// let _card = HoverCard::new("preview").placement(Placement::LeftStart);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
     Top,
@@ -24,8 +30,35 @@ pub enum Placement {
     BottomStart,
     BottomEnd,
     Left,
+    /// To the left of its trigger, top-aligned with the trigger's start edge.
+    ///
+    /// ```
+    /// use rune_kit::{Placement, popover};
+    ///
+    /// let r = popover::anchor_rect([200.0, 100.0, 260.0, 130.0], (80.0, 40.0), Placement::LeftStart, 4.0, (400.0, 300.0));
+    /// assert_eq!(r, [116.0, 100.0, 196.0, 140.0]);
+    /// ```
+    LeftStart,
+    /// To the left of its trigger, bottom-aligned with the trigger's end edge.
+    ///
+    /// ```
+    /// use rune_kit::{Placement, popover};
+    ///
+    /// let r = popover::anchor_rect([200.0, 100.0, 260.0, 130.0], (80.0, 40.0), Placement::LeftEnd, 4.0, (400.0, 300.0));
+    /// assert_eq!(r, [116.0, 90.0, 196.0, 130.0]);
+    /// ```
+    LeftEnd,
     Right,
     RightStart,
+    /// To the right of its trigger, bottom-aligned with the trigger's end edge.
+    ///
+    /// ```
+    /// use rune_kit::{Placement, popover};
+    ///
+    /// let r = popover::anchor_rect([40.0, 100.0, 100.0, 130.0], (80.0, 40.0), Placement::RightEnd, 4.0, (400.0, 300.0));
+    /// assert_eq!(r, [104.0, 90.0, 184.0, 130.0]);
+    /// ```
+    RightEnd,
 }
 
 impl Placement {
@@ -38,8 +71,11 @@ impl Placement {
             Placement::BottomStart => (Side::Bottom, Align::Start),
             Placement::BottomEnd => (Side::Bottom, Align::End),
             Placement::Left => (Side::Left, Align::Center),
+            Placement::LeftStart => (Side::Left, Align::Start),
+            Placement::LeftEnd => (Side::Left, Align::End),
             Placement::Right => (Side::Right, Align::Center),
             Placement::RightStart => (Side::Right, Align::Start),
+            Placement::RightEnd => (Side::Right, Align::End),
         }
     }
 }
@@ -66,7 +102,7 @@ pub(crate) fn anchor_at(k: &Kit, content: El, anchor: &str, side: Side, align: A
         .token_motion(k.motion.overlay)
 }
 
-fn anchor_with(motion: Spring, content: El, anchor: &str, placement: Placement, gap: f32) -> El {
+pub(crate) fn anchor_with(motion: Spring, content: El, anchor: &str, placement: Placement, gap: f32) -> El {
     let (side, align) = placement.split();
     content
         .anchored(anchor, side, align, gap)
@@ -76,7 +112,28 @@ fn anchor_with(motion: Spring, content: El, anchor: &str, placement: Placement, 
 
 /// A transparent full-window press target under an open overlay: pressing outside closes it.
 pub fn scrim<S: 'static>(key: impl Into<String>, close: impl Fn(&mut S) + 'static) -> El {
-    el().key(key).role("none").absolute(0.0, 0.0).w_full().h_full().on_press(close)
+    scrim_tx(key, move |s: &mut S, _| close(s))
+}
+
+/// [`scrim`] whose close callback receives the change's [`Tx`], so an outside press can focus,
+/// scroll, or announce in the same commit.
+///
+/// ```
+/// use rune::Tx;
+/// use rune_kit::scrim_tx;
+///
+/// struct App { open: bool }
+/// let _scrim = scrim_tx("popover-scrim", |s: &mut App, tx: &mut Tx| {
+///     s.open = false;
+///     tx.focus("after", true);
+/// });
+/// ```
+pub fn scrim_tx<S: 'static>(key: impl Into<String>, close: impl Fn(&mut S, &mut Tx) + 'static) -> El {
+    let close = Rc::new(close);
+    let secondary = close.clone();
+    el().key(key).role("none").absolute(0.0, 0.0).w_full().h_full()
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| close(s, tx))
+        .on_secondary_press(move |s: &mut S, _, tx: &mut Tx| secondary(s, tx))
 }
 
 /// Makes an open surface modal: it takes focus, Escape and outside presses dismiss it, and
@@ -103,9 +160,17 @@ pub(crate) fn anchor_trigger(anchor_key: String, trigger: Option<El>) -> El {
 
 /// The outside-press scrim and the modal wrapper for a close request.
 pub(crate) fn dismissal<S: 'static>(key: String, close: impl Fn(&mut S) + 'static) -> (El, Modal) {
+    dismissal_tx(key, move |s: &mut S, _| close(s))
+}
+
+/// [`dismissal`] whose close callback receives the change's [`Tx`].
+pub(crate) fn dismissal_tx<S: 'static>(key: String, close: impl Fn(&mut S, &mut Tx) + 'static) -> (El, Modal) {
     let close = Rc::new(close);
     let outside = close.clone();
-    (scrim(key, move |s: &mut S| outside(s)), Box::new(move |e: El| e.modal(true, move |s: &mut S| close(s))))
+    (
+        scrim_tx(key, move |s: &mut S, tx: &mut Tx| outside(s, tx)),
+        Box::new(move |e: El| e.modal_tx(true, move |s: &mut S, tx: &mut Tx| close(s, tx))),
+    )
 }
 
 /// Mounts a dismissal's scrim into `layer` and hands back its modal wrapper.
@@ -134,7 +199,8 @@ pub(crate) fn push_anchored_modal(
 }
 
 /// Pushes an optional outside-press scrim and a raised surface anchored with [`anchor_at`]
-/// (scale-and-fade entrance).
+/// (scale-and-fade entrance), with optional per-instance `(backdrop_blur, surface_fill)`
+/// overrides for [`super::popover::raised_with`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn push_raised_anchored(
     k: &Kit,
@@ -145,17 +211,19 @@ pub(crate) fn push_raised_anchored(
     side: Side,
     align: Align,
     gutter: f32,
+    backdrop: (Option<f32>, Option<Color>),
 ) {
     if let Some(s) = dismiss {
         layer.push(s);
     }
-    layer.push(anchor_at(k, raised(k, content, k.radius.md), anchor, side, align, gutter));
+    let surface = raised_with(k, content, k.radius.md, backdrop.0, backdrop.1);
+    layer.push(anchor_at(k, surface, anchor, side, align, gutter));
 }
 
 /// `Popover::new("share").trigger(button).title("Share").open(s.open).build(&kit, &mut layer)`.
 ///
-/// Above or below its trigger it is at most as tall as the window leaves it, and its body
-/// shrinks: give a long body a scroll viewport (`.shrink().min_h(0.0)`) to scroll in.
+/// It stays inside the window on both axes when overflowing, and its body shrinks: give a long
+/// body a scroll viewport (`.shrink().min_h(0.0)`) to scroll in.
 pub struct Popover {
     key: String,
     trigger: Option<El>,
@@ -168,6 +236,8 @@ pub struct Popover {
     gutter: f32,
     padding: f32,
     width: Option<f32>,
+    backdrop_blur: Option<f32>,
+    surface_fill: Option<Color>,
     close: Acts,
     dismiss: Option<El>,
 }
@@ -186,6 +256,8 @@ impl Popover {
             gutter: 4.0,
             padding: 12.0,
             width: None,
+            backdrop_blur: None,
+            surface_fill: None,
             close: Acts::default(),
             dismiss: None,
         }
@@ -229,6 +301,19 @@ impl Popover {
         self.gutter = g;
         self
     }
+    /// Blurs what the window draws behind the popover surface ([`El::backdrop_blur`](rune::El::backdrop_blur)),
+    /// overriding [`Kit::metrics`](crate::Kit::metrics)'s `popup_backdrop`. `0.0` turns blur off;
+    /// negative or non-finite values clamp to `0.0`.
+    pub fn backdrop_blur(mut self, sigma: f32) -> Self {
+        self.backdrop_blur = Some(crate::tokens::metrics::non_neg(sigma));
+        self
+    }
+    /// Replaces the popover's surface fill colour (for example a translucent tint over
+    /// [`Self::backdrop_blur`]), overriding the theme fill and `Kit::metrics.popup_backdrop`.
+    pub fn surface_fill(mut self, fill: Color) -> Self {
+        self.surface_fill = Some(fill);
+        self
+    }
     /// Fixes the surface width in points in place of the default 200..320 clamp.
     pub(crate) fn width(mut self, w: f32) -> Self {
         self.width = Some(w);
@@ -238,6 +323,26 @@ impl Popover {
     pub fn on_close<S: 'static>(mut self, f: impl Fn(&mut S) + Clone + 'static) -> Self {
         self.dismiss = Some(scrim(scrim_key(&self.key), f.clone()));
         self.close.press(f);
+        self
+    }
+    /// [`Self::on_close`] whose callback receives the change's [`Tx`], so closing from the
+    /// close button or an outside press can focus, scroll, or announce in the same commit.
+    ///
+    /// ```
+    /// use rune::Tx;
+    /// use rune_kit::Popover;
+    ///
+    /// struct App { open: bool }
+    /// let _popover = Popover::new("share").on_close_tx(|s: &mut App, tx: &mut Tx| {
+    ///     s.open = false;
+    ///     tx.focus("after", true);
+    /// });
+    /// ```
+    pub fn on_close_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        let f = Rc::new(f);
+        let outside = f.clone();
+        self.dismiss = Some(scrim_tx(scrim_key(&self.key), move |s: &mut S, tx: &mut Tx| outside(s, tx)));
+        self.close.press_tx(move |s: &mut S, tx: &mut Tx| f(s, tx));
         self
     }
 
@@ -253,9 +358,10 @@ impl Popover {
         let mut content = col().key(content_key(&self.key)).role("dialog")
             .description(self.description.clone().unwrap_or_default())
             .focus_return(&anchor_key);
+        let pm = k.popover_metrics();
         content = match self.width {
             Some(w) => content.w(w),
-            None => content.min_w(200.0).max_w(320.0),
+            None => content.min_w(pm.min_width).max_w(pm.max_width),
         };
         if let Some(l) = &self.label {
             content = content.label(l.clone());
@@ -264,7 +370,7 @@ impl Popover {
             let close = IconButton::new(k.glyph.close)
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Regular)
-                .label("Close");
+                .label(rune::labels::label(rune::Label::Close));
             let close = self.close.apply(close.build(k).key("close"), true);
             content = content.label(t.clone()).child(
                 row()
@@ -285,7 +391,17 @@ impl Popover {
         }
         content = content.child(col().key("body").padding(self.padding).shrink().min_h(0.0).children(self.body));
         let (side, align) = self.placement.split();
-        push_raised_anchored(k, layer, self.dismiss, content, &anchor_key, side, align, self.gutter);
+        push_raised_anchored(
+            k,
+            layer,
+            self.dismiss,
+            content,
+            &anchor_key,
+            side,
+            align,
+            self.gutter,
+            (self.backdrop_blur, self.surface_fill),
+        );
         trigger
     }
 }
@@ -589,55 +705,32 @@ impl Tooltip {
     }
 }
 
-/// A hover card: rich preview content anchored under its trigger.
-pub struct HoverCard {
-    key: String,
-    trigger: Option<El>,
-    body: Vec<El>,
-    open: bool,
-    placement: Placement,
-}
-
-impl HoverCard {
-    pub fn new(key: impl Into<String>) -> HoverCard {
-        HoverCard { key: key.into(), trigger: None, body: Vec::new(), open: false, placement: Placement::Bottom }
-    }
-    pub fn trigger(mut self, t: El) -> Self {
-        self.trigger = Some(t);
-        self
-    }
-    pub fn child(mut self, c: El) -> Self {
-        self.body.push(c);
-        self
-    }
-    pub fn open(mut self, o: bool) -> Self {
-        self.open = o;
-        self
-    }
-    pub fn placement(mut self, p: Placement) -> Self {
-        self.placement = p;
-        self
-    }
-    /// Open on hover: the trigger reports entering (the app closes it on leaving or elsewhere).
-    pub fn build(self, k: &Kit, layer: &mut Vec<El>) -> El {
-        let anchor_key = trigger_key(&self.key);
-        let trigger = anchor_trigger(anchor_key.clone(), self.trigger).w_full();
-        if !self.open {
-            return trigger;
-        }
-        let content = col()
-            .key(format!("{}-card", self.key))
-            .min_w(200.0)
-            .max_w(320.0)
-            .child(col().padding(4.0).children(self.body));
-        layer.push(anchor_with(k.motion.overlay, raised(k, content, k.radius.lg), &anchor_key, self.placement, 4.0));
-        trigger
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_twelve_placements_split_to_side_and_align() {
+        let cases = [
+            (Placement::Top, (Side::Top, Align::Center), Vec2::new(0.5, 1.0)),
+            (Placement::TopStart, (Side::Top, Align::Start), Vec2::new(0.0, 1.0)),
+            (Placement::TopEnd, (Side::Top, Align::End), Vec2::new(1.0, 1.0)),
+            (Placement::Bottom, (Side::Bottom, Align::Center), Vec2::new(0.5, 0.0)),
+            (Placement::BottomStart, (Side::Bottom, Align::Start), Vec2::new(0.0, 0.0)),
+            (Placement::BottomEnd, (Side::Bottom, Align::End), Vec2::new(1.0, 0.0)),
+            (Placement::Left, (Side::Left, Align::Center), Vec2::new(1.0, 0.5)),
+            (Placement::LeftStart, (Side::Left, Align::Start), Vec2::new(1.0, 0.0)),
+            (Placement::LeftEnd, (Side::Left, Align::End), Vec2::new(1.0, 1.0)),
+            (Placement::Right, (Side::Right, Align::Center), Vec2::new(0.0, 0.5)),
+            (Placement::RightStart, (Side::Right, Align::Start), Vec2::new(0.0, 0.0)),
+            (Placement::RightEnd, (Side::Right, Align::End), Vec2::new(0.0, 1.0)),
+        ];
+        for (placement, expected_split, expected_origin) in cases {
+            let (side, align) = placement.split();
+            assert_eq!((side, align), expected_split, "{placement:?}");
+            assert_eq!(anchor_origin(side, align), expected_origin, "{placement:?}");
+        }
+    }
 
     #[test]
     fn overlay_key_helpers_and_layer_order_stay_canonical() {
@@ -648,12 +741,22 @@ mod tests {
         let k = Kit::neutral(true);
         let mut layer = Vec::new();
         let s = scrim(scrim_key("p"), |_: &mut ()| {});
-        push_raised_anchored(&k, &mut layer, Some(s), col().key(content_key("p")), "p-trigger", Side::Bottom, Align::Start, 4.0);
+        push_raised_anchored(&k, &mut layer, Some(s), col().key(content_key("p")), "p-trigger", Side::Bottom, Align::Start, 4.0, (None, None));
         assert_eq!(layer.len(), 2, "scrim mounts before anchored surface");
+
+        let mut tx_layer = Vec::new();
+        let s_tx = scrim_tx(scrim_key("ptx"), |_: &mut (), _: &mut Tx| {});
+        push_raised_anchored(&k, &mut tx_layer, Some(s_tx), col().key(content_key("ptx")), "ptx-trigger", Side::Bottom, Align::Start, 4.0, (None, None));
+        assert_eq!(tx_layer.len(), 2, "scrim_tx mounts before anchored surface");
 
         let mut modal_layer = Vec::new();
         let d = dismissal(scrim_key("m"), |_: &mut ()| {});
         push_anchored_modal(&k, &mut modal_layer, Some(d), col().key("m-menu"), "m-trigger", Placement::BottomStart, 6.0);
         assert_eq!(modal_layer.len(), 2, "modal scrim mounts before anchored modal surface");
+
+        let mut modal_tx_layer = Vec::new();
+        let d_tx = dismissal_tx(scrim_key("mtx"), |_: &mut (), _: &mut Tx| {});
+        push_anchored_modal(&k, &mut modal_tx_layer, Some(d_tx), col().key("mtx-menu"), "mtx-trigger", Placement::LeftStart, 6.0);
+        assert_eq!(modal_tx_layer.len(), 2, "modal dismissal_tx scrim mounts before anchored modal surface");
     }
 }

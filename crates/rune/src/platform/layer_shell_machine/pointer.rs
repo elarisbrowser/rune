@@ -12,6 +12,22 @@ pub(crate) const WHEEL_LINE_POINTS: f32 = 120.0;
 /// (matches `vendor/winit/src/platform_impl/linux/wayland/seat/pointer/mod.rs`).
 pub(crate) const FINGER_POINTS_PER_AXIS_UNIT: f64 = 120.0 / 10.0;
 
+/// Rescales a non-precise layer-shell [`WheelInput`] (`axis_value120` / `axis_discrete`) from
+/// [`WHEEL_LINE_POINTS`] to `wheel_line`, leaving touchpad / continuous (`precise == true`)
+/// deltas untouched.
+#[cfg_attr(not(any(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")), test)), allow(dead_code))]
+pub(crate) fn apply_wheel_line(mut wheel: WheelInput, wheel_line: Option<f32>) -> WheelInput {
+    if !wheel.precise && let Some(line) = wheel_line {
+        if wheel.dx != 0.0 {
+            wheel.dx = (wheel.dx / WHEEL_LINE_POINTS) * line;
+        }
+        if wheel.dy != 0.0 {
+            wheel.dy = (wheel.dy / WHEEL_LINE_POINTS) * line;
+        }
+    }
+    wheel
+}
+
 /// Maps a Linux `input-event-codes.h` pointer button code to Rune's [`crate::PointerButton`],
 /// matching winit's `wayland_button_to_winit` and `window::pointer_button`.
 pub(crate) fn button_from_linux(code: u32) -> crate::PointerButton {
@@ -138,10 +154,11 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
 
     // Negate Wayland signs: positive Wayland axis moves the viewport down/right, while Rune
     // (matching winit) uses positive deltas to move content down/right.
-    let (raw_dx, raw_dy, precise, notch) = if has_value120 {
+    let (raw_dx, raw_dy, raw_ticks, precise, notch) = if has_value120 {
         (
             -(h.value120 as f32) * (WHEEL_LINE_POINTS / 120.0),
             -(v.value120 as f32) * (WHEEL_LINE_POINTS / 120.0),
+            Some(-(v.value120 as f32) / 120.0),
             false,
             h.value120 % 120 == 0 && v.value120 % 120 == 0,
         )
@@ -149,6 +166,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         (
             -(h.discrete as f32) * WHEEL_LINE_POINTS,
             -(v.discrete as f32) * WHEEL_LINE_POINTS,
+            Some(-(v.discrete as f32)),
             false,
             true,
         )
@@ -157,7 +175,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             Some(AxisSource::Finger | AxisSource::Continuous) => FINGER_POINTS_PER_AXIS_UNIT,
             _ => 1.0,
         };
-        ((-h.absolute * gain) as f32, (-v.absolute * gain) as f32, true, false)
+        ((-h.absolute * gain) as f32, (-v.absolute * gain) as f32, None, true, false)
     };
 
     let moved = raw_dx != 0.0 || raw_dy != 0.0;
@@ -187,15 +205,18 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
     };
 
     let clean = |v: f32| if v == 0.0 { 0.0 } else { v };
-    let (dx, dy) = if mods.shift && raw_dx == 0.0 {
+    let shift_turn = mods.shift && !mods.ctrl && raw_dx == 0.0;
+    let (dx, dy) = if shift_turn {
         (clean(raw_dy), 0.0)
     } else {
         (clean(raw_dx), clean(raw_dy))
     };
+    let ticks = if shift_turn { None } else { raw_ticks.map(clean) };
 
     Effects::one(Effect::Wheel(WheelInput {
         dx,
         dy,
+        ticks,
         mods,
         phase,
         precise,

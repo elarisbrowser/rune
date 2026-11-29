@@ -203,8 +203,26 @@ impl El {
     pub fn shape(mut self, shape: Shape) -> Self {
         let sh = (!shape.is_empty()).then(|| Rc::new(shape));
         if sh.is_some() || !self.vis.cold.is_empty() {
-            self.vis.cold_mut().shape = sh;
+            let cold = self.vis.cold_mut();
+            cold.shape = sh;
+            cold.shape_builder = None;
         }
+        self
+    }
+    /// Paints a [`Shape`] built from the element's laid-out size `[width, height]` (in points)
+    /// and the window's device `scale` on the frame the element is painted, over the fill and
+    /// under any text. It does not affect layout or hit testing.
+    ///
+    /// Unlike [`Shape::view_box`], this lets you anchor geometry to the box's right or bottom
+    /// edge or adapt stroke widths and element counts to the laid-out size without stretching,
+    /// and without a one-frame layout-callback delay (including inside [`El::virtual_rows`]).
+    /// Combine with [`Shape::rect`], [`Shape::rounded_rect`], or [`Shape::rounded_rect_corners`]
+    /// so axis-aligned bars and boxes snap to device pixels in window space like box elements
+    /// while preserving scroll-shifted paint reuse.
+    pub fn shape_with(mut self, build: impl Fn([f32; 2], f32) -> Shape + 'static) -> Self {
+        let cold = self.vis.cold_mut();
+        cold.shape = None;
+        cold.shape_builder = Some(Rc::new(crate::el::visual::ShapeBuilder::new(build)));
         self
     }
     /// Shows `pixels`, scaled into the element's rect and clipped to its corner radius. The image
@@ -216,6 +234,8 @@ impl El {
         let cold = self.vis.cold_mut();
         cold.pixels = Some(pixels.clone());
         cold.pixels_fit = None;
+        cold.pixels_wrap = None;
+        cold.web_image = None;
         self
     }
     /// Shows `pixels` at its own aspect ratio, centred: `Fit` letterboxes the whole image inside
@@ -224,6 +244,103 @@ impl El {
         let cold = self.vis.cold_mut();
         cold.pixels = Some(pixels.clone());
         cold.pixels_fit = Some(fit);
+        cold.pixels_wrap = None;
+        cold.web_image = None;
+        self
+    }
+    /// Places `pixels` at `rect` (`[x, y, w, h]` in points from the element's top-left, allowed
+    /// to reach outside the element) and fills the rest of the element by `wrap`:
+    /// [`PixelsWrap::Repeat`](crate::PixelsWrap::Repeat) tiles copies side by side,
+    /// [`PixelsWrap::Mirror`](crate::PixelsWrap::Mirror) reflects alternating tiles across each
+    /// edge, and [`PixelsWrap::Extend`](crate::PixelsWrap::Extend) extends the outermost edge
+    /// texels to the element's bounds.
+    ///
+    /// Matches Skia `SkTileMode::{kRepeat, kMirror, kClamp}` and wgpu
+    /// `AddressMode::{Repeat, MirrorRepeat, ClampToEdge}`. Clipped to the element's corner
+    /// radius and combines with [`Self::pixels_tint`] and [`Self::image_filter`]. Unlike
+    /// [`Self::pixels`], a wrapped image does not supply an intrinsic aspect ratio during layout.
+    /// A zero, negative, or non-finite width or height in `rect` draws nothing.
+    ///
+    /// ```
+    /// use rune::{Pixels, PixelsWrap, el};
+    ///
+    /// let photo = Pixels::new();
+    /// let backdrop = el()
+    ///     .size(320.0, 180.0)
+    ///     .pixels_wrap(&photo, [80.0, 10.0, 160.0, 160.0], PixelsWrap::Mirror);
+    /// # let _ = backdrop;
+    /// ```
+    pub fn pixels_wrap(
+        mut self,
+        pixels: &crate::pixels::Pixels,
+        rect: [f32; 4],
+        wrap: crate::PixelsWrap,
+    ) -> Self {
+        let cold = self.vis.cold_mut();
+        cold.pixels = Some(pixels.clone());
+        cold.pixels_fit = None;
+        cold.pixels_wrap = Some((rect, wrap));
+        cold.web_image = None;
+        self
+    }
+    /// Repeats `pixels` across the element from its top-left at `tile` (`[w, h]` points per
+    /// copy), clipping edge tiles to the element's bounds and corner radius.
+    ///
+    /// Equivalent to `self.pixels_wrap(pixels, [0.0, 0.0, tile[0], tile[1]], PixelsWrap::Repeat)`.
+    /// Matches CSS `background-repeat: repeat; background-size: <w> <h>; background-position: 0 0`.
+    /// Combines with [`Self::pixels_tint`] and [`Self::image_filter`], and does not supply an
+    /// intrinsic aspect ratio during layout.
+    ///
+    /// ```
+    /// use rune::{Pixels, el};
+    ///
+    /// let motif = Pixels::new();
+    /// let panel = el().size(240.0, 120.0).pixels_tile(&motif, [44.0, 92.0]);
+    /// # let _ = panel;
+    /// ```
+    pub fn pixels_tile(self, pixels: &crate::pixels::Pixels, tile: [f32; 2]) -> Self {
+        self.pixels_wrap(pixels, [0.0, 0.0, tile[0], tile[1]], crate::PixelsWrap::Repeat)
+    }
+    /// Draws this element's [`Self::pixels`] / [`Self::pixels_fit`] / [`Self::pixels_wrap`] /
+    /// [`Self::pixels_tile`] image as an alpha mask tinted in `color`, ignoring the image's own
+    /// RGB channels and multiplying `color.a` with the image's alpha (and the element's opacity
+    /// and corner-radius coverage).
+    ///
+    /// Matches CSS `mask-image` + `background-color`, SwiftUI `.renderingMode(.template)`,
+    /// AppKit `NSImage.isTemplate`, GTK symbolic icons, and [`Self::icon_one_color`] for icons
+    /// or sprite overlays loaded at run time. `Color::TRANSPARENT` draws nothing.
+    ///
+    /// ```
+    /// use rune::{Color, Pixels, SurfaceFit, el};
+    ///
+    /// let icon = Pixels::new();
+    /// let tinted = el()
+    ///     .size(24.0, 24.0)
+    ///     .pixels_fit(&icon, SurfaceFit::Fit)
+    ///     .pixels_tint(Color::WHITE.alpha(0.6));
+    /// # let _ = tinted;
+    /// ```
+    pub fn pixels_tint(mut self, color: Color) -> Self {
+        self.vis.cold_mut().pixels_tint = Some(color);
+        self
+    }
+    /// Chooses how this element's [`Self::pixels`] / [`Self::pixels_fit`] / [`Self::pixels_wrap`] /
+    /// [`Self::pixels_tile`] image is sampled when scaled: [`ImageFilter::Linear`](crate::ImageFilter::Linear) (default, bilinear with
+    /// prefiltered mips) or [`ImageFilter::Nearest`](crate::ImageFilter::Nearest)
+    /// (nearest-neighbour from mip level 0, matching CSS `image-rendering: pixelated` and
+    /// `wgpu::FilterMode::Nearest`).
+    ///
+    /// ```
+    /// use rune::{ImageFilter, Pixels, el};
+    ///
+    /// let sprite = Pixels::new();
+    /// let crisp = el().size(64.0, 64.0).pixels(&sprite).image_filter(ImageFilter::Nearest);
+    /// # let _ = crisp;
+    /// ```
+    pub fn image_filter(mut self, filter: crate::ImageFilter) -> Self {
+        if filter != crate::ImageFilter::Linear || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().image_filter = filter;
+        }
         self
     }
     /// A ring `offset` points outside the border box (CSS `outline` + `outline-offset`). Width
@@ -279,7 +396,9 @@ impl El {
     /// show through each other. Static, as [`Self::dim`] is: a change lands at once, and
     /// animation and hit-test opacity still belong to `opacity` / `live_opacity`. Only an
     /// element below 1 whose paint overlaps (children, or more than one paint of its own) draws
-    /// offscreen; anything else just takes the alpha. Repeated calls multiply.
+    /// offscreen; anything else just takes the alpha. Repeated calls multiply. Inspection tools
+    /// read the composed product via [`ElementInfo::layer_opacity`](crate::ElementInfo::layer_opacity)
+    /// (and `layerOpacity` in `--tree` JSON).
     pub fn layer_opacity(mut self, alpha: f32) -> Self {
         let alpha = alpha.clamp(0.0, 1.0);
         if alpha < 1.0 || !self.vis.cold.is_empty() {
@@ -343,8 +462,53 @@ impl El {
         self.vis.set_press(c);
         self
     }
+    /// Replacement fill colour while hovered, like CSS `:hover { background-color }`.
+    /// `Color::TRANSPARENT` is a real override; active fill gradients fade out as it applies.
+    /// ```
+    /// use rune::{Color, el};
+    /// let b = el().fill(Color::TRANSPARENT).hover_fill(Color::WHITE.alpha(0.12));
+    /// # let _ = b;
+    /// ```
+    pub fn hover_fill(mut self, c: Color) -> Self {
+        self.vis.cold_mut().hover_fill = Some(c);
+        self
+    }
+    /// Replacement fill colour while pressed, like CSS `:active { background-color }`.
+    /// Overrides [`Self::hover_fill`] while held; `Color::TRANSPARENT` is a real override.
+    /// ```
+    /// use rune::{Color, el};
+    /// let b = el().fill(Color::BLACK).press_fill(Color::WHITE.alpha(0.2));
+    /// # let _ = b;
+    /// ```
+    pub fn press_fill(mut self, c: Color) -> Self {
+        self.vis.cold_mut().press_fill = Some(c);
+        self
+    }
+    /// Replacement border colour while hovered, like CSS `:hover { border-color }`.
+    /// Applies when the element has a non-zero border width; `Color::TRANSPARENT` hides it.
+    /// ```
+    /// use rune::{Color, el};
+    /// let b = el().border(1.0, Color::BLACK).hover_border(Color::WHITE);
+    /// # let _ = b;
+    /// ```
+    pub fn hover_border(mut self, c: Color) -> Self {
+        self.vis.cold_mut().hover_border = Some(c);
+        self
+    }
+    /// Replacement border colour while pressed, like CSS `:active { border-color }`.
+    /// Overrides [`Self::hover_border`] while held; `Color::TRANSPARENT` hides it.
+    /// ```
+    /// use rune::{Color, el};
+    /// let b = el().border(1.0, Color::BLACK).press_border(Color::WHITE);
+    /// # let _ = b;
+    /// ```
+    pub fn press_border(mut self, c: Color) -> Self {
+        self.vis.cold_mut().press_border = Some(c);
+        self
+    }
     /// Shrink to `scale` about the centre while a press on this element is held, as iOS tiles
-    /// and buttons do (0.96 to 0.97), springing back on release or when the pointer leaves.
+    /// and buttons do (0.96 to 0.97), springing back on release or when the pointer leaves
+    /// (override the down/up curves with [`Self::press_motion`]).
     /// Put it on the element with `on_press`. Layout and hit testing keep the resting size, and
     /// Reduce Motion turns it off. `1.0` (or anything not positive) removes it.
     pub fn press_scale(mut self, scale: f32) -> Self {
@@ -361,10 +525,36 @@ impl El {
         self.handlers.press_scale_of = Some(key.to_owned());
         self
     }
-    /// Draw this element and everything in it `k` times its size about its centre, like
-    /// SwiftUI's `scaleEffect`: fills, borders, text, icons and images all scale, and text
-    /// rasterizes at the scaled size once it rests. Layout keeps the unscaled size, so siblings
-    /// don't move; hit testing follows the scaled rect. A change springs on the element's layout
+    /// Translate this element and its subtree by `(x, y)` points while a press on it is held
+    /// (like a tactile button or keycap sinking into its lip, matching CSS
+    /// `:active { transform: translate(x, y) }`), springing back to `(0.0, 0.0)` on release or when
+    /// the pointer leaves (override the down/up curves with [`Self::press_motion`]).
+    ///
+    /// Put it on the element with `on_press`. Layout and hit testing keep the resting rect, and
+    /// Reduce Motion turns it off. `(0.0, 0.0)` or non-finite inputs remove it.
+    ///
+    /// ```
+    /// use rune::el;
+    ///
+    /// let keycap = el().size(80.0, 32.0).press_offset(0.0, 1.5);
+    /// # let _ = keycap;
+    /// ```
+    pub fn press_offset(mut self, x: f32, y: f32) -> Self {
+        let off = (x.is_finite() && y.is_finite() && (x != 0.0 || y != 0.0)).then_some([x, y]);
+        if off.is_some() || !self.handlers.is_empty() {
+            self.handlers.press_offset = off;
+        }
+        self
+    }
+    /// Draw this element and everything in it `k` times its size about its
+    /// [`origin`](Self::origin) (default centre `(0.5, 0.5)`), like SwiftUI's `scaleEffect`:
+    /// fills, borders, text, icons and images all scale, and text rasterizes at the scaled size
+    /// once it rests. Layout keeps the unscaled size, so siblings don't move; hit testing follows
+    /// the drawn rect in paint order. Scaling does not clip to the parent: put
+    /// [`Self::clip_soft`] (e.g. `.clip_soft(0.0)`) or [`Self::clip_rounded`] on an unscaled
+    /// parent viewport wrapping this element—not on the scaled element itself, whose own clip
+    /// scales with its drawn rect—or the scaled subtree will paint over siblings and take their
+    /// presses. A change springs on the element's layout
     /// spring (or [`Self::scale_motion`]); under Reduce Motion, and in an instant transaction, it
     /// lands at once. Multiplies with transitions, `live_scale` and `press_scale`. Anything not
     /// finite or below zero is `1.0`.
@@ -400,7 +590,7 @@ impl El {
     /// The point this element scales and rotates about, in units of its own size: `(0.5, 0.5)`
     /// (the default) is its centre, `(0.5, 1.0)` the middle of its bottom edge, which stays put
     /// while a keycap sinks. Like SwiftUI's `anchor:`. [`Self::scale`], [`Self::rotate`],
-    /// `live_scale`, `press_scale` and a transition's scale all pivot here once it's set;
+    /// `live_scale`, `live_rotation`, `press_scale` and a transition's scale all pivot here once it's set;
     /// [`Self::offset`] ignores it. Values outside 0..1 pivot outside the element; anything not
     /// finite is the centre.
     pub fn origin(mut self, x: f32, y: f32) -> Self {
@@ -481,9 +671,43 @@ impl El {
     /// radii cut an anti-aliased edge. Room for a badge over an avatar's corner:
     /// `.cutout_circle([16.0, 0.0], 4.0, 5.0)` under a 6 point dot at the corner. The subtree
     /// draws in an isolated layer, whose composite cuts the hole; hit testing ignores it.
+    /// Replaces any circular cutouts already on this element; use [`Self::cutout_circles`] to
+    /// punch several holes.
     pub fn cutout_circle(mut self, center: [f32; 2], inner: f32, outer: f32) -> Self {
         let inner = inner.max(0.0);
-        self.vis.cold_mut().cutout = Some([center[0], center[1], inner, outer.max(inner)]);
+        let cutouts = &mut self.vis.cold_mut().cutouts;
+        cutouts.clear();
+        cutouts.push([center[0], center[1], inner, outer.max(inner)]);
+        self
+    }
+    /// Punch several round holes through this element and everything it and its descendants draw,
+    /// intersecting their alpha masks as CSS `mask-image` layers with `mask-composite: intersect`
+    /// do. Each `(center, inner, outer)` tuple follows [`Self::cutout_circle`]; non-finite
+    /// entries are skipped. Calling this more than once appends to earlier cutouts on this
+    /// element (including one set by [`Self::cutout_circle`]); each additional hole adds one
+    /// nested isolated layer pass. Hit testing ignores cutouts.
+    ///
+    /// ```no_run
+    /// # use rune::{Color, el};
+    /// let ticket = el().size(200.0, 80.0).fill(Color::WHITE).cutout_circles([
+    ///     ([0.0, 40.0], 7.0, 8.0),
+    ///     ([200.0, 40.0], 7.0, 8.0),
+    /// ]);
+    /// ```
+    pub fn cutout_circles(mut self, circles: impl IntoIterator<Item = ([f32; 2], f32, f32)>) -> Self {
+        let mut iter = circles
+            .into_iter()
+            .filter(|&(c, inner, outer)| {
+                c[0].is_finite() && c[1].is_finite() && inner.is_finite() && outer.is_finite()
+            })
+            .peekable();
+        if iter.peek().is_some() {
+            let cutouts = &mut self.vis.cold_mut().cutouts;
+            for (center, inner, outer) in iter {
+                let inner = inner.max(0.0);
+                cutouts.push([center[0], center[1], inner, outer.max(inner)]);
+            }
+        }
         self
     }
     /// Soft clip with a fade width per side (left, top, right, bottom).
@@ -498,7 +722,7 @@ impl El {
         self.set_clip([left, top, right, bottom].map(|w| -w.clamp(0.0, 65504.0)));
         self
     }
-    /// Track hover for descendants' `group_*` styles (see [`Visual::hover_group`]). Keyboard
+    /// Track hover for descendants' `group_*` styles (see `Visual::hover_group`). Keyboard
     /// focus on the group or inside it lights it too, as CSS `:is(:hover, :has(:focus-visible))`
     /// does, so controls it reveals show when Tab reaches them.
     pub fn hover_group(mut self) -> Self {
@@ -518,11 +742,76 @@ impl El {
     pub fn hover_group_focus(self) -> Self {
         self.hover_group()
     }
+    /// [`Self::hover_group`] that only the pointer lights: keyboard focus on it or inside it
+    /// doesn't, as CSS `:hover` alone. What the group reveals still shows for focus of its own
+    /// ([`Self::group_opacity`] on a focused control), and [`Self::group_focus_within`] names
+    /// one more element whose focus shows it: a row whose chevron shows while its toggle has
+    /// focus and whose menu button shows while it has focus itself, each without the other.
+    pub fn hover_group_pointer(mut self) -> Self {
+        self.vis_flags.set(VisualFlags::HOVER_GROUP, true);
+        self.vis.cold_mut().hover_pointer_only = true;
+        self
+    }
     /// Curves for this element's hover track: `enter` when the pointer arrives, `exit` when it
     /// leaves (e.g. a delayed reveal).
     pub fn hover_motion(mut self, enter: impl Into<Anim>, exit: impl Into<Anim>) -> Self {
-        self.vis.cold_mut().hover_motion = Some(Rc::new((enter.into(), exit.into())));
+        let c = self.vis.cold_mut();
+        c.hover_motion = Some(Rc::new((enter.into(), exit.into())));
+        c.hover_motion_default = false;
         self
+    }
+    /// [`Self::hover_motion`] with curves a theme or token chose rather than this element: an
+    /// explicit [`Self::hover_motion`] on this element (before or after) or an enclosing
+    /// [`Self::hover_motion_within`] overrides it.
+    pub fn token_hover_motion(mut self, enter: impl Into<Anim>, exit: impl Into<Anim>) -> Self {
+        if self.vis.hover_motion.is_none() || self.vis.hover_motion_default {
+            let c = self.vis.cold_mut();
+            c.hover_motion = Some(Rc::new((enter.into(), exit.into())));
+            c.hover_motion_default = true;
+        }
+        self
+    }
+    /// The pair set by [`Self::hover_motion`] or [`Self::token_hover_motion`].
+    pub fn hover_motion_curves(&self) -> Option<(Anim, Anim)> {
+        self.vis.hover_motion.as_deref().copied()
+    }
+    /// Curves for this element's press tracks ([`Self::press`], [`Self::press_fill`],
+    /// [`Self::press_border`], [`Self::press_color`], [`Self::press_scale`] and
+    /// [`Self::press_offset`]): `down` while a press is held and `up` on release or leave.
+    ///
+    /// When unset, press highlights and colour use `tok::motion::INSTANT` down / `SNAPPY` up,
+    /// and `press_scale` / `press_offset` use `INSTANT` down / `POP` up. Under Reduce Motion,
+    /// `press_scale` and `press_offset` stay off and press highlight curves reduce as opacity
+    /// tracks do ([`Anim::INSTANT`] stays
+    /// instant).
+    ///
+    /// ```
+    /// use rune::{Color, Curve, Easing, el};
+    ///
+    /// let btn = el()
+    ///     .press(Color::WHITE.alpha(0.12))
+    ///     .press_scale(0.97)
+    ///     .press_motion(
+    ///         Curve::tween(0.12, Easing::EASE_OUT),
+    ///         Curve::tween(0.16, Easing::EASE_OUT),
+    ///     );
+    /// # let _ = btn;
+    /// ```
+    pub fn press_motion(mut self, down: impl Into<Anim>, up: impl Into<Anim>) -> Self {
+        self.vis.cold_mut().press_motion = Some(Rc::new((down.into(), up.into())));
+        self
+    }
+    /// [`Self::press_motion`] with curves a theme or token chose rather than this element: an
+    /// explicit [`Self::press_motion`] on this element (before or after) overrides it.
+    pub fn token_press_motion(mut self, down: impl Into<Anim>, up: impl Into<Anim>) -> Self {
+        if self.vis.press_motion.is_none() {
+            self.vis.cold_mut().press_motion = Some(Rc::new((down.into(), up.into())));
+        }
+        self
+    }
+    /// The pair set by [`Self::press_motion`] or [`Self::token_press_motion`].
+    pub fn press_motion_curves(&self) -> Option<(Anim, Anim)> {
+        self.vis.press_motion.as_deref().copied()
     }
     /// Default hover curves for this element and everything below it: any hover track (an
     /// element with [`Self::hover`] or [`Self::hover_group`]) without its own
@@ -548,6 +837,34 @@ impl El {
     /// Text or icon colour while the nearest ancestor group is hovered.
     pub fn group_color(mut self, c: Color) -> Self {
         self.vis.cold_mut().group_color = Some(c);
+        self
+    }
+    /// This element's [`Self::group_opacity`] and [`Self::group_color`] also show while
+    /// keyboard focus is on or inside its ancestor keyed `key` (as given to [`Self::key`]), as
+    /// CSS `group-focus-visible/<name>` does: a glyph inside a button that shows while the
+    /// button has focus, whatever lights the hover group around them. The nearest ancestor
+    /// with that key is the one; without one this does nothing.
+    pub fn group_focus_within(mut self, key: impl Into<Rc<str>>) -> Self {
+        self.vis.cold_mut().group_focus = Some(key.into());
+        self
+    }
+    /// Curves of this element's own for its [`Self::group_opacity`] and [`Self::group_color`]:
+    /// `enter` when its hover group lights or keyboard focus shows it, `exit` when neither
+    /// does any more. Without it the element follows its group's hover track, so everything
+    /// the group reveals moves on the group's curves ([`Self::hover_motion`]); with it, one
+    /// member can fade (a CSS `transition` on that element) beside others that cut.
+    ///
+    /// ```
+    /// use rune::{Anim, Curve, Easing, el};
+    ///
+    /// let fade = Curve::tween(0.15, Easing::EASE_IN_OUT);
+    /// let row = el().hover_group().hover_motion(Anim::INSTANT, Anim::INSTANT)
+    ///     .child(el().group_opacity(0.0, 1.0).group_motion(fade, fade))
+    ///     .child(el().group_opacity(0.0, 1.0));
+    /// # let _ = row;
+    /// ```
+    pub fn group_motion(mut self, enter: impl Into<Anim>, exit: impl Into<Anim>) -> Self {
+        self.vis.cold_mut().group_motion = Some(Rc::new((enter.into(), exit.into())));
         self
     }
     /// While a press on this element is held, the text and icons in it (its own included) draw

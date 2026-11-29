@@ -575,7 +575,7 @@ fn hiding_a_key_overlay_releases_the_modifiers_it_held() {
     let press = |overlay: &mut Overlay<_>, key| {
         overlay.presence = Presence::Shown { occluded: false };
         overlay.rt.window_focus(true);
-        overlay.rt.physical_with_fallback(PhysicalInput::Key { key, mods: Mods::default(), pressed: true, repeat: false }, None);
+        overlay.rt.physical_with_fallback(PhysicalInput::Key { key, mods: Mods::default(), pressed: true, repeat: false, text: None, consumed_mods: Default::default() }, None);
         overlay.advance();
     };
     press(&mut overlay, Code::AltRight);
@@ -815,7 +815,7 @@ fn overlay_idle_after_stays_awake_when_stale_or_live_pending() {
 
 #[test]
 fn overlay_render_registers_frame_wake_on_renderer() {
-    let Ok(gpu) = crate::render::Gpu::try_new(crate::render::Gpu::instance(), None) else { return };
+    let Some(gpu) = crate::render::Gpu::test_headless_or_noop() else { return };
     let mut overlay = width_overlay("frame-wake");
     overlay.rt.frame(0.0);
     let renderer = crate::render::Renderer::new(&gpu.device, crate::render::OFFSCREEN_FORMAT);
@@ -875,8 +875,8 @@ fn clipboard_receive_marks_shown_overlay_dirty_without_advancing_and_advances_fr
         State::default(),
         &app_spec,
     );
-    let Overlay { mut core, rt, compositor, setup, shared } = overlay;
-    let mut app = app::TypedOverlayApp { rt, compositor, setup, shared };
+    let Overlay { mut core, rt, compositor, setup, on_availability, shared, after_hidden_slot } = overlay;
+    let mut app = app::TypedOverlayApp { rt, compositor, setup, on_availability, shared, after_hidden_slot };
     let clipboard = crate::clipboard::memory();
     app.rt.use_clipboard(&clipboard);
     app.rt.wall_start = None;
@@ -902,7 +902,7 @@ fn clipboard_receive_marks_shown_overlay_dirty_without_advancing_and_advances_fr
     assert!(app.rt.state.pasted.is_empty(), "paste handler must run in the drawn frame, not sync");
     app.rt.frame(0.0);
     assert!(!app.rt.has_pending_input());
-    assert_eq!(app.rt.state.polls, polls_before + 1, "drawn frame steps poll once");
+    assert_eq!(app.rt.state.polls, polls_before + 2, "drawn frame runs initial poll + post-paste follow-up poll");
     assert_eq!(app.rt.state.pasted, ["shown"]);
 
     // Fading out (still drawing, non-frameless): also leaves stepping to draw.
@@ -933,7 +933,7 @@ fn clipboard_receive_marks_shown_overlay_dirty_without_advancing_and_advances_fr
     core.clipboard_due(&mut app);
     assert!(core.dirty);
     assert!(!app.rt.has_pending_input(), "hidden overlay must drain the clipboard reply immediately");
-    assert_eq!(app.rt.state.polls, polls_before + 1, "hidden overlay advances once");
+    assert_eq!(app.rt.state.polls, polls_before + 2, "hidden overlay runs initial poll + post-paste follow-up poll");
     assert_eq!(app.rt.state.pasted, ["shown", "fading", "hidden"]);
 
     // Shown but occluded (frameless): advances immediately since no frame will draw while covered.
@@ -946,7 +946,7 @@ fn clipboard_receive_marks_shown_overlay_dirty_without_advancing_and_advances_fr
     core.clipboard_due(&mut app);
     assert!(core.dirty);
     assert!(!app.rt.has_pending_input(), "occluded overlay must drain the clipboard reply immediately");
-    assert_eq!(app.rt.state.polls, polls_before + 1, "occluded overlay advances once");
+    assert_eq!(app.rt.state.polls, polls_before + 2, "occluded overlay runs initial poll + post-paste follow-up poll");
     assert_eq!(app.rt.state.pasted, ["shown", "fading", "hidden", "occluded"]);
 }
 

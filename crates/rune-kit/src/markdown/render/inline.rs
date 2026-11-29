@@ -9,8 +9,20 @@ use super::{Renderer, hash_of};
 #[cfg(feature = "math")]
 const INLINE_MATH_SIZE: f32 = 1.1 / 1.21;
 
+fn rest_pad_sizes() {
+    PAD_SIZES.try_with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut() {
+            c.clear();
+            if c.capacity() > 32 { c.shrink_to(0); }
+        }
+    }).ok();
+}
+
 thread_local! {
-    static PAD_SIZES: RefCell<std::collections::HashMap<u64, f32>> = RefCell::new(std::collections::HashMap::new());
+    static PAD_SIZES: RefCell<std::collections::HashMap<u64, f32>> = {
+        rune::register_thread_rest_hook(rest_pad_sizes);
+        RefCell::new(std::collections::HashMap::new())
+    };
 }
 
 /// The size that sets inline code's padding spaces (`PAD`, in the text's own `font`) to `pad`
@@ -25,7 +37,12 @@ fn pad_size(font: TextStyle, pad: f32) -> f32 {
     let wide = |size: f32| (rune::text::measure(&probe, &[], TextStyle { size, ..font }, None).0 / 64.0).max(0.1);
     let first = font.size * pad / wide(font.size);
     let size = first * pad / wide(first);
-    PAD_SIZES.with_borrow_mut(|m| m.insert(key, size));
+    PAD_SIZES.with_borrow_mut(|m| {
+        if m.len() >= 64 {
+            m.clear();
+        }
+        m.insert(key, size);
+    });
     size
 }
 
@@ -40,6 +57,7 @@ impl Renderer {
             inl.spans.iter().filter(|s| matches!(s.2, Style::Link)).map(|&(a, b, _)| self.link_span(a, b, inl)).collect()
         };
         let mut next_link = 0;
+        let mut strong_colors = Vec::new();
         let mut out = Vec::with_capacity(inl.spans.len());
         // Code keeps its own weight in bold text, as `markdown.css`'s `:not(pre) > code` sets it, so
         // its spans go after the rest: of overlapping spans, the later one's weight wins.
@@ -74,6 +92,7 @@ impl Renderer {
                     // Code inside a link reads as part of the link's label: it inherits the link's
                     // colour, underline and hover with no code-pill background or padding.
                     if in_link.is_none() {
+                        sp.color = s.inline_code_text;
                         sp = sp.bg(s.code_bg, s.inline_code_pad);
                     }
                     code.push(sp);
@@ -84,11 +103,28 @@ impl Renderer {
                         sp.size = Some(pad_size(font, s.inline_code_pad));
                     }
                 }
-                Style::Strong => sp.weight = Some(s.strong_weight),
+                Style::Strong => {
+                    sp.weight = Some(s.strong_weight);
+                    if let Some(color) = s.strong_color {
+                        if in_link.is_some_and(|l| l.color.is_some()) {
+                            // Inside a coloured link: keep the link's ink.
+                        } else if links.iter().any(|l| l.start < b as u32 && (a as u32) < l.end) {
+                            // Emit the colour before links so any nested link keeps its own ink
+                            // while the strong span still sets weight across the whole run.
+                            strong_colors.push(Span::new(a, b).color(color));
+                        } else {
+                            sp.color = Some(color);
+                        }
+                    }
+                }
                 Style::Em => sp.italic = true,
                 Style::Strike | Style::Link | Style::Math => unreachable!(),
             }
             out.push(sp);
+        }
+        if !strong_colors.is_empty() {
+            strong_colors.extend(out);
+            out = strong_colors;
         }
         out.extend(code);
         out
@@ -187,8 +223,11 @@ impl Renderer {
     pub(in crate::markdown) fn para(&self, inl: &Inline, map: Option<&SpanMap>, style: TextStyle, color: Color) -> El {
         // Lines keep their own 22.4 points, as a page's do, so a long list doesn't drift a
         // point per item.
-        let e = rich(inl.text.clone(), self.spans(inl, style)).font(style).color(color).exact_lines();
-        let e = self.with_reveal(self.with_math(e, inl, style, color)).w_full();
+        let mut e = rich(inl.text.clone(), self.spans(inl, style)).font(style).color(color).exact_lines();
+        if self.wrap_anywhere {
+            e = e.wrap_anywhere();
+        }
+        let e = self.with_reveal(self.with_emoji(self.with_math(e, inl, style, color), inl, style)).w_full();
         let e = bidi::directed(bidi::isolated(e, inl), bidi::inline_dir(inl));
         // A copy puts a blank line around a paragraph, one newline around a list item's first
         // with its marker before it.

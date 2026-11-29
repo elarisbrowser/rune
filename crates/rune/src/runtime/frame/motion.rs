@@ -15,7 +15,22 @@ impl RuntimeCore {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn loops_shown(&self) -> bool {
         (!self.reduced_motion && self.paint.animated_icons_shown())
-            || self.tree.nodes.iter().enumerate().any(|(i, n)| n.looping.is_some() && self.paint.was_seen(i, false) && self.motion.has_loop(n.id))
+            || self.tree.nodes.iter().enumerate().any(|(i, n)| n.looping.is_some() && self.paint.was_seen(i, false) && self.motion.loop_active(n.id, self.scene.store().node_time(n.id)))
+    }
+
+    /// Cap the wake rate (Hz) used when `El::reveal` word fades are the only active animation
+    /// (`0.0`, default = full display rate; positive finite values clamp to at least `1.0` Hz,
+    /// non-positive or non-finite values normalize to `0.0`).
+    #[inline]
+    pub fn set_reveal_fps(&mut self, fps: f32) {
+        self.motion.set_reveal_fps(fps);
+    }
+
+    /// Wake-rate cap (Hz) used when `El::reveal` word fades are the only active animation, or
+    /// `0.0` for uncapped display rate.
+    #[inline]
+    pub fn reveal_fps(&self) -> f32 {
+        self.motion.reveal_fps()
     }
 
     /// Wakes when a delayed start at animation time `at` comes due, on the loops' wake: the
@@ -89,7 +104,10 @@ impl RuntimeCore {
         // A hold draws nothing while it waits: its wake asks for the one frame that ends it.
         let hold_wake = self.step_nudges();
         for stack in self.motion.stacks.values_mut() { stack.grown = 0.0; }
-        animating |= source(self.motion.reveals_active(&self.scene), AnimSource::REVEAL);
+        let reveals = self.motion.reveals_active(&self.scene);
+        if self.reveal_fps() <= 0.0 {
+            animating |= source(reveals, AnimSource::REVEAL);
+        }
         // Values set from `on_scroll_offset` show in the frame that scrolled.
         if self.tell_scroll_offsets(instant_scroll) {
             let took = self.take_live_wake();
@@ -112,16 +130,19 @@ impl RuntimeCore {
             animating |= self.build();
         }
         self.finish_keeps();
-        animating |= self.write_drawn_rects();
+        self.paint.drawn_rect_wrote = self.write_drawn_rects();
+        animating |= self.paint.drawn_rect_wrote;
         // A selection's edge scroll stepped: it follows the pointer over this layout, and shows.
         let edge = self.laid_edge_scroll(app);
         if edge.repaint { animating |= self.build(); }
         animating |= edge.queued;
+        self.laid_autoscroll();
         self.report_at_bottom();
         animating |= self.report_visible_rows();
         self.report_layout();
+        let lock_changed = self.sync_pointer_lock();
         // A report waits for the next frame: draw one to deliver it.
-        animating |= self.report_drawn() | self.report_visible();
+        animating |= self.report_drawn() | self.report_visible() | lock_changed;
         self.end_exit_mask();
         self.motion.record_rewind(self.clock, self.viewport, &self.tree.nodes, &self.paint);
         animating |= source(self.motion.loops_active(), AnimSource::LOOP);
@@ -138,6 +159,13 @@ impl RuntimeCore {
             self.check_resting_raster();
         }
         if let Some(at) = waits { self.wake_for_motion(at); }
+        if reveals && self.reveal_fps() > 0.0 {
+            if animating {
+                sources |= AnimSource::REVEAL;
+            } else {
+                self.wake_for_motion(self.t + (1.0 / f64::from(self.reveal_fps())) * f64::from(self.time_scale));
+            }
+        }
         if let Some(at) = self.paint.icon_anim_wake() { self.wake_for_icon_anim(at); }
         // An instant scroll's hold draws nothing until it ends: wake for the one frame that
         // resolves hover then, taken from the state each frame so a re-arm moves it on.
@@ -159,6 +187,7 @@ impl RuntimeCore {
         paint.update_layer_paint_order(
             tree,
             &motion.flying,
+            |id| motion.launches().launched(id),
             |i| {
                 (scroll.requests.has_keeps() && scroll.requests.keeps().any(|k| k.hold.as_ref().is_some_and(|h| h.path == tree.nodes[i].path)))
                     || tree.nodes[i].sticky.as_ref().and_then(|s| s.edge).is_some()

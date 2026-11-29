@@ -345,7 +345,8 @@ fn a_caret_read_the_resize_moves_runs_the_view() {
     assert_eq!(after, format!("{caret}"), "the view shows where the caret is now");
 }
 
-/// Layout fits an `aspect_fit` element by rewriting its style, which a resize has to undo.
+/// Layout fits an `aspect_fit` element by rewriting its style, which a resize restores before
+/// re-fitting so the view does not need to rebuild.
 #[test]
 fn a_resize_refits_aspect_fit_elements_as_a_full_commit_would() {
     fn view(_: &u32, _: &mut Cx<u32>) -> El {
@@ -356,12 +357,99 @@ fn a_resize_refits_aspect_fit_elements_as_a_full_commit_would() {
     let mut full = Runtime::new(0, view, (700.0, 600.0), Env::new(true, 2.0));
     rt.frame(0.0);
     full.frame(0.0);
-    for w in [600.0, 900.0, 300.0] {
-        resize(&mut rt, w, 2.0);
+    for w in [600.0, 900.0, 300.0, 800.0] {
+        assert_eq!(resize(&mut rt, w, 2.0), 0, "aspect_fit relayouts without running view at {w}");
         full.invalidate();
-        resize(&mut full, w, 2.0);
+        assert_eq!(resize(&mut full, w, 2.0), 1);
         assert_eq!(layout(&rt), layout(&full), "at {w}");
     }
+}
+
+/// Fitted anchored overlays (`El::anchored_fit`), including nested submenus, restore their
+/// authored unclamped styles on relayout so shrinking, growing back, and re-clamping match a
+/// full rebuild with zero view runs.
+#[test]
+fn a_resize_relayouts_clamped_anchored_fit_overlays_and_submenus_without_running_view() {
+    fn view(_: &u32, _: &mut Cx<u32>) -> El {
+        ran();
+        let trigger = el().key("trigger").size(120.0, 32.0);
+        let menu = col()
+            .key("menu")
+            .w(240.0)
+            .min_w(180.0)
+            .min_h(160.0)
+            .children((0..10).map(|i| el().key(format!("item{i}")).w_full().h(28.0)))
+            .anchored_fit("trigger", crate::Side::Bottom, crate::Align::Start, 4.0);
+        let submenu = col()
+            .key("submenu")
+            .w(220.0)
+            .min_w(160.0)
+            .children((0..8).map(|i| el().key(format!("sub{i}")).w_full().h(26.0)))
+            .anchored_fit("item1", crate::Side::Right, crate::Align::Start, 4.0);
+        col()
+            .w_full()
+            .h_full()
+            .padding(20.0)
+            .child(trigger)
+            .child(menu)
+            .child(submenu)
+    }
+    let mut rt = Runtime::new(0, view, (700.0, 600.0), Env::new(true, 1.0));
+    let mut full = Runtime::new(0, view, (700.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    full.frame(0.0);
+    // Shrink to clamp both main and cross axes, grow back to unclamp, then clamp again.
+    for &(w, h) in &[(300.0, 220.0), (220.0, 180.0), (700.0, 600.0), (340.0, 240.0), (800.0, 640.0)] {
+        let ran_views = views(|| {
+            rt.set_viewport((w, h), 1.0);
+            rt.frame(1.0 / 120.0);
+        });
+        assert_eq!(ran_views, 0, "anchored_fit relayouts without running view at {w}x{h}");
+        full.invalidate();
+        assert_eq!(
+            views(|| {
+                full.set_viewport((w, h), 1.0);
+                full.frame(1.0 / 120.0);
+            }),
+            1,
+        );
+        assert_eq!(layout(&rt), layout(&full), "at {w}x{h}");
+    }
+}
+
+/// Pictures sizing a side from their pixels (`pixel_aspect`) keep the relayout fast path while
+/// their aspect ratio is unchanged, and still rebuild when new pixels change the aspect ratio.
+#[test]
+fn a_resize_relayouts_unchanged_pixel_aspect_and_rebuilds_on_aspect_change() {
+    fn view(px: &crate::Pixels, _: &mut Cx<crate::Pixels>) -> El {
+        ran();
+        col()
+            .w_full()
+            .h_full()
+            .child(el().key("pic").w_full().max_w(400.0).pixels(px))
+            .child(text("caption under picture").key("cap").w_full().wrap())
+    }
+    let px = crate::Pixels::new();
+    px.set(32, 16, vec![255u8; 32 * 16 * 4]);
+    let full_px = crate::Pixels::new();
+    full_px.set(32, 16, vec![255u8; 32 * 16 * 4]);
+    let mut rt = Runtime::new(px, view, (600.0, 400.0), Env::new(true, 1.0));
+    let mut full = Runtime::new(full_px, view, (600.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    full.frame(0.0);
+    for w in [320.0, 200.0, 500.0] {
+        assert_eq!(resize(&mut rt, w, 1.0), 0, "unchanged pixel_aspect relayouts at {w}");
+        full.invalidate();
+        assert_eq!(resize(&mut full, w, 1.0), 1);
+        assert_eq!(layout(&rt), layout(&full), "at {w}");
+    }
+    // Changing the picture's aspect ratio must rebuild to re-apply the new ratio.
+    rt.state.set(16, 32, vec![255u8; 16 * 32 * 4]);
+    full.state.set(16, 32, vec![255u8; 16 * 32 * 4]);
+    assert!(resize(&mut rt, 400.0, 1.0) >= 1, "changed pixel_aspect triggers rebuild");
+    full.invalidate();
+    resize(&mut full, 400.0, 1.0);
+    assert_eq!(layout(&rt), layout(&full), "after aspect change");
 }
 
 /// Moving `Node`s on resize skips cloning paths/specs, keeps a fixed-width sidebar's scene rects
@@ -441,4 +529,224 @@ fn a_commit_picks_its_kind_once_from_what_changed() {
     plain.frame(0.0);
     plain.commit.set_state_unchanged(true);
     assert_eq!(plain.commit_kind(&tx), CommitKind::Rebuild, "no virtual rows to remount");
+}
+
+/// Vertical `virtual_rows` nested inside a fixed-width content wrapper under `scroll_xy`
+/// remounts with zero `view` runs, while a direct `scroll_xy` child still falls back to rebuild.
+#[test]
+fn scroll_xy_remounts_nested_virtual_rows_without_running_view() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use crate::runtime::relayout::CommitKind;
+
+    struct Wide {
+        nested: bool,
+        views: Rc<Cell<usize>>,
+    }
+
+    fn view(s: &Wide, _: &mut Cx<Wide>) -> El {
+        s.views.set(s.views.get() + 1);
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                500,
+                28.0,
+                |_: &Wide, i| std::borrow::Cow::Owned(format!("r{i}")),
+                |_: &Wide, i| row().w_full().h(28.0).child(text(format!("Row {i}"))),
+            );
+        let inner = if s.nested {
+            col().key("content").w(1600.0).child(rows)
+        } else {
+            rows
+        };
+        col().size(400.0, 240.0).child(
+            col().key("viewport").w_full().h(240.0).scroll_xy().child(inner),
+        )
+    }
+
+    let nested_views = Rc::new(Cell::new(0));
+    let mut nested = Runtime::new(
+        Wide { nested: true, views: Rc::clone(&nested_views) },
+        view,
+        (400.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    nested.frame(0.0);
+    nested.frame(1.0 / 60.0);
+    nested.commit.set_state_unchanged(true);
+    assert_eq!(nested.commit_kind(&Tx::default()), CommitKind::Remount);
+
+    let views_before = nested_views.get();
+    nested.wheel_xy(200.0, 120.0, 0.0, -900.0);
+    for _ in 0..90 {
+        nested.frame(1.0 / 60.0);
+    }
+    assert_eq!(nested_views.get(), views_before, "vertical scroll inside scroll_xy wrapper must remount with zero view runs");
+
+    // Direct child of scroll_xy still takes Rebuild because ScrollXChild mutates its style.
+    let mut direct = Runtime::new(
+        Wide { nested: false, views: Rc::new(Cell::new(0)) },
+        view,
+        (400.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    direct.frame(0.0);
+    direct.frame(1.0 / 60.0);
+    direct.commit.set_state_unchanged(true);
+    assert_eq!(direct.commit_kind(&Tx::default()), CommitKind::Rebuild);
+}
+
+#[test]
+fn nested_virtual_rows_scroll_remounts_without_rebuilding_view_or_outer_row() {
+    struct Nested {
+        views: Rc<Cell<usize>>,
+        outer_group_builds: Rc<Cell<usize>>,
+        inner_builds: Rc<Cell<usize>>,
+    }
+
+    fn view(s: &Nested, _: &mut Cx<Nested>) -> El {
+        s.views.set(s.views.get() + 1);
+        let outer = col()
+            .key("outer")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                40,
+                40.0,
+                |_: &Nested, i| std::borrow::Cow::Owned(if i == 1 { "group".into() } else { format!("o{i}") }),
+                |s: &Nested, i| {
+                    if i == 1 {
+                        s.outer_group_builds.set(s.outer_group_builds.get() + 1);
+                        let inner = col()
+                            .key("inner")
+                            .w_full()
+                            .growth(GrowthSpec::default())
+                            .virtual_rows(
+                                150,
+                                30.0,
+                                |_: &Nested, j| std::borrow::Cow::Owned(format!("step-{j}")),
+                                |s: &Nested, j| {
+                                    s.inner_builds.set(s.inner_builds.get() + 1);
+                                    row().w_full().h(30.0).child(text(format!("Step {j}")))
+                                },
+                            );
+                        col().w_full().child(row().key("hdr").w_full().h(28.0).child(text("Group"))).child(inner)
+                    } else {
+                        row().w_full().h(40.0).child(text(format!("Outer {i}")))
+                    }
+                },
+            );
+        col().size(400.0, 240.0).child(
+            col().key("viewport").w_full().h(240.0).scroll(ScrollSpec { stick_bottom: false }).child(outer),
+        )
+    }
+
+    let (views, outer_builds, inner_builds) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    let mut rt = Runtime::new(
+        Nested { views: Rc::clone(&views), outer_group_builds: Rc::clone(&outer_builds), inner_builds: Rc::clone(&inner_builds) },
+        view,
+        (400.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.commit.set_state_unchanged(true);
+    assert_eq!(rt.commit_kind(&Tx::default()), crate::runtime::relayout::CommitKind::Remount, "nested virtual_rows must take CommitKind::Remount");
+
+    let views_before = views.get();
+    let outer_before = outer_builds.get();
+    let inner_before = inner_builds.get();
+
+    // Scroll deep into the nested list while the outer group row stays mounted.
+    for _ in 0..8 {
+        rt.wheel(200.0, 120.0, -300.0);
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+    for _ in 0..30 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+
+    assert_eq!(views.get(), views_before, "scrolling inside nested virtual_rows must not rebuild view");
+    assert_eq!(outer_builds.get(), outer_before, "scrolling inside nested virtual_rows must not rebuild the staying outer group row");
+    assert!(inner_builds.get() > inner_before, "inner list must mount entering steps as it scrolls");
+    let inner_path = rt.commit.virtuals.keys().find(|p| p.ends_with("/inner")).expect("inner list mounted").clone();
+    assert!(rt.commit.virtuals[&inner_path].range.start > 10, "inner window moved past initial steps: {:?}", rt.commit.virtuals[&inner_path].range);
+
+    // Verify every mounted nested node's geometry matches a fresh rebuild at the same scroll offset.
+    let scroll_path = rt.commit.virtuals[&inner_path].scroll_path.clone();
+    let scroll_id = rt.tree.path_ids[&scroll_path];
+    let inner_nodes_remount: Vec<(String, [f32; 4])> = rt
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.path.starts_with(&inner_path))
+        .map(|n| (n.path.clone(), n.target))
+        .collect();
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let inner_nodes_fresh: std::collections::HashMap<String, [f32; 4]> = rt
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.path.starts_with(&inner_path))
+        .map(|n| (n.path.clone(), n.target))
+        .collect();
+    for (path, rect) in &inner_nodes_remount {
+        assert_eq!(inner_nodes_fresh.get(path), Some(rect), "remounted geometry for {path} must match full rebuild");
+    }
+
+    // Scrolling far past the end of the nested group unmounts the outer group row via Fallback and prunes cleanly.
+    rt.scroll.scrolls.get_mut(&scroll_id).unwrap().offset = 5600.0;
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        !rt.commit.virtuals.contains_key(&inner_path),
+        "unmounting the outer row holding a nested virtual list must prune the nested list"
+    );
+
+    // A nested virtual_rows returned directly as an outer growth-stack row (no wrapper) falls back
+    // to Rebuild so flatten preserves its animate_layout-derived child_in_row.
+    struct Direct;
+    fn direct_view(_: &Direct, _: &mut Cx<Direct>) -> El {
+        let outer = col()
+            .key("outer")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                2,
+                40.0,
+                |_: &Direct, i| std::borrow::Cow::Owned(format!("o{i}")),
+                |_: &Direct, i| {
+                    if i == 0 {
+                        col().w_full().growth(GrowthSpec::default()).virtual_rows(
+                            20,
+                            24.0,
+                            |_: &Direct, j| std::borrow::Cow::Owned(format!("s{j}")),
+                            |_: &Direct, j| row().w_full().h(24.0).child(text(format!("S {j}"))),
+                        )
+                    } else {
+                        row().w_full().h(40.0).child(text("Tail"))
+                    }
+                },
+            );
+        col().size(400.0, 200.0).child(col().key("vp").w_full().h(200.0).scroll(ScrollSpec { stick_bottom: false }).child(outer))
+    }
+    let mut direct = Runtime::new(Direct, direct_view, (400.0, 200.0), Env::new(true, 1.0));
+    for _ in 0..10 {
+        direct.frame(1.0 / 60.0);
+    }
+    direct.commit.set_state_unchanged(true);
+    assert_eq!(
+        direct.commit_kind(&Tx::default()),
+        crate::runtime::relayout::CommitKind::Rebuild,
+        "direct-child nested virtual_rows in a growth stack must fall back to Rebuild"
+    );
 }

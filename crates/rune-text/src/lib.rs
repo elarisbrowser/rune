@@ -35,6 +35,7 @@ mod measure;
 #[doc(hidden)]
 pub mod outline;
 mod paragraphs;
+mod positioned;
 #[doc(hidden)]
 pub mod profile;
 mod raster;
@@ -70,11 +71,22 @@ pub use fonts::face_weights::FaceWeights;
 pub use fonts::face_weights::set_face_weights;
 pub use fonts::fallback::is_pictographic;
 #[doc(hidden)]
+pub use fonts::families::choose_emoji_family;
+#[doc(hidden)]
 pub use fonts::families::choose_families;
-#[cfg(target_arch = "wasm32")]
+#[doc(hidden)]
+pub use fonts::families::normalize_emoji_family;
+#[doc(hidden)]
+pub use fonts::families::resolved_family_of;
 #[doc(hidden)]
 pub use fonts::full_faces;
+pub use fonts::full_faces::add_font;
 pub use fonts::language::set_language;
+pub use fonts::system_fonts::InstalledFamily;
+pub use fonts::system_fonts::installed_families;
+pub use fonts::system_fonts::prewarm_system_fonts;
+pub use fonts::system_fonts::set_system_fonts;
+pub use fonts::system_fonts::system_fonts_enabled;
 #[doc(hidden)]
 pub use icon::Facing;
 pub use icon::Icon;
@@ -86,6 +98,8 @@ pub use icon::icon_coverage;
 pub use icon::icon_coverage_placed;
 pub use icon::set_icon_swap;
 pub use icon::set_icon_swap_size;
+#[doc(hidden)]
+pub use layout::box_decos::span_box_decorations;
 #[doc(hidden)]
 pub use layout::cache::CachedElision;
 #[doc(hidden)]
@@ -116,6 +130,10 @@ pub use layout::hash::directed;
 #[doc(hidden)]
 pub use layout::hash::elide_key;
 #[doc(hidden)]
+pub use layout::hash::mix_inline_boxes;
+#[doc(hidden)]
+pub use layout::hash::mix_span_boxes;
+#[doc(hidden)]
 pub use layout::hash::shape_key;
 pub use layout::hash::text_hash;
 #[doc(hidden)]
@@ -133,6 +151,8 @@ pub use layout::pill_chips::bare_icons;
 #[doc(hidden)]
 pub use layout::pill_chips::pill_chips;
 #[doc(hidden)]
+pub use layout::pill_chips::pill_chips_with_images;
+#[doc(hidden)]
 pub use layout::pretty::pretty_wrap;
 pub use layout::pretty::set_pretty_wrap;
 pub use layout::rich::RichLayoutOptions;
@@ -142,7 +162,13 @@ pub use layout::run::Run;
 pub use layout::run::RunLayout;
 #[doc(hidden)]
 pub use layout::span::BareIcon;
+#[doc(hidden)]
+pub use layout::span::INLINE_BOX;
 pub use layout::span::Ink;
+pub use layout::span::InlineAlign;
+pub use layout::span::InlineBox;
+#[doc(hidden)]
+pub use layout::span::InlineBoxRun;
 pub use layout::span::Link;
 pub use layout::span::LinkPaint;
 #[doc(hidden)]
@@ -152,9 +178,18 @@ pub use layout::span::PillMetrics;
 #[doc(hidden)]
 pub use layout::span::Replace;
 pub use layout::span::Span;
+pub use layout::span::SpanBox;
+#[doc(hidden)]
+pub use layout::span::SpanBoxRun;
 pub use layout::span::TextHighlight;
 #[doc(hidden)]
 pub use layout::span::flatten_spans;
+#[doc(hidden)]
+pub use layout::span::is_hidden_size;
+#[doc(hidden)]
+pub use layout::span::replaced_pill_index;
+#[doc(hidden)]
+pub use layout::tabular::TabularGlyphs;
 #[doc(hidden)]
 pub use layout::underline::line_end;
 #[doc(hidden)]
@@ -162,6 +197,7 @@ pub use layout::underline::underline_edges;
 #[doc(hidden)]
 pub use layout::underline::underline_edges_with_end;
 pub use measure::FamiliesGuard;
+pub use measure::FontsGuard;
 pub use measure::TextInk;
 pub use measure::advance;
 #[doc(hidden)]
@@ -175,10 +211,15 @@ pub use measure::lend;
 #[doc(hidden)]
 pub use measure::line_starts;
 pub use measure::measure;
+#[doc(hidden)]
+pub use measure::measure_lines;
+pub use measure::measure_inline;
+pub use measure::measure_inline_with;
 pub use measure::measure_with;
 #[doc(hidden)]
 pub use measure::primary_extents;
 pub use measure::with_families;
+pub use measure::with_fonts;
 pub use outline::Outline;
 #[doc(hidden)]
 pub use paragraphs::AsciiLine;
@@ -200,6 +241,11 @@ pub use paragraphs::TextLayout;
 pub use paragraphs::common_end;
 pub use paragraphs::common_start;
 pub use parley;
+#[doc(hidden)]
+pub use positioned::PositionedA11yChunk;
+#[doc(hidden)]
+pub use positioned::PositionedA11yLines;
+pub use positioned::PositionedText;
 #[doc(hidden)]
 pub use raster::coretext_match;
 pub use raster::coretext_match::FontSmoothing;
@@ -223,7 +269,7 @@ use fonts::platform_face;
 use fonts::fallback::Route;
 #[cfg(test)]
 use fonts::system_fonts::{CJK_FONT_FILES, system_font_files};
-use fonts::system_fonts::{LoadedFiles, family_list, load_installed, load_system_mono, named_list, names_system_mono, register_cjk_fallbacks};
+use fonts::system_fonts::{LoadedFiles, family_list, named_list, names_system_mono};
 use fonts::trak::{Trak, Traks, font_trak};
 use fonts::{fallback, families, system_fonts, system_weight};
 use icon::anim::AnimatedIcons;
@@ -235,7 +281,7 @@ use layout::cache::STALE_BYTES;
 use layout::decorations::Decoration;
 use layout::id::LayoutIds;
 use layout::rich::mono_tab_stops;
-use layout::span::{HIDDEN_SIZE, PILL_BOX, is_hidden_size};
+use layout::span::{HIDDEN_SIZE, PILL_BARE, PILL_BOX, SPAN_BOX, pill_index};
 use layout::{cursor, hash, line_break, line_metrics, span};
 use raster::{macos, support, windfoil, windows};
 
@@ -282,8 +328,13 @@ pub struct TextSystem {
     line_scan: Option<paragraphs::LineScan>,
     /// Printable ASCII's advances and line height per style and scale (`paragraphs::AsciiLine`).
     ascii: HashMap<u64, Option<Rc<paragraphs::AsciiLine>>>,
+    /// Shaper-verified tabular-digit templates for single-line live text (`layout::tabular`).
+    tabular: layout::tabular::TabularCache,
     runs: Cache<Rc<RunLayout>>,
     generation: u32,
+    /// Incremented whenever [`Self::drop_shaped`] clears shaped caches so stale
+    /// [`ParagraphLayout`]s are not reused.
+    shaped_epoch: u64,
     /// The id of the layout at each address one was built or re-broken at (`layout::id`).
     layout_ids: LayoutIds,
     /// The slots' families as named; `sans` and `mono` are the lists text asks for.
@@ -300,6 +351,9 @@ pub struct TextSystem {
     symbol_families: Vec<&'static str>,
     /// The colour emoji family among `symbol_families`.
     emoji: Option<&'static str>,
+    /// Opt-in app-preferred emoji family (`Self::set_emoji_family`), tried ahead of selected
+    /// active-stack colour fonts and the lazily loaded system `emoji` family on `Route::Emoji`.
+    preferred_emoji: Option<String>,
     /// The installed math families, once a text has needed them.
     math: Option<Vec<&'static str>>,
     /// The installed monospace families with Arabic and Hebrew (`fallback::MONO_SCRIPT_FAMILIES`),
@@ -307,8 +361,8 @@ pub struct TextSystem {
     mono_scripts: Option<Vec<&'static str>>,
     /// The installed `Family::SystemMono` families, once a text has needed them.
     system_mono: Option<Vec<String>>,
-    /// The sans or mono slot names `ui-monospace` (see `family_list`).
-    slot_system_mono: bool,
+    /// Whether the sans (`[0]`) or mono (`[1]`) slot names `ui-monospace` (see `family_list`).
+    slot_system_mono: [bool; 2],
     /// Bit `i` is set once `fallback::SCRIPT_FONTS[i]` has been looked up.
     scripts: u64,
     font_files: LoadedFiles,
@@ -337,12 +391,15 @@ pub struct TextSystem {
     ink_spans: Vec<(u32, u32, u32)>,
     coords_scratch: Vec<i16>,
     traks: Traks,
-    /// The mode glyphs draw in: [`Self::requested`]'s, or its grayscale twin while subpixel
-    /// text can't draw ([`FontSmoothing::drawn`]).
+    /// The mode glyphs draw in: `Self::requested`'s, or its grayscale twin while subpixel
+    /// text can't draw (`FontSmoothing::drawn`).
     #[doc(hidden)]
     pub smoothing: FontSmoothing,
     /// The mode the app asked for ([`Self::set_font_smoothing`]).
     requested: FontSmoothing,
+    /// Whether `FontSmoothing::On` honours the host macOS `AppleFontSmoothing` user setting
+    /// (`true` for live windows; `false` for deterministic headless runs and explicit overrides).
+    respect_user_smoothing: bool,
     /// The `trak` table of the first font of a family slot at a weight, upright or italic.
     primary_traks: FxHashMap<(Family, u32, bool), Option<Rc<Trak>>>,
     /// The hidden-axis coordinates (`hidden_axes`) of the same first font.
@@ -367,7 +424,7 @@ pub struct TextSystem {
 
 impl Default for TextSystem {
     fn default() -> Self {
-        Self::new(&[], ("Inter", "Inter"))
+        Self::new(&[], ("Inter", "ui-monospace"))
     }
 }
 
@@ -383,6 +440,7 @@ impl TextSystem {
     /// Builds a [`TextSystem`] without updating the process-wide measurement state, for
     /// [`measure::with_text`]'s thread-local measurer.
     pub(crate) fn new_local(fonts: &[&'static [u8]], families: (&str, &str)) -> Self {
+        let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
         // Windows' own word dictionaries for the scripts that need one (loaded when first asked).
         #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
         crate::segmenter::install();
@@ -411,7 +469,6 @@ impl TextSystem {
         #[cfg(target_arch = "wasm32")]
         platform_face::register(&mut collection);
         // No system font loads here: each comes the first time a text needs it (`load_fallbacks`).
-        let cjk = register_cjk_fallbacks(&mut collection, &registered, families);
         #[cfg(target_arch = "wasm32")]
         let families = if fonts.is_empty() { ("Inter", "IBM Plex Mono") } else { families };
         let (sans, mono) = families::slots(families.0, families.1);
@@ -420,15 +477,16 @@ impl TextSystem {
             families: (families.0.to_owned(), families.1.to_owned()),
             sans,
             mono,
-            slot_system_mono: names_system_mono(families.0) || names_system_mono(families.1),
-            fallbacks: system_fonts::Fallbacks::new(list, cjk),
+            slot_system_mono: [names_system_mono(families.0), names_system_mono(families.1)],
+            fallbacks: system_fonts::Fallbacks::new(&registered),
             atlas: Atlas::new(),
             ..Self::empty()
         };
+        text.follow_full_faces();
         text.load_installed(families.0);
         text.load_installed(families.1);
+        text.sync_cjk_fallbacks();
         text.load_slot_fallbacks();
-        text.follow_full_faces();
         text
     }
 
@@ -449,8 +507,10 @@ impl TextSystem {
             last_diff: None,
             line_scan: None,
             ascii: HashMap::default(),
+            tabular: Default::default(),
             runs: Default::default(),
             generation: 0,
+            shaped_epoch: 0,
             layout_ids: LayoutIds::default(),
             families: (String::new(), String::new()),
             chosen: 0,
@@ -461,10 +521,11 @@ impl TextSystem {
             mono: String::new(),
             symbol_families: Vec::new(),
             emoji: None,
+            preferred_emoji: None,
             math: None,
             mono_scripts: None,
             system_mono: None,
-            slot_system_mono: false,
+            slot_system_mono: [false; 2],
             scripts: 0,
             font_files: LoadedFiles::new(),
             fallbacks: system_fonts::Fallbacks::default(),
@@ -485,6 +546,7 @@ impl TextSystem {
             traks: Traks::new(),
             smoothing: FontSmoothing::default(),
             requested: FontSmoothing::default(),
+            respect_user_smoothing: true,
             primary_traks: Default::default(),
             primary_axes: Default::default(),
             apple: Default::default(),
@@ -536,7 +598,7 @@ impl TextSystem {
 
     /// The font text in `family` at `weight` shapes with first.
     fn primary_font(&mut self, family: Family, weight: f32, italic: bool) -> Option<parley::fontique::QueryFont> {
-        if family == Family::SystemMono || self.slot_system_mono {
+        if self.needs_system_mono(family, false) {
             self.system_mono();
         }
         if let Family::Named(list) = family {
@@ -566,13 +628,18 @@ impl TextSystem {
     /// name, so a slot or `Family::Named` can be any font on the system.
     #[doc(hidden)]
     pub fn load_installed(&mut self, list: &str) {
-        load_installed(&mut self.font_cx.collection, &mut self.font_files, &mut self.installed, list);
+        self.load_installed_maybe_async(list, false);
+    }
+
+    /// Loads any installed system font families named by `list` (as configured by
+    /// [`Self::set_emoji_family`]) that are not yet registered in this collection.
+    pub(crate) fn load_installed_emoji(&mut self, list: &str) {
+        self.load_installed_maybe_async(list, true);
     }
 
     /// The installed `Family::SystemMono` families, loading them the first time.
     fn system_mono(&mut self) -> &[String] {
-        let (collection, loaded) = (&mut self.font_cx.collection, &mut self.font_files);
-        self.system_mono.get_or_insert_with(|| load_system_mono(collection, loaded))
+        self.load_system_mono_maybe_async()
     }
 
     /// The RGBA image of a colour glyph quad (`GlyphQuad::color`, nonzero).
@@ -644,9 +711,40 @@ impl TextSystem {
     pub fn set_font_smoothing(&mut self, mode: FontSmoothing) {
         self.requested = mode;
         self.smoothing = mode.drawn(self.lcd_ok());
-        self.apple.set_pipeline(self.smoothing.pipeline());
+        self.apple.set_pipeline(self.effective_pipeline(self.smoothing));
         self.atlas.lcd = self.smoothing.lcd();
         self.atlas.lcd_wanted = mode.lcd();
+    }
+
+    fn effective_pipeline(&self, mode: FontSmoothing) -> ApplePipeline {
+        if self.respect_user_smoothing {
+            mode.pipeline()
+        } else {
+            mode.pipeline_with_user_smoothing(true)
+        }
+    }
+
+    /// Controls whether [`FontSmoothing::On`] honours the host macOS `AppleFontSmoothing` user
+    /// setting (`true` by default, matching live AppKit/SwiftUI windows; `false` for
+    /// deterministic headless snapshots and explicit `--font-smoothing` overrides so `On`
+    /// always dilates regardless of the machine's `AppleFontSmoothing` preference). Re-applies
+    /// the active mode's pipeline immediately and returns whether it changed.
+    #[doc(hidden)]
+    pub fn set_respect_user_font_smoothing(&mut self, respect: bool) -> bool {
+        if self.respect_user_smoothing == respect {
+            return false;
+        }
+        self.respect_user_smoothing = respect;
+        let next = self.effective_pipeline(self.smoothing);
+        let changed = self.apple.pipeline() != next;
+        self.apple.set_pipeline(next);
+        changed
+    }
+
+    /// Whether [`FontSmoothing::On`] honours the host macOS `AppleFontSmoothing` preference.
+    #[doc(hidden)]
+    pub fn respect_user_font_smoothing(&self) -> bool {
+        self.respect_user_smoothing
     }
 
     /// Whether subpixel text draws here now: the renderer draws outlines and blends by channel,
@@ -826,7 +924,7 @@ impl TextSystem {
                 }
                 e
             }
-            None => match rasterize_icon(icon, (px, size), facing, &mut self.atlas) {
+            None => match self.cached_icon(icon, px, key).unwrap_or_else(|| rasterize_icon(icon, (px, size), facing, &mut self.atlas)) {
                 Rasterized::Placed(g) => {
                     self.atlas.icons.insert(key, Some(g));
                     Some(g)
