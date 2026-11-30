@@ -1,0 +1,1 @@
+- **Wayland: a window the compositor suspends is occluded.** When the `xdg_toplevel` `suspended` state turns on or off, as compositors do for a window on a hidden workspace, winit sends `WindowEvent::Occluded` (`vendor/winit.patch`), so the window stops drawing and `Tx::window_visible` reports it hidden until it is shown again.
