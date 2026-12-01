@@ -156,4 +156,14 @@ impl El {
         }
         self
     }
+
+    /// Lays this element and its subtree out and lets them take pointer input and focus as
+    /// usual, but paints none of them: for a view another surface draws, such as an overlay
+    /// panel mirroring it over the window.
+    pub fn unpainted(mut self, on: bool) -> Self {
+        if on || !self.vis.cold.is_empty() {
+            self.vis.cold_mut().unpainted = on;
+        }
+        self
+    }
 }

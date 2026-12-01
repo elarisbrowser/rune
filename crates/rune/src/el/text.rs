@@ -1106,6 +1106,29 @@ impl El {
         }
         self
     }
+    /// Unbinds every text field in this subtree from app state, so it draws what it was built
+    /// with but never edits it: for a copy of a view drawn by another runtime, whose state is a
+    /// different type, such as an overlay mirroring a window's panel. A field still draws its
+    /// text, selection and caret.
+    pub fn display_only(mut self) -> Self {
+        fn unbind(el: &mut El) {
+            if let Some(i) = el.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+                i.access = None;
+                i.submit = None;
+                i.key = None;
+                i.change = None;
+                i.selection_change = None;
+                i.paste = None;
+                i.copy = None;
+                i.field_menu = None;
+                i.on_pill_press = None;
+                i.on_pill_secondary = None;
+            }
+            el.children.iter_mut().for_each(unbind);
+        }
+        unbind(&mut self);
+        self
+    }
     /// Called when Return submits this text field. In a multi-line field (the default),
     /// Shift+Return and Option+Return insert a newline (as does plain Return inside a list, quote
     /// or code block), while plain Return in a paragraph calls `on_submit` — or presses the

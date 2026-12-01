@@ -245,7 +245,7 @@ impl RuntimeCore {
                 entry.phase = RasterPhase::Live;
             }
         }
-        let mut skip_paint = pinh.skip_paint();
+        let mut skip_paint = pinh.skip_paint() || n.vis.unpainted;
         let mut in_cache = pinh.in_cache();
         let mut open_cache = false;
         // A scale changed by view commits may accompany arbitrary content edits. Draw

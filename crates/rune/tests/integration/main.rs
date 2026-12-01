@@ -113,3 +113,4 @@ mod virtual_rows_append;
 mod virtual_rows_rekey;
 mod wayland_csd_title;
 mod window_panel_compat;
+mod unpainted;
