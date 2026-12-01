@@ -117,6 +117,28 @@ impl Panel {
         self.refresh_monitors();
         self.pointer.observe(&self.panel, self.wake.as_ref());
         carry_out(&self.panel, &self.presence, effects);
+        if self.options.attach_to_key_window { self.attach(); }
+    }
+
+    /// Makes the panel a child of the app's key window, at its level.
+    #[allow(unsafe_code)]
+    fn attach(&self) {
+        let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+        let Some(key) = objc2_app_kit::NSApplication::sharedApplication(mtm).keyWindow() else { return };
+        if std::ptr::eq(&*key, &**self.panel as &objc2_app_kit::NSWindow) { return; }
+        let already = self.parent.borrow().as_ref().is_some_and(|p| std::ptr::eq(&**p, &*key));
+        if already { return; }
+        self.detach();
+        self.panel.setLevel(key.level());
+        // SAFETY: both are live windows on the main thread; `detach` removes the child before
+        // the panel or its parent reference goes.
+        unsafe { key.addChildWindow_ordered(&self.panel, objc2_app_kit::NSWindowOrderingMode::Above) };
+        *self.parent.borrow_mut() = Some(key);
+    }
+
+    /// Takes the panel off the window it's a child of.
+    pub(super) fn detach(&self) {
+        if let Some(parent) = self.parent.borrow_mut().take() { parent.removeChildWindow(&self.panel); }
     }
 
     /// Lets the hidden panel draw until the guard drops: a prewarm, or a popover's first frame
@@ -145,6 +167,7 @@ impl Panel {
         let effects = step(&self.presence, Event::Hide { fade });
         self.stop_pointer();
         carry_out(&self.panel, &self.presence, effects);
+        self.detach();
     }
 
     /// `sharingType` none while shown, or read-only so recorders see the panel again. Hidden,

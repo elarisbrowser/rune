@@ -175,6 +175,11 @@ pub struct OverlayOptions {
     /// shows it. Size comes from the spec, `OverlayHandle::resize` or content sizing; placement
     /// is ignored while it is set. Ignored elsewhere. `OverlayHandle::set_popover` changes it.
     pub popover: Option<NativePopover>,
+    /// macOS: while shown, the panel is a child window of the app's key window when it shows:
+    /// at that window's level instead of `level`, above it and moving with it, like a sheet
+    /// or popover, so it sits over the window and blurs it with its materials. Ignored
+    /// elsewhere.
+    pub attach_to_key_window: bool,
 }
 
 /// Where an overlay's native popover points (`OverlayOptions::popover`).

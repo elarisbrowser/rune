@@ -225,6 +225,8 @@ pub(crate) struct Panel {
     popover: RefCell<Option<popover::PopoverHost>>,
     dismiss: RefCell<Option<Rc<dyn Fn()>>>,
     size: Cell<(f32, f32)>,
+    /// The window the panel is a child of while shown (`OverlayOptions::attach_to_key_window`).
+    parent: RefCell<Option<objc2::rc::Retained<NSWindow>>>,
 }
 
 pub(crate) fn overlay_panel_native_options(level: OverlayLevel, color_space: crate::MacColorSpace) -> crate::MacWindowOptions {
@@ -323,6 +325,7 @@ impl Panel {
         Some(Panel {
             bridge, monitors: RefCell::new(None), pointer, options: options.clone(), follow_pointer: Cell::new(options.follow_pointer), presence, wake, ordinary, panel, window: ns_window, view,
             popover_at: Cell::new(options.popover), popover: RefCell::new(None), dismiss: RefCell::new(None), size: Cell::new(at.size),
+            parent: RefCell::new(None),
         })
     }
 
@@ -483,6 +486,7 @@ impl Panel {
 impl Drop for Panel {
     fn drop(&mut self) {
         self.popover.get_mut().take();
+        self.detach();
         self.monitors.get_mut().take();
         self.panel.setDelegate(None);
         self.bridge.take();

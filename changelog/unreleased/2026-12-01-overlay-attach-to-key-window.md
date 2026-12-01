@@ -1,0 +1,1 @@
+- **macOS: `OverlayOptions::attach_to_key_window`.** While shown, the overlay's panel is a child window of the app's key window: at that window's level, above it and moving with it, like a popover, so its materials blur the window beneath.
