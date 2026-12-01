@@ -448,3 +448,33 @@ fn reduced_transparency_skips_backdrop_blur_rebuilds_view_and_keeps_fill() {
         "backdrop_blur resumes blurring once Reduce Transparency turns off",
     );
 }
+
+/// 4 pt white stripes over nothing, under a blurred bar with no fill.
+fn sparse_stripes(_: &(), _: &mut Cx<()>) -> El {
+    let stripes = row().size(200.0, 120.0).absolute(0.0, 0.0)
+        .children((0..50).map(|i| el().size(4.0, 120.0).fill(if i % 2 == 0 { Color::WHITE } else { Color::TRANSPARENT })));
+    let b = BAR;
+    el().size(200.0, 120.0).child(stripes)
+        .child(el().absolute(b.rect[0], b.rect[1]).size(b.rect[2], b.rect[3]).radius(16.0).backdrop_blur(b.blur))
+}
+
+#[test]
+fn the_blur_replaces_a_translucent_backdrop() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut rt = Runtime::new((), sparse_stripes, (200.0, 120.0), Env::new(false, 1.0));
+    rt.set_srgb_blend(false);
+    rt.frame(0.0);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
+    let target = Offscreen::with_format(&gpu.device, 200, 120, OFFSCREEN_FORMAT_LINEAR);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (200, 120));
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut encoder, &target.view, [0.0; 4]);
+    target.copy(&mut encoder);
+    gpu.queue.submit([encoder.finish()]);
+    let px = target.read(&gpu.device);
+    // Drawn over the stripes, the blur would leave them showing through its half alpha.
+    let alphas: Vec<i32> = (60..140).map(|x| at(&px, 200, x, 60)[3] as i32).collect();
+    let spread = alphas.iter().max().unwrap() - alphas.iter().min().unwrap();
+    assert!(spread <= 3, "the stripes show through the blur: alpha spread {spread}");
+    assert!((alphas[40] - 128).abs() <= 8, "half covered, got alpha {}", alphas[40]);
+}

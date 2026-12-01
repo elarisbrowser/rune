@@ -295,6 +295,24 @@ impl Painter<'_, '_> {
         *d = f16x4(std::array::from_fn(|ch| c[ch] + d[ch] * k), half);
     }
 
+    /// `c` in place of `cov` of what is drawn: the backdrop blur's cover draw, which scales the
+    /// pixel by `1 - cov`, then its additive draw of `c`, each rounded as its target rounds.
+    fn replace(&mut self, x: u32, y: u32, c: [f32; 4], cov: f32) {
+        if self.depth == 0 {
+            let p = self.surface.row(x, y, 1);
+            for (k, ch) in [2, 1, 0, 3].into_iter().enumerate() {
+                let kept = blend::q(f32::from(p[k]) * (1.0 - cov));
+                p[k] = blend::q(f32::from(kept) + c[ch] * 255.0);
+            }
+            return;
+        }
+        let s = self.slot(x, y);
+        let half = self.scene.half;
+        let d = &mut self.layers[self.depth - 1].px[s];
+        let kept = f16x4(d.map(|v| v * (1.0 - cov)), half);
+        *d = f16x4(std::array::from_fn(|ch| kept[ch] + c[ch]), half);
+    }
+
     fn put_span(&mut self, x0: u32, x1: u32, y: u32, c: [f32; 4]) {
         if x1 <= x0 { return; }
         self.stats.span_px += u64::from(x1 - x0);
@@ -512,8 +530,8 @@ impl Painter<'_, '_> {
         let Some(Some(b)) = self.blurred.get(at) else { return };
         for y in r[1]..r[3] {
             for x in r[0]..r[2] {
-                let c = backdrop::composite(b, i, clip, [x as f32 + 0.5, y as f32 + 0.5]);
-                if c != [0.0; 4] { self.put(x, y, c); }
+                let (c, cov) = backdrop::composite(b, i, clip, [x as f32 + 0.5, y as f32 + 0.5]);
+                if cov > 0.0 { self.replace(x, y, c, cov); }
             }
         }
     }

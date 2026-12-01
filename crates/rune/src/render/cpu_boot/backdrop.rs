@@ -123,7 +123,12 @@ pub(super) fn blur(rec: &Record, viewport: (u32, u32), half: super::HalfRounding
         (rec.region[2] - rec.origin[0]) / extent[0], (rec.region[3] - rec.origin[1]) / extent[1]];
     let dims = |m: usize| ((pw >> m).max(1), (ph >> m).max(1));
     let scissor = |m: usize| level_scissor(rec.region, rec.origin, rec.size, m);
-    let window_region = [rec.region[0] / v[0], rec.region[1] / v[1], rec.region[2] / v[0], rec.region[3] / v[1]];
+    // Taps clamp to the centres of the region's edge texels, as the GPU's `Level::region`.
+    let window_region = [(rec.region[0] + 0.5) / v[0], (rec.region[1] + 0.5) / v[1], (rec.region[2] - 0.5) / v[0], (rec.region[3] - 0.5) / v[1]];
+    let inset = |m: usize| {
+        let t = [0, 1].map(|k| (2u32 << (m + 1)) as f32 / extent[k] * 0.5);
+        [inside[0] + t[0], inside[1] + t[1], inside[2] - t[0], inside[3] - t[1]]
+    };
     let window_map = [extent[0] / v[0], extent[1] / v[1], rec.origin[0] / v[0], rec.origin[1] / v[1]];
     // The region's pixels as floats, once: the first pass reads each a few dozen times. A
     // bilinear read at the region's edge reaches one pixel past it.
@@ -160,6 +165,7 @@ pub(super) fn blur(rec: &Record, viewport: (u32, u32), half: super::HalfRounding
         } else {
             let src = &down[m - 1];
             let t = [1.0 / src.w as f32, 1.0 / src.h as f32];
+            let inside = inset(m);
             let xs: Vec<[Axis; 5]> = (sx0..sx1).map(|tx| {
                 let u = (tx as f32 + 0.5) / w as f32;
                 offsets.map(|o| axis((u + t[0] * o).clamp(inside[0], inside[2]), src.w))
@@ -187,6 +193,7 @@ pub(super) fn blur(rec: &Record, viewport: (u32, u32), half: super::HalfRounding
         let weight = if m + 1 == rec.levels { rec.share } else { 1.0 };
         let t = [1.0 / src.w as f32, 1.0 / src.h as f32];
         let (sx0, sy0, sx1, sy1) = scissor(m);
+        let inside = inset(m);
         // Per column: the coarse level's three taps (−t, 0, +t) and the fine level's one.
         let xs: Vec<([Axis; 3], Axis)> = (sx0..sx1).map(|tx| {
             let u = (tx as f32 + 0.5) / w as f32;
@@ -235,11 +242,11 @@ fn down13(s: impl Fn([f32; 2]) -> [f32; 4]) -> [f32; 4] {
 }
 
 /// The composite at pixel centre `p`: the blur inside the rounded rect, cut by the clip, at the
-/// record's opacity.
-pub(super) fn composite(b: &Blurred, i: &Instance, clip: &Clip, p: [f32; 2]) -> [f32; 4] {
+/// record's opacity, and that coverage, by which it replaces what is drawn under it.
+pub(super) fn composite(b: &Blurred, i: &Instance, clip: &Clip, p: [f32; 2]) -> ([f32; 4], f32) {
     let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
     let d = sd_rounded([p[0] - i.rect[0] - half[0], p[1] - i.rect[1] - half[1]], half, i.radii);
     let cov = (0.5 - d).clamp(0.0, 1.0) * clip.alpha(p) * i.fill[3];
     let col = b.up.sample([(p[0] - b.place[0]) / b.place[2], (p[1] - b.place[1]) / b.place[3]]);
-    col.map(|v| v * cov)
+    (col.map(|v| v * cov), cov)
 }

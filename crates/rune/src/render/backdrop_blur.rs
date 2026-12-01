@@ -129,6 +129,29 @@ pub(crate) const BLUR_WGSL: &str = super::uber_wgsl::BACKDROP_BLUR;
 /// The composite's shader: the clip helpers, then `backdrop_composite.wgsl`.
 pub(crate) fn composite_wgsl() -> String { format!("{CLIP_WGSL}\n{}", super::uber_wgsl::BACKDROP_COMPOSITE) }
 
+/// The cover pass's fragment: the composite's coverage alone, appended to `composite_wgsl` in a
+/// module of its own so the composite's WGSL, and the DX12 bytecode compiled from it, stay as
+/// they are.
+const COVER_FS: &str = "
+@fragment
+fn fs_cover(i: Out) -> @location(0) vec4<f32> {
+    let screen = i.pos.xy + projection.xy;
+    let half = i.rect.zw * 0.5;
+    let d = sd_rounded(screen - (i.rect.xy + half), half, i.radii);
+    return vec4<f32>(clamp(0.5 - d, 0.0, 1.0) * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * i.alpha);
+}
+";
+
+/// A backdrop blur's two draws into one target format. `cover` scales what is already drawn
+/// under the record by one minus its coverage, then `add` adds the blur at that coverage, so
+/// the blur replaces the backdrop instead of drawing over it: where the backdrop is
+/// translucent (a transparent window, or above a native material) none of it shows through
+/// unblurred.
+pub(super) struct Composite {
+    cover: wgpu::RenderPipeline,
+    add: wgpu::RenderPipeline,
+}
+
 fn composite_from_wgsl(device: &wgpu::Device, wgsl: &str) -> super::dxbc::Shaders {
     super::dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("backdrop blur composite"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) }))
 }
@@ -144,7 +167,7 @@ pub(super) struct WarmedBackdropBlur {
     /// The composite's stages: precompiled (`composite_precompiled`) or from WGSL.
     composite: super::dxbc::Shaders,
     composite_precompiled: bool,
-    composites: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    composites: Vec<(wgpu::TextureFormat, Composite)>,
     sampler: wgpu::Sampler,
 }
 
@@ -250,39 +273,49 @@ fn ensure_composite_in(
     composite_layout: &wgpu::PipelineLayout,
     composite: &mut super::dxbc::Shaders,
     composite_precompiled: &mut bool,
-    composites: &mut Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    composites: &mut Vec<(wgpu::TextureFormat, Composite)>,
     format: wgpu::TextureFormat,
 ) {
     if composites.iter().any(|(f, _)| *f == format) { return; }
-    let make = |shaders: &super::dxbc::Shaders| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("backdrop blur composite"),
-        layout: Some(composite_layout),
-        vertex: wgpu::VertexState {
-            module: &shaders.vertex,
-            entry_point: Some("vs"),
-            compilation_options: Default::default(),
-            buffers: &[Some(metallib::uber_vertex_layout())],
-        },
-        primitive: metallib::uber_primitive(),
-        depth_stencil: None,
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: &shaders.fragment,
-            entry_point: Some("fs"),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(super::blend_state(Blend::SourceOver)),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: None,
+    let make = |vertex: &wgpu::ShaderModule, module: &wgpu::ShaderModule, entry, src_factor, dst_factor| {
+        let component = wgpu::BlendComponent { src_factor, dst_factor, operation: wgpu::BlendOperation::Add };
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("backdrop blur composite"),
+            layout: Some(composite_layout),
+            vertex: wgpu::VertexState {
+                module: vertex,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(metallib::uber_vertex_layout())],
+            },
+            primitive: metallib::uber_primitive(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState { color: component, alpha: component }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let cover_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("backdrop blur cover"),
+        source: wgpu::ShaderSource::Wgsl(format!("{}\n{COVER_FS}", composite_wgsl()).into()),
     });
+    use wgpu::BlendFactor::{One, OneMinusSrcAlpha, Zero};
+    let cover = make(&cover_module, &cover_module, "fs_cover", Zero, OneMinusSrcAlpha);
+    let add = |shaders: &super::dxbc::Shaders| make(&shaders.vertex, &shaders.fragment, "fs", One, One);
     #[cfg(target_os = "windows")]
     if *composite_precompiled {
-        if let Some(pipeline) = super::dxbc::checked(device, "backdrop blur composite", "compiling WGSL", || make(composite)) {
-            composites.push((format, pipeline));
+        if let Some(add) = super::dxbc::checked(device, "backdrop blur composite", "compiling WGSL", || add(composite)) {
+            composites.push((format, Composite { cover, add }));
             return;
         }
         *composite = composite_from_wgsl(device, &composite_wgsl());
@@ -290,8 +323,8 @@ fn ensure_composite_in(
     }
     #[cfg(not(target_os = "windows"))]
     let _ = composite_precompiled;
-    let pipeline = make(composite);
-    composites.push((format, pipeline));
+    let add = add(composite);
+    composites.push((format, Composite { cover, add }));
 }
 
 pub(super) struct BackdropBlur {
@@ -303,7 +336,7 @@ pub(super) struct BackdropBlur {
     /// The composite's stages: precompiled (`composite_precompiled`) or from WGSL.
     composite: super::dxbc::Shaders,
     composite_precompiled: bool,
-    composites: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    composites: Vec<(wgpu::TextureFormat, Composite)>,
     sampler: wgpu::Sampler,
     dummy: wgpu::TextureView,
     uniforms: wgpu::Buffer,
@@ -559,6 +592,13 @@ impl Renderer {
                 } else {
                     (inside, [1.0, 1.0, 0.0, 0.0])
                 };
+                // Clamp taps to the centres of the region's edge texels, so filtering never mixes
+                // in a texel outside it: the composite replaces the backdrop, so a transparent
+                // texel there would show as a dark fringe at the window's edges. The slot's up
+                // pass reads level m + 1, its coarsest source; the first down pass, the backdrop.
+                let texel = if m == MIPS as usize { [1.0 / held[0], 1.0 / held[1]] }
+                    else { [0, 1].map(|k| (2u32 << (m + 1)) as f32 / extent[k]) };
+                let region = [region[0] + texel[0] * 0.5, region[1] + texel[1] * 0.5, region[2] - texel[0] * 0.5, region[3] - texel[1] * 0.5];
                 let level = Level { w: [if m + 1 == n { share } else { 1.0 }, 0.0, 0.0, 0.0], region, map, place };
                 let at = (slot * SLOTS + m) * SLOT as usize;
                 levels_data[at..at + std::mem::size_of::<Level>()].copy_from_slice(bytemuck::bytes_of(&level));
@@ -575,7 +615,7 @@ impl Renderer {
         let Some(blur) = &self.backdrop_blur else { return };
         let Ok(k) = blur.records.binary_search_by_key(&at, |r| r.at) else { return };
         let record = &blur.records[k];
-        let (Some((_, composite)), Some(pyramid)) = (blur.composites.iter().find(|(f, _)| *f == format), &blur.pyramid) else { return };
+        let (Some((_, Composite { cover, add })), Some(pyramid)) = (blur.composites.iter().find(|(f, _)| *f == format), &blur.pyramid) else { return };
         let (origin, size) = self.target_frame(target);
         let (r, c) = (instance.rect, instance.clip);
         let edge = |v: f32, o: f32, max: u32| (v - o).clamp(0.0, max as f32) as u32;
@@ -595,11 +635,13 @@ impl Renderer {
                 None => &self.bind_group,
             };
             pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
-            pass.set_pipeline(composite);
-            pass.set_bind_group(0, bind, &[]);
-            pass.set_bind_group(1, &pyramid.result, &[((record.slot * SLOTS) as u64 * SLOT) as u32]);
-            pass.set_vertex_buffer(0, self.instances.slice(..));
-            pass.draw(0..4, at..at + 1);
+            for pipeline in [cover, add] {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, bind, &[]);
+                pass.set_bind_group(1, &pyramid.result, &[((record.slot * SLOTS) as u64 * SLOT) as u32]);
+                pass.set_vertex_buffer(0, self.instances.slice(..));
+                pass.draw(0..4, at..at + 1);
+            }
         }
         pass.set_scissor(scope, size);
     }
