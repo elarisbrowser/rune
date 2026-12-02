@@ -261,7 +261,8 @@ pub(crate) fn reattach(panel: &NSPanel) -> bool {
 pub(crate) fn set_host(source: &NSWindow, host: Option<&NSWindow>) {
     let host = host.map_or(0, |h| h as *const NSWindow as usize);
     let key = source as *const NSWindow as usize;
-    let _ = WINDOWS.try_with(|w| if let Some(entry) = w.borrow_mut().get_mut(&key) { entry.host = host; });
+    // Fails only while the main thread's locals are torn down, when the table is gone anyway.
+    WINDOWS.try_with(|w| if let Some(entry) = w.borrow_mut().get_mut(&key) { entry.host = host; }).ok();
 }
 
 /// Whether `reattach` returned `panel`'s view since the last call.
