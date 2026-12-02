@@ -114,7 +114,7 @@ impl SharedCore {
     fn set_span_edge(&self, span: bool) { self.request(|q| q.span_edge = Some(span)); }
     fn surface_stats(&self) -> crate::SurfaceStats { crate::frame::surface_stats::read(&self.stats) }
     fn show(&self) { self.request(|q| q.visibility = Some(Visibility::Show(Duration::ZERO))); }
-    fn hide(&self) { self.request(|q| q.visibility = Some(Visibility::Hide(Duration::ZERO))); }
+    pub(in crate::overlay) fn hide(&self) { self.request(|q| q.visibility = Some(Visibility::Hide(Duration::ZERO))); }
     fn fade_in(&self, duration: Duration) { self.request(|q| q.visibility = Some(Visibility::Show(duration))); }
     fn fade_out(&self, duration: Duration) { self.request(|q| q.visibility = Some(Visibility::Hide(duration))); }
     fn set_macos_level(&self, level: isize) { self.request(|q| q.macos_level = Some(level)); }

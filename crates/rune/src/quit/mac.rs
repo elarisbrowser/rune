@@ -63,8 +63,6 @@ unsafe extern "C" {
 const TERMINATE_NOW: usize = 1;
 /// `NSTerminateCancel` for the legacy synchronous quit guard.
 const TERMINATE_CANCEL: usize = 0;
-/// `NSTerminateCancel` for the legacy synchronous quit guard.
-const TERMINATE_CANCEL: usize = 0;
 /// `NSTerminateLater`.
 const TERMINATE_LATER: usize = 2;
 

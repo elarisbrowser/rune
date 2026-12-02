@@ -45,7 +45,7 @@ impl Window {
             shared,
             shared_defaults: Some(defaults),
             comp: None,
-            on_close_request: spec.on_close_request,
+            on_close_request: spec.on_close_request.map(crate::CloseRequestHook::response),
             on_quit_request: None,
             on_close: spec.on_close,
             on_reopen: None,

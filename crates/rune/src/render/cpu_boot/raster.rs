@@ -297,10 +297,9 @@ impl Painter<'_, '_> {
             return;
         }
         let s = self.slot(x, y);
-        let half = self.scene.half;
         let d = &mut self.layers[self.depth - 1].px[s];
-        let kept = f16x4(d.map(|v| v * (1.0 - cov)), half);
-        *d = f16x4(std::array::from_fn(|ch| kept[ch] + c[ch]), half);
+        let kept = f16x4(d.map(|v| v * (1.0 - cov)));
+        *d = f16x4(std::array::from_fn(|ch| kept[ch] + c[ch]));
     }
 
     fn put_span(&mut self, x0: u32, x1: u32, y: u32, c: [f32; 4]) {

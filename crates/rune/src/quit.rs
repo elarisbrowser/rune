@@ -45,6 +45,8 @@ pub fn set_guard(f: impl Fn() -> bool + 'static) {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn guard_allows() -> bool {
     GUARD.with(|guard| guard.borrow().as_ref().is_none_or(|f| f()))
+}
+
 /// Why the application was asked to quit or is quitting.
 ///
 /// Read with [`quit_reason`] inside [`App::on_quit_request`](crate::App::on_quit_request),
