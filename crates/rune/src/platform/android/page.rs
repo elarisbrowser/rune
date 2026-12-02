@@ -176,7 +176,7 @@ impl PageEntry {
         let start_visible = spec.options.visible;
         let transparent = spec.options.transparent;
         let color_scheme = spec.color_scheme;
-        let on_close_request = spec.on_close_request;
+        let on_close_request = spec.on_close_request.map(crate::CloseRequestHook::response);
         let on_close = spec.on_close;
         let on_created = spec
             .on_created

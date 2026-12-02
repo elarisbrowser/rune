@@ -511,11 +511,11 @@ mod tests {
             let unbridged: NSRect = msg_send![window, convertRectToScreen: caret];
             assert_eq!(unbridged, from_super, "unbridged window falls back to super");
 
-            WINDOWS.with(|w| w.borrow_mut().insert(window as usize, Source { view: view as usize, panel: panel as usize, ordinary: false }));
+            WINDOWS.with(|w| w.borrow_mut().insert(window as usize, Source { view: view as usize, panel: panel as usize, ordinary: false, host: 0 }));
             let overlay: NSRect = msg_send![window, convertRectToScreen: caret];
             assert_eq!(overlay, from_panel, "overlay panel forwards convertRectToScreen: to the panel");
 
-            WINDOWS.with(|w| w.borrow_mut().insert(window as usize, Source { view: view as usize, panel: panel as usize, ordinary: true }));
+            WINDOWS.with(|w| w.borrow_mut().insert(window as usize, Source { view: view as usize, panel: panel as usize, ordinary: true, host: 0 }));
             let ordinary: NSRect = msg_send![window, convertRectToScreen: caret];
             assert_eq!(ordinary, from_panel, "ordinary adopted panel forwards convertRectToScreen: to the panel");
 
