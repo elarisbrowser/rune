@@ -153,6 +153,40 @@ impl InputModelFlags {
     }
 }
 
+/// A line of a field's text as the app lays it out and draws it ([`El::text_geometry`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextGeometryLine {
+    /// Its bytes in the field's shown text: the value, with an input method's composition at the
+    /// caret. The lines cover it in order, each keeping the space or line break it ends at.
+    pub range: std::ops::Range<usize>,
+    /// Its box `[x, y, w, h]`, in points from the field's top-left.
+    pub rect: [f32; 4],
+    /// Where the caret goes before each of its characters and after the last, in points from the
+    /// field's left: one more than its characters.
+    pub carets: Vec<f32>,
+}
+
+impl TextGeometryLine {
+    /// The caret before byte `at` of `content` in `lines`: `[x, y, h]` in the field's points. A
+    /// byte where one line ends and the next begins is the next line's start; the text's end is
+    /// the last line's.
+    pub(crate) fn caret(lines: &[TextGeometryLine], content: &str, at: usize) -> Option<[f32; 3]> {
+        let l = lines.iter().find(|l| at >= l.range.start && at < l.range.end).or_else(|| lines.iter().rev().find(|l| at >= l.range.start && at <= l.range.end))?;
+        let k = content.get(l.range.start..at.min(content.len()))?.chars().count();
+        let x = *l.carets.get(k).or(l.carets.last())?;
+        Some([x, l.rect[1], l.rect[3]])
+    }
+
+    /// The caret after a run of text ending at byte `at`: where a line ends and the next begins,
+    /// the end of the line the run is on, not the next line's start.
+    pub(crate) fn caret_end(lines: &[TextGeometryLine], content: &str, at: usize) -> Option<[f32; 3]> {
+        let Some(l) = lines.iter().find(|l| at > l.range.start && at <= l.range.end) else { return Self::caret(lines, content, at) };
+        let k = content.get(l.range.start..at.min(content.len()))?.chars().count();
+        let x = *l.carets.get(k).or(l.carets.last())?;
+        Some([x, l.rect[1], l.rect[3]])
+    }
+}
+
 /// A text field bound to a [`TextEdit`] in app state.
 #[derive(Clone)]
 pub struct InputSpec {
@@ -167,15 +201,22 @@ pub struct InputSpec {
     pub selection: Color,
     /// One unwrapped line that scrolls sideways to keep the caret visible, like `<input>`.
     pub single_line: bool,
+    /// [`El::max_len`]: the most characters the field takes.
+    pub(crate) max_len: Option<usize>,
     /// `placeholder_color`, `caret` and `selection` came from [`El::placeholder`], [`El::caret`]
     /// and [`El::selection_color`]; otherwise they follow the field's text colour ([`El::color`],
     /// else [`Cx::foreground`](crate::Cx::foreground), else white).
     pub(crate) placeholder_inked: bool,
     pub(crate) caret_inked: bool,
+    /// [`El::caret_blink`]: whether the focused caret blinks (on by default).
+    pub(crate) caret_blink: bool,
     pub(crate) selection_inked: bool,
     pub(crate) model_flags: InputModelFlags,
     pub(crate) revealed_override: Option<bool>,
     pub(crate) line_home_end_override: Option<bool>,
+    pub(crate) concealed_override: Option<Vec<std::ops::Range<usize>>>,
+    pub(crate) replacements_override: Option<Vec<(std::ops::Range<usize>, String)>>,
+    pub(crate) byte_order_override: Option<bool>,
     pub(crate) decorations: Vec<Span>,
     /// [`El::strike`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) decoration_strikes: Vec<(u32, u32, Option<Color>)>,
@@ -183,7 +224,10 @@ pub struct InputSpec {
     pub(crate) decoration_overlines: Vec<(u32, u32, Option<Color>)>,
     /// [`El::line_fills`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) line_fills: Vec<LineFill>,
+    /// [`El::line_widget`] slots anchored at model bytes of `edit.text`, shifted across IME preedit.
+    pub(crate) line_widgets: Vec<crate::text::LineWidgetRun>,
     pub(crate) rich_style: crate::edit::RichStyle,
+    pub(crate) code_block_style: crate::edit::CodeBlockStyle,
     pub(crate) pill_icon: Option<PillIconFn>,
     pub(crate) pill_image: Option<PillImageFn>,
     pub(crate) pill_inline_image: Option<PillInlineImageFn>,
@@ -211,6 +255,8 @@ pub struct InputSpec {
     pub(crate) input_mode: InputMode,
     /// [`El::autofill`]: browser/OS autofill hint (HTML `autocomplete`).
     pub(crate) autofill: Option<Autofill>,
+    /// [`El::text_geometry`]: where the app draws the field's characters.
+    pub(crate) geometry: Option<std::sync::Arc<[TextGeometryLine]>>,
 }
 
 impl std::fmt::Debug for InputSpec {
@@ -247,6 +293,9 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         t.wrap = true;
         t.wrap_anywhere = edit.is_secure();
         t.redacted = edit.is_secure();
+        if edit.is_byte_order() {
+            t.dir = TextDir::ByteOrder;
+        }
     }
     e.cold_mut().input = Some(Box::new(InputSpec {
         animate_layout: false,
@@ -257,17 +306,24 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         caret: Color::WHITE,
         selection: DEFAULT_SELECTION,
         single_line: false,
+        max_len: None,
         placeholder_inked: false,
         caret_inked: false,
+        caret_blink: true,
         selection_inked: false,
         model_flags,
         revealed_override: None,
         line_home_end_override: None,
+        concealed_override: None,
+        replacements_override: None,
+        byte_order_override: None,
         decorations: Vec::new(),
         decoration_strikes: Vec::new(),
         decoration_overlines: Vec::new(),
         line_fills: Vec::new(),
+        line_widgets: Vec::new(),
         rich_style: crate::edit::RichStyle::default(),
+        code_block_style: crate::edit::CodeBlockStyle::DEFAULT,
         pill_icon: None,
         pill_image: None,
         pill_inline_image: None,
@@ -289,6 +345,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         selection_style: None,
         input_mode: InputMode::Text,
         autofill: None,
+        geometry: None,
     }));
     e.sync_input_pills();
     e.sync_input_rich();
@@ -315,6 +372,19 @@ pub fn edit_access<S, F: for<'a> Fn(&'a mut S) -> &'a mut TextEdit>(f: F) -> F {
 }
 
 impl El {
+    /// The most characters this text field takes (Unicode scalar values, as PDF's `MaxLen`
+    /// counts them), kept by the field itself as HTML's `maxlength`: typing past it does
+    /// nothing, and a paste or an input method's commit is cut to fit, at a grapheme's edge. A
+    /// composition shows in full while it's composed; only what's committed is cut. Rich paste
+    /// takes the plain text. Text the app sets longer stays, only kept from growing.
+    pub fn max_len(mut self, n: usize) -> Self {
+        if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            i.max_len = Some(n);
+            i.edit.set_max_len(Some(n));
+        }
+        self
+    }
+
     /// On the root or around text fields: the app's spell checking setting, `on`, which the
     /// fields' menus show as a Spellcheck item with a check mark, as a browser's do. Picking it
     /// calls `f` with the setting flipped; the app keeps it and passes it to its fields'
@@ -344,13 +414,19 @@ impl El {
         self.cold_mut().a11y.secure = true;
         if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
             input.edit.set_secure(true);
+            input.concealed_override = None;
+            input.replacements_override = None;
             let single = input.single_line;
+            let dropped: Vec<usize> = input.line_widgets.drain(..).map(|w| w.child as usize).collect();
             if let Some(text) = &mut self.text {
                 text.replace_content(input.edit.display().0);
                 text.redacted = true;
                 if !single {
                     text.wrap_anywhere = true;
                 }
+            }
+            if !dropped.is_empty() {
+                self.drop_widget_children(dropped);
             }
             self.sync_input_pills();
             self.sync_input_rich();

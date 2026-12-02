@@ -42,7 +42,7 @@ pub(super) struct Renderer {
     pub(super) next_source: Cell<usize>,
     /// The next diff fence index, advanced at each [`Block::Diff`] in document order.
     pub(super) next_diff: Cell<usize>,
-    pub(super) tasks: Rc<[Option<(bool, usize)>]>,
+    pub(super) tasks: Rc<[Option<(TaskState, usize)>]>,
     /// The next of `tasks`, advanced at each list item in document order.
     pub(super) next_task: Cell<usize>,
     pub(super) current_block_key: RefCell<Rc<str>>,
@@ -59,9 +59,12 @@ pub(super) struct Renderer {
     pub(super) link_favicon: Option<link_icon::FaviconWire>,
     /// `Markdown::emoji`.
     pub(super) emoji: Option<emoji::EmojiWire>,
-    /// `Markdown::images` and `Markdown::on_image`.
+    /// `Markdown::images`, `Markdown::image_frame` and `Markdown::missing_image`.
     pub(super) images: Option<image::ImageWire>,
     pub(super) on_image: Option<image::ImagePress>,
+    pub(super) missing_image: MissingImage,
+    /// `Markdown::trailing_on_last_line`, taken once when rendering the top-level document.
+    pub(super) trailing_last_line: RefCell<Option<(f32, El)>>,
     /// Where the blocks being drawn sit: list depth and a quote's text colour.
     pub(super) flow: Cell<Flow>,
 }
@@ -87,7 +90,7 @@ pub(super) struct Flow {
 pub(super) enum Lead {
     Bullet,
     Number(u64),
-    Task(bool),
+    Task(TaskState),
 }
 
 impl Lead {
@@ -95,7 +98,7 @@ impl Lead {
         match self {
             Lead::Bullet => "- ".into(),
             Lead::Number(n) => format!("{n}. "),
-            Lead::Task(done) => if done { "- [x] ".into() } else { "- [ ] ".into() },
+            Lead::Task(state) => format!("- {} ", state.marker()),
         }
     }
 
@@ -110,26 +113,39 @@ impl Lead {
 
 /// The keys [`Renderer::blocks`] gives `n` blocks.
 pub(super) fn rendered_keys(n: usize, keys: &[String]) -> Vec<String> {
-    let mut used = Vec::new();
-    (0..n).map(|i| if keys.is_empty() { format!("b{i}") } else { block_key(i, keys, &mut used) }).collect()
-}
-
-fn block_key(i: usize, keys: &[String], used: &mut Vec<String>) -> String {
-    if let Some(k) = keys.get(i).filter(|k| !k.is_empty() && !used.iter().any(|u| u == *k)) {
-        used.push(k.clone());
-        return k.clone();
+    if keys.is_empty() {
+        return (0..n).map(|i| format!("b{i}")).collect();
     }
-    let taken = |cand: &str, used: &[String]| {
-        used.iter().any(|u| u == cand) || keys.get(i + 1..).is_some_and(|rest| rest.iter().any(|k| k == cand))
-    };
-    let mut cand = format!("b{i}");
-    let mut n = 0usize;
-    while taken(&cand, used) {
-        cand = format!("b{n}");
-        n += 1;
+    let mut remaining: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(keys.len());
+    for k in keys {
+        if !k.is_empty() {
+            *remaining.entry(k.as_str()).or_insert(0) += 1;
+        }
     }
-    used.push(cand.clone());
-    cand
+    let mut used: std::collections::HashSet<std::borrow::Cow<'_, str>> =
+        std::collections::HashSet::with_capacity(n);
+    let mut next_n = 0usize;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        if let Some(k) = keys.get(i).map(String::as_str).filter(|k| !k.is_empty()) {
+            if let Some(rem) = remaining.get_mut(k) {
+                *rem -= 1;
+            }
+            if used.insert(std::borrow::Cow::Borrowed(k)) {
+                out.push(k.to_owned());
+                continue;
+            }
+        }
+        let mut cand = format!("b{i}");
+        while used.contains(cand.as_str()) || remaining.get(cand.as_str()).is_some_and(|&c| c > 0) {
+            cand = format!("b{next_n}");
+            next_n += 1;
+        }
+        used.insert(std::borrow::Cow::Owned(cand.clone()));
+        out.push(cand);
+    }
+    out
 }
 
 /// (margin-top, margin-bottom) per block, collapsed like CSS margins.
@@ -209,8 +225,4 @@ fn collapsed_bottom(mut b: &Block, s: &MarkdownStyle, mut i: usize, mut in_item:
     }
 }
 
-pub(super) fn hash_of(v: impl Hash) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    v.hash(&mut h);
-    h.finish()
-}
+pub(super) use crate::syntax::hash_of;

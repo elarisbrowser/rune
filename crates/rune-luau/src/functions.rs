@@ -11,7 +11,7 @@ use crate::card::error_card;
 use crate::script::{Inner, LogLevel, Reload, take_root};
 use crate::sources::{Compiled, Sources};
 use crate::task;
-use crate::ui::view::mix;
+use crate::ui::view::{mix, mix_salt};
 use crate::ui::{attach, with_frame};
 use crate::{ErrorKind, Script, ScriptError};
 
@@ -42,7 +42,8 @@ impl Script {
         let i = &self.inner;
         i.dark.set(dark);
         let id = format!("{}{id}", i.prefix);
-        rune::memo::memo_with_hash(id.clone(), mix(version, i.salt.get()), || i.render_with::<S>(dark, f, args).key(id))
+        let salt = mix_salt(i.salt.get(), dark, i.effective_reduced_motion());
+        rune::memo::memo_with_hash(id.clone(), mix(version, salt), || i.render_with::<S>(dark, f, args).key(id))
     }
 
     /// Renders `f(view, args...)` once, outside any memo, and returns the error instead of the
@@ -141,7 +142,7 @@ impl Inner {
             return Err(err.clone());
         }
         let Some(vm) = self.vm() else { return Err(ScriptError::new(ErrorKind::Missing, "the script isn't running")) };
-        let reduced_motion = self.reduced_motion.get();
+        let reduced_motion = self.effective_reduced_motion();
         let env = self.env(&vm, dark, reduced_motion);
         let built = with_frame(attach::<S>(), env.clone(), || {
             self.timed(&vm, |vm| {

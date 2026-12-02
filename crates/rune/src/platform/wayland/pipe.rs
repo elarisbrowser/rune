@@ -14,7 +14,7 @@ use crate::time::Instant;
 /// rounding sub-millisecond remainders up to 1 ms and clamping to `i32::MAX`.
 pub(crate) fn timeout_ms(remaining: Duration) -> i32 {
     let millis = remaining.as_millis();
-    let rounded = if remaining.subsec_nanos() % 1_000_000 != 0 {
+    let rounded = if !remaining.subsec_nanos().is_multiple_of(1_000_000) {
         millis.saturating_add(1)
     } else {
         millis
@@ -121,12 +121,15 @@ pub(crate) mod unix {
     use super::{Driver, Poll, Read, ReadOutcome, read_bounded};
 
     /// Bound on joining a signalled watch or pipe worker thread during teardown.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
     pub(crate) const THREAD_JOIN_BOUND: Duration = Duration::from_millis(500);
 
     /// Completion signal paired with a `JoinHandle` so teardown can do a real bounded join.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
     #[derive(Clone)]
     pub(crate) struct DoneFlag(Arc<(Mutex<bool>, Condvar)>);
 
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
     impl DoneFlag {
         pub(crate) fn new() -> (Self, Self) {
             let inner = Arc::new((Mutex::new(false), Condvar::new()));
@@ -154,6 +157,7 @@ pub(crate) mod unix {
     }
 
     /// Marks `DoneFlag` on drop so the signal fires even if the worker thread unwinds.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
     pub(crate) struct SignalOnDrop(pub(crate) DoneFlag);
 
     impl Drop for SignalOnDrop {
@@ -163,6 +167,7 @@ pub(crate) mod unix {
     }
 
     /// Waits up to `bound` for `done` to fire, then performs a real `JoinHandle::join`.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
     pub(crate) fn join_bounded(
         handle: std::thread::JoinHandle<()>,
         done: &DoneFlag,
@@ -215,10 +220,22 @@ pub(crate) mod unix {
                     }
                 }
                 // SAFETY: both descriptors are newly created and owned exclusively by `StopSignal`.
-                Some(Self {
-                    read: unsafe { OwnedFd::from_raw_fd(fds[0]) },
-                    write: unsafe { OwnedFd::from_raw_fd(fds[1]) },
-                })
+                let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+                Some(Self { read, write })
+            }
+        }
+
+        #[cfg_attr(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))), allow(dead_code))]
+        #[allow(unsafe_code)]
+        pub(crate) fn drain(&self) {
+            let fd = self.poll_fd();
+            let mut buf = [0u8; 64];
+            loop {
+                // SAFETY: `fd` is an open non-blocking descriptor owned by `self` and `buf` is writable.
+                let ret = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if ret <= 0 {
+                    break;
+                }
             }
         }
 

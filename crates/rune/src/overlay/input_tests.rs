@@ -17,16 +17,17 @@ fn wayland_layer_recreates_only_when_target_display_changes() {
     let out_a = DisplayTarget::Native(NativeDisplayId::Wayland(7));
     let out_b = DisplayTarget::Native(NativeDisplayId::Wayland(8));
 
-    // Placement updates (Rect, Edge, FullScreen, and None) stay on the live layer surface.
+    // Placement updates (Rect, Edge, FullScreen, AtPointer, and None) stay on the live layer surface.
     for placement in [
         Some(OverlayPlacement::Rect { x: 24.0, y: 48.0, width: 240.0, height: 64.0 }),
         Some(OverlayPlacement::Edge { edge: ScreenEdge::Bottom, margin: 16.0, align: Align::End, inset: 12.0 }),
         Some(OverlayPlacement::FullScreen),
+        Some(OverlayPlacement::AtPointer { offset: (8.0, 12.0) }),
         None,
     ] {
         let req = requests_after(|h| h.set_placement(placement));
-        assert!(!should_recreate_layer(&primary, &req, true), "placement {placement:?} must update in place");
-        assert!(!should_recreate_layer(&out_a, &req, true), "placement {placement:?} on a targeted output must update in place");
+        assert!(!should_recreate_layer(&primary, crate::WaylandLayer::Overlay, true, &req, true), "placement {placement:?} must update in place");
+        assert!(!should_recreate_layer(&out_a, crate::WaylandLayer::Overlay, true, &req, true), "placement {placement:?} on a targeted output must update in place");
     }
 
     // Re-specifying the same target display (with or without a new placement) also updates in place.
@@ -34,21 +35,21 @@ fn wayland_layer_recreates_only_when_target_display_changes() {
         h.set_display(out_a.clone());
         h.set_placement(Some(OverlayPlacement::Rect { x: 10.0, y: 10.0, width: 100.0, height: 40.0 }));
     });
-    assert!(!should_recreate_layer(&out_a, &same, true), "same display must not recreate the layer");
+    assert!(!should_recreate_layer(&out_a, crate::WaylandLayer::Overlay, true, &same, true), "same display must not recreate the layer");
 
     // Switching to another display must recreate the layer because wl_output is fixed at creation.
     let to_a = requests_after(|h| h.set_display(out_a.clone()));
-    assert!(should_recreate_layer(&primary, &to_a, true));
-    assert!(!should_recreate_layer(&primary, &to_a, false), "non-layer backings never recreate a layer");
+    assert!(should_recreate_layer(&primary, crate::WaylandLayer::Overlay, true, &to_a, true));
+    assert!(!should_recreate_layer(&primary, crate::WaylandLayer::Overlay, true, &to_a, false), "non-layer backings never recreate a layer");
 
     let to_b_with_placement = requests_after(|h| {
         h.set_display(out_b.clone());
         h.set_placement(Some(OverlayPlacement::FullScreen));
     });
-    assert!(should_recreate_layer(&out_a, &to_b_with_placement, true));
+    assert!(should_recreate_layer(&out_a, crate::WaylandLayer::Overlay, true, &to_b_with_placement, true));
 
     let back_to_primary = requests_after(|h| h.set_display(primary.clone()));
-    assert!(should_recreate_layer(&out_a, &back_to_primary, true));
+    assert!(should_recreate_layer(&out_a, crate::WaylandLayer::Overlay, true, &back_to_primary, true));
 }
 
 #[test]
@@ -914,4 +915,83 @@ fn overlay_immediate_keyboard_dispatch_respects_policy_and_key_policy() {
     let next = crate::time::now() + std::time::Duration::from_millis(16);
     imm.step_frame(next, false);
     assert_eq!(imm.rt.state, vec![Key::Enter]);
+}
+
+#[test]
+fn overlay_immediate_pointer_dispatch_respects_policy_and_input_policy() {
+    use crate::overlay::{Overlay, Presence};
+    use crate::{AppSpec, OverlayInput, OverlayOptions, OverlaySpec, PointerButton, PointerInput, el};
+
+    let app = AppSpec::new("app", (400.0, 200.0), || (), |_, _| el());
+    let view = |_: &Vec<&'static str>, _: &mut crate::Cx<Vec<&'static str>>| {
+        el().key("btn")
+            .size(200.0, 80.0)
+            .on_any_press(|log: &mut Vec<&'static str>, _, _, _| log.push("down"))
+            .on_press(|log: &mut Vec<&'static str>| log.push("up"))
+    };
+
+    // 1. Default Batched policy does not drain immediately.
+    let batched_spec = OverlaySpec::new("ov-ptr-batched", (200.0, 80.0), view)
+        .options(OverlayOptions { input: OverlayInput::All, ..Default::default() });
+    assert_eq!(batched_spec.pointer_dispatch, crate::PointerDispatch::Batched);
+    let (mut batched, _h) = Overlay::new(batched_spec, Vec::new(), &app);
+    batched.presence = Presence::Shown { occluded: false };
+    batched.rt.frame(0.0);
+    batched.left_button(true, Some((20.0, 20.0)));
+    batched.left_button(false, Some((20.0, 20.0)));
+    assert!(!batched.dispatch_immediate_pointer());
+    assert!(batched.rt.state.is_empty());
+    assert!(batched.rt.has_input_waiting());
+
+    // 2. Immediate policy with OverlayInput::None ignores native pointer dispatch.
+    let none_spec = OverlaySpec::new("ov-ptr-none", (200.0, 80.0), view)
+        .options(OverlayOptions { input: OverlayInput::None, ..Default::default() })
+        .pointer_dispatch(crate::PointerDispatch::Immediate);
+    let (mut none_ov, handle_none) = Overlay::new(none_spec, Vec::new(), &app);
+    none_ov.presence = Presence::Shown { occluded: false };
+    none_ov.rt.frame(0.0);
+    none_ov.rt.pointer_move(20.0, 20.0);
+    none_ov.rt.pointer_down(20.0, 20.0);
+    none_ov.rt.pointer_up(20.0, 20.0);
+    assert!(!none_ov.dispatch_immediate_pointer());
+    assert!(none_ov.rt.state.is_empty());
+    // Clear queued native input before testing injected pointer on the same OverlayInput::None overlay.
+    none_ov.rt.frame(0.0);
+    none_ov.rt.state.clear();
+
+    // Injected presses under OverlayInput::None still drain immediately when Immediate is set.
+    handle_none.send_pointer(PointerInput::move_to(20.0, 20.0));
+    handle_none.send_pointer(PointerInput::down(20.0, 20.0, PointerButton::Primary));
+    handle_none.send_pointer(PointerInput::up(20.0, 20.0, PointerButton::Primary));
+    none_ov.drain_injected_pointers();
+    assert_eq!(none_ov.rt.state, vec!["down", "up"]);
+    assert!(!none_ov.rt.has_input_waiting());
+
+    // 3. Immediate policy with OverlayInput::All drains press and release on receipt without
+    //    double delivery and marks the overlay dirty / non-idle for the next paced draw.
+    let imm_spec = OverlaySpec::new("ov-ptr-imm", (200.0, 80.0), view)
+        .options(OverlayOptions { input: OverlayInput::All, ..Default::default() })
+        .pointer_dispatch(crate::PointerDispatch::Immediate);
+    let (mut imm, _h) = Overlay::new(imm_spec, Vec::new(), &app);
+    imm.presence = Presence::Shown { occluded: false };
+    imm.idle = true;
+    imm.dirty = false;
+    imm.rt.frame(0.0);
+    imm.left_button(true, Some((20.0, 20.0)));
+    assert!(imm.dispatch_immediate_pointer());
+    assert_eq!(imm.rt.state, vec!["down"]);
+    assert!(imm.dirty && !imm.idle, "overlay stays dirty so the next paced frame presents");
+
+    imm.idle = true;
+    imm.dirty = false;
+    imm.left_button(false, Some((20.0, 20.0)));
+    assert!(imm.dispatch_immediate_pointer());
+    assert_eq!(imm.rt.state, vec!["down", "up"]);
+    assert!(!imm.rt.has_input_waiting());
+    assert!(imm.dirty && !imm.idle);
+
+    // Next paced frame must not redeliver the press or release.
+    let next = crate::time::now() + std::time::Duration::from_millis(16);
+    imm.step_frame(next, false);
+    assert_eq!(imm.rt.state, vec!["down", "up"]);
 }

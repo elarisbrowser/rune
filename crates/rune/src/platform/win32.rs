@@ -13,7 +13,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT,
 };
 
+mod aspect_ratio;
 pub(crate) mod backdrop;
+mod clicks;
 mod cloak;
 pub(crate) mod dark_mode;
 pub(crate) mod dcomp_handover;
@@ -35,13 +37,19 @@ pub(crate) mod taskbar;
 pub(crate) mod touch_input;
 mod window_options;
 
+pub(crate) use aspect_ratio::AspectRatio;
 pub(crate) use cloak::Cloak;
+#[cfg(test)]
+pub(crate) use dpi_drag::{
+    MODAL_TICK_INTERVAL_MS, ModalTickEffect, ModalTickEvent, ModalTickState, step_modal_tick,
+};
+pub(crate) use dpi_drag::ModalDemand;
 pub(crate) use dpi_drag::follow_suggested_rect;
 pub(crate) use dpi_drag::in_size_move;
 pub(crate) use dpi_drag::register_resize_sync;
 pub(crate) use dpi_drag::run_in_paint;
+pub(crate) use dpi_drag::set_modal_tick_demand;
 pub(crate) use dpi_drag::set_resize_sync_active;
-pub(crate) use dpi_drag::set_resize_sync_tick;
 pub(crate) use dpi_drag::take_resize_sync_signal;
 pub(crate) use frame::CustomFrame;
 pub(crate) use frame::DragHitSync;
@@ -73,18 +81,12 @@ pub(crate) fn running_under_wine() -> bool {
     }
 }
 
-/// Loads a Windows system DLL from System32 only, never from the application directory or CWD.
-/// Rejects names containing path separators or drive prefixes.
-#[allow(unsafe_code)]
+/// Loads a Windows system DLL from System32 only, never from the application directory or CWD,
+/// caching successful `HMODULE` handles process-wide by ASCII-lowercased filename.
+/// Rejects names containing path separators, drive prefixes, or embedded NULs.
+/// Callers must not pass the returned handle to `FreeLibrary`.
 pub(crate) fn load_system_dll(name: &str) -> windows_sys::Win32::Foundation::HMODULE {
-    use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
-    if name.is_empty() || name.contains(['\\', '/', ':']) {
-        return std::ptr::null_mut();
-    }
-    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
-    // SAFETY: `wide` is NUL-terminated and `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts the search
-    // path to System32.
-    unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) }
+    rune_gpu::d3d11_interop::load_system_dll(name).map_or(std::ptr::null_mut(), |h| h.0)
 }
 
 pub(crate) fn hwnd(window: &winit::window::Window) -> Option<HWND> {
@@ -311,7 +313,7 @@ struct Input {
     hwnd: HWND,
     regions: RefCell<Vec<[f32; 4]>>,
     scale: Cell<f32>,
-    clicks: RefCell<VecDeque<(bool, (f32, f32))>>,
+    clicks: RefCell<VecDeque<clicks::Click>>,
     captured: Cell<bool>,
     visible: Cell<bool>,
     input: Cell<OverlayInput>,
@@ -392,10 +394,13 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
     if matches!(message, WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED) {
         crate::system_material::windows::notify_wm_setting_change();
     }
-    // SAFETY: forwards the unhandled message to the next procedure in this window's subclass chain.
     if refresh_theme {
-        dark_mode::with_system_theme_query_and_flush(|| unsafe { DefSubclassProc(hwnd, message, wparam, lparam) })
+        dark_mode::with_system_theme_query_and_flush(|| {
+            // SAFETY: forwards the unhandled message to the next procedure in this window's subclass chain.
+            unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+        })
     } else {
+        // SAFETY: forwards the unhandled message to the next procedure in this window's subclass chain.
         unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
     }
 }
@@ -478,7 +483,7 @@ impl OverlayWindow {
         } else { self.watch.take(); }
     }
     pub fn take_click(&self, down: bool) -> Option<(f32, f32)> {
-        self.input.clicks.borrow_mut().pop_front().filter(|(pressed, _)| *pressed == down).map(|(_, point)| point)
+        clicks::take_click(&mut self.input.clicks.borrow_mut(), down)
     }
     /// Clears native pointer capture when an OS drag takes over mouse-up.
     pub fn pointer_released(&self) {

@@ -15,23 +15,28 @@ pub(super) type Update<T> = Box<dyn FnOnce(&mut T, &mut Tx) -> bool + Send>;
 /// One-shot callback queued through `OverlayHandle::after_hidden`.
 pub(super) type AfterHidden<T> = Box<dyn FnOnce(&mut T, &mut Tx) + Send>;
 
-/// Pending `OverlayHandle::after_hidden` callbacks, plus whether the overlay is still open to
-/// receive them. Once `Closed` (when the overlay closes, terminates, or drops, or on a
-/// disconnected web handle), late callers drop `f` outside the mutex unrun.
-pub(super) enum AfterHiddenQueue<T> {
+/// Takes the answer to `OverlayHandle::activation_token`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) type TokenReply = Box<dyn FnOnce(Option<String>) + Send>;
+
+/// Pending handle callbacks (`OverlayHandle::update`, `after_hidden`, `activation_token`), plus
+/// whether the overlay is still open to receive them. Once `Closed` (when the overlay closes,
+/// terminates, or drops, or on a disconnected web handle), late callers receive `f` back to drop
+/// or answer outside the mutex.
+pub(super) enum Queue<F> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    Open(Vec<AfterHidden<T>>),
+    Open(Vec<F>),
     Closed,
 }
 
-impl<T> Default for AfterHiddenQueue<T> {
+impl<F> Default for Queue<F> {
     fn default() -> Self { Self::Open(Vec::new()) }
 }
 
-impl<T> AfterHiddenQueue<T> {
-    /// Queues `f` while open, or returns it back when closed so the caller drops it outside the
-    /// mutex without running it.
-    pub(super) fn push(&mut self, f: AfterHidden<T>) -> Option<AfterHidden<T>> {
+impl<F> Queue<F> {
+    /// Queues `f` while open, or returns it back when closed so the caller handles or drops it
+    /// outside the mutex.
+    pub(super) fn push(&mut self, f: F) -> Option<F> {
         match self {
             Self::Open(pending) => {
                 pending.push(f);
@@ -41,71 +46,17 @@ impl<T> AfterHiddenQueue<T> {
         }
     }
 
+    /// Takes every queued item while keeping the queue in its current state.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn take(&mut self) -> Vec<AfterHidden<T>> {
+    pub(super) fn take(&mut self) -> Vec<F> {
         match self {
             Self::Open(pending) => std::mem::take(pending),
             Self::Closed => Vec::new(),
         }
     }
 
-    pub(super) fn close(&mut self) -> Vec<AfterHidden<T>> {
-        match std::mem::replace(self, Self::Closed) {
-            Self::Open(pending) => pending,
-            Self::Closed => Vec::new(),
-        }
-    }
-}
-
-/// `OverlayHandle::request_keys` or `release_keys`; the latest of the two in a turn wins.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum KeyRequest {
-    Take,
-    Release,
-}
-
-/// Takes the answer to `OverlayHandle::activation_token`.
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) type TokenReply = Box<dyn FnOnce(Option<String>) + Send>;
-
-/// Pending `OverlayHandle::activation_token` replies, plus whether the overlay is still alive
-/// to answer them. Once `Closed` (when `OverlayCore` drops, terminates, or enters terminal GPU
-/// loss), late callers answer `None` immediately instead of hanging forever.
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) enum TokenQueue {
-    Open(Vec<TokenReply>),
-    Closed,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Default for TokenQueue {
-    fn default() -> Self { Self::Open(Vec::new()) }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl TokenQueue {
-    /// Queues `reply` while open, or returns it back when closed so the caller can invoke
-    /// `reply(None)` outside the requests mutex.
-    pub(super) fn push(&mut self, reply: TokenReply) -> Option<TokenReply> {
-        match self {
-            Self::Open(pending) => {
-                pending.push(reply);
-                None
-            }
-            Self::Closed => Some(reply),
-        }
-    }
-
-    /// Takes every queued reply while keeping the queue in its current state.
-    pub(super) fn take(&mut self) -> Vec<TokenReply> {
-        match self {
-            Self::Open(pending) => std::mem::take(pending),
-            Self::Closed => Vec::new(),
-        }
-    }
-
-    /// Transitions to `Closed` and returns every previously queued reply.
-    pub(super) fn close(&mut self) -> Vec<TokenReply> {
+    /// Transitions to `Closed` and returns every previously queued item.
+    pub(super) fn close(&mut self) -> Vec<F> {
         match std::mem::replace(self, Self::Closed) {
             Self::Open(pending) => pending,
             Self::Closed => Vec::new(),
@@ -113,12 +64,33 @@ impl TokenQueue {
     }
 
     #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        match self {
+            Self::Open(pending) => pending.is_empty(),
+            Self::Closed => true,
+        }
+    }
+
+    #[cfg(test)]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Open(pending) => pending.len(),
             Self::Closed => 0,
         }
     }
+}
+
+pub(super) type UpdateQueue<T> = Queue<Update<T>>;
+pub(super) type AfterHiddenQueue<T> = Queue<AfterHidden<T>>;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) type TokenQueue = Queue<TokenReply>;
+
+/// `OverlayHandle::request_keys` or `release_keys`; the latest of the two in a turn wins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum KeyRequest {
+    Take,
+    Release,
 }
 
 /// Source polled without blocking for one committed `OverlayHandle::activation_token` request.
@@ -237,7 +209,7 @@ impl ActivationTokens {
                 }
             }
             self.in_flight = remaining;
-            return completed;
+            completed
         }
         #[cfg(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
         {
@@ -258,7 +230,7 @@ impl ActivationTokens {
                     }
                 }
             }
-            return cancelled;
+            cancelled
         }
         #[cfg(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
         Vec::new()
@@ -297,6 +269,11 @@ pub(super) struct Requests {
     pub window_backdrop: Option<crate::WindowBackdrop>,
     pub exclude_from_capture: Option<bool>,
     pub xwayland_input: Option<bool>,
+    pub inhibit_idle: Option<bool>,
+    pub outside: Option<Option<crate::OutsideArea>>,
+    pub wayland_layer: Option<crate::WaylandLayer>,
+    pub exclusive_zone: Option<crate::ExclusiveZone>,
+    pub span_edge: Option<bool>,
     /// `OverlayHandle::activation_token` replies, started before this turn's show, hide, or
     /// `release_keys`, while the surface may still have the keys.
     #[cfg(not(target_arch = "wasm32"))]
@@ -401,6 +378,6 @@ impl OverlayCore {
         let support = self.native.as_mut().map(|native| native.set_capture_exclusion(exclude));
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let support: Option<crate::OverlaySupport> = None;
-        if let Some(support) = support { self.shared.native.lock().unwrap().1.capture_exclusion = support; }
+        if let Some(support) = support { crate::sync::lock_unpoisoned(&self.shared.native).1.capture_exclusion = support; }
     }
 }

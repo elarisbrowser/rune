@@ -20,7 +20,7 @@ impl RuntimeCore {
     /// Moves a Tx's playground requests to the runtime, for the next commit to apply before its
     /// view.
     pub(super) fn latch_playground(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
-        let requests = std::mem::take(&mut tx.playground);
+        let requests = tx.take_cold(|cold| &mut cold.playground);
         if requests.is_empty() { return; }
         // The playground swaps whole views: no fades between them.
         tx.commit = tx.commit.instant();
@@ -44,6 +44,9 @@ impl RuntimeCore {
         if !app.playground_apply(clock) { return; }
         self.commit.clear_memo();
         if swaps { self.leave_stage(app, was_open); }
+        if let Some(setup) = app.playground_mut().and_then(crate::runtime::driver::PlaygroundDriver::take_scene_setup) {
+            self.frame.merge_scene_setup(setup);
+        }
         // A new stage state gets its first poll on the next frame, as an app's does.
         if app.playground().is_some_and(|p| p.polls()) { self.schedule_wakes([std::time::Duration::ZERO]); }
     }
@@ -75,7 +78,7 @@ impl RuntimeCore {
         let plain = !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl && !ev.mods.shift;
         if ev.key != crate::Key::Escape || !plain || !app.playground().is_some_and(|p| p.is_open()) { return false; }
         self.sync_region(app);
-        if app.playground().is_some_and(|p| p.region() != Region::List) { self.to_list(app); } else { one.close_playground(); }
+        if app.playground().is_some_and(|p| p.region() != Region::List) { self.focus_list(app); } else { one.close_playground(); }
         true
     }
 
@@ -95,7 +98,7 @@ impl RuntimeCore {
         if self.focused_input().is_some() { return self.filter_key(app, ev, one); }
         if self.on_side_keys() {
             if matches!(ev.key, crate::Key::Escape | crate::Key::Tab) {
-                self.to_list(app);
+                self.focus_list(app);
                 return true;
             }
             if app.playground_mut().is_some_and(|p| p.side_key(ev, one)) { return true; }
@@ -111,7 +114,7 @@ impl RuntimeCore {
             Nav::Stay => true,
             Nav::Request(request) => {
                 let trigger = matches!(request, Request::Trigger(_) | Request::Replay);
-                if !(trigger && one.key_repeat) { one.playground.push(request); }
+                if !(trigger && one.key_repeat) { one.cold_mut().playground.push(request); }
                 true
             }
             Nav::IntoSide => {
@@ -130,7 +133,7 @@ impl RuntimeCore {
                 true
             }
             Nav::OutOfSide => {
-                self.to_list(app);
+                self.focus_list(app);
                 true
             }
             Nav::SideStep(_) if side.is_empty() => true,
@@ -143,7 +146,7 @@ impl RuntimeCore {
                 };
                 let path = side[to as usize].clone();
                 self.set_focus(app, Some(path.clone()), true);
-                one.scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
+                one.cold_mut().scroll_to.push(crate::runtime::ScrollReveal::into_view(None, path));
                 true
             }
         }
@@ -168,13 +171,13 @@ impl RuntimeCore {
             Escape => None,
             _ => return false,
         };
-        if let Some(i) = to { one.playground.push(Request::Select(i)); }
+        if let Some(i) = to { one.cold_mut().playground.push(Request::Select(i)); }
         self.set_focus(app, None, true);
         true
     }
 
     /// The list takes the keyboard back: focus leaves the stage or the side column.
-    fn to_list(&mut self, app: &mut dyn AppDriver) {
+    fn focus_list(&mut self, app: &mut dyn AppDriver) {
         self.set_focus(app, None, true);
         self.give_region(app, Region::List);
     }

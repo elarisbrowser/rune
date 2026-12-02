@@ -230,3 +230,80 @@ fn a_shifted_layer_hands_its_target_to_a_later_layer() {
     assert_eq!(renderer.layer_stats().allocations, allocations + 1, "only the new small layer allocates");
     assert_eq!(renderer.layers.targets[1].as_ref().unwrap().identity, large_id, "the shifted layer kept its target");
 }
+
+/// Draws `instances` into a fresh 64×32 target and returns the pixels at (4, 4) and (40, 20).
+fn drawn(gpu: &Gpu, renderer: &mut Renderer, instances: &[Instance]) -> [[u8; 4]; 2] {
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, instances, (64, 32));
+    let target = crate::render::Offscreen::with_format(&gpu.device, 64, 32, OFFSCREEN_FORMAT);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut encoder, &target.view, [0.0, 0.0, 0.0, 1.0]);
+    target.copy(&mut encoder);
+    renderer.submit(&gpu.queue, encoder);
+    let pixels = target.read(&gpu.device);
+    let at = |x: usize, y: usize| { let i = (y * 64 + x) * 4; [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]] };
+    [at(4, 4), at(40, 20)]
+}
+
+/// A frame whose layer scopes don't balance still draws: a stray end closes nothing, a scope left
+/// open draws nothing, nor does any layer inside it, and what lies outside them draws as it would
+/// without them. The next balanced frame plans as ever.
+#[test]
+fn unbalanced_layer_scopes_draw_what_is_outside_them() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let (red, blue) = (rect([0.0, 0.0, 16.0, 16.0], [1.0, 0.0, 0.0, 1.0]), rect([32.0, 16.0, 16.0, 16.0], [0.0, 0.0, 1.0, 1.0]));
+    let half = || Instance::begin_layer([0.0, 0.0, 64.0, 32.0], NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() });
+    let (shown, black) = ([255, 0, 0, 255], [0, 0, 0, 255]);
+    assert_eq!(drawn(&gpu, &mut renderer, &[red, half(), blue]), [shown, black], "an unclosed scope after the first instance");
+    assert_eq!(renderer.layers.plan[0].end, 2, "it runs to the frame's end");
+    assert_eq!(drawn(&gpu, &mut renderer, &[red, half(), half(), blue, Instance::end_layer()]), [shown, black], "an open scope around a closed one");
+    assert_eq!(renderer.layers.planner.dispositions, [Disposition::Skip; 2], "neither draws");
+    assert_eq!(drawn(&gpu, &mut renderer, &[Instance::end_layer(), red, Instance::end_layer(), blue]), [shown, [0, 0, 255, 255]], "stray ends");
+    assert!(renderer.layers.plan.is_empty());
+    let [_, right] = drawn(&gpu, &mut renderer, &[red, half(), blue, Instance::end_layer()]);
+    assert!(matches!(renderer.layers.planner.dispositions[..], [Disposition::Render { .. }]), "a balanced frame after them isolates");
+    assert!(right[2] > 0 && right[2] < 255 && right[3] == 255, "at half opacity: {right:?}");
+}
+
+/// Layers whose 64-pixel bucket exceeds twice their drawn area must reclaim their own parked target
+/// on reopen instead of allocating a fresh target every cycle and piling up spares.
+#[test]
+fn reopened_layers_whose_bucket_exceeds_double_area_reuse_parked_target() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    for (w, h) in [(130.0, 130.0), (70.0, 70.0), (200.0, 70.0), (66.0, 600.0)] {
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let layer = group([0.0, 0.0, w, h], 0.0);
+        renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &layer, (512, 768));
+        let initial = renderer.layer_stats().allocations;
+        for cycle in 0..8 {
+            renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (512, 768));
+            assert_eq!(renderer.spare_layers(), 1, "{w}x{h} cycle {cycle}: closed layer parks one target");
+            renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &layer, (512, 768));
+            assert_eq!(renderer.spare_layers(), 0, "{w}x{h} cycle {cycle}: reopened layer takes its target back");
+            assert_eq!(renderer.layer_stats().allocations, initial, "{w}x{h} cycle {cycle}: no new target allocated");
+        }
+    }
+}
+
+/// A tiny layer reopened beside a wider sibling may claim the wider spare and must keep it on the
+/// next frame, so repeated open/redraw/close cycles settle without allocating.
+#[test]
+fn tiny_and_wider_sibling_layers_settle_without_allocating() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let mut pair = group([0.0, 0.0, 10.0, 10.0], 0.0);
+    pair.extend(group([0.0, 20.0, 120.0, 40.0], 0.0));
+
+    let mut per_cycle = Vec::new();
+    for _ in 0..6 {
+        let before = renderer.layer_stats().allocations;
+        renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &pair, (256, 256));
+        renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &pair, (256, 256));
+        renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (256, 256));
+        per_cycle.push(renderer.layer_stats().allocations - before);
+    }
+    assert_eq!(&per_cycle[2..], &[0; 4], "allocations per open/redraw/close cycle: {per_cycle:?}");
+}

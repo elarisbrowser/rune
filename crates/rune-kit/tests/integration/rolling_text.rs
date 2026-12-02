@@ -3,6 +3,8 @@ use rune::{Cx, El, Env, Runtime, TextStyle};
 use rune_kit::{Kit, RollingText};
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::support::settle;
+
 struct S {
     key: &'static str,
     text: String,
@@ -215,9 +217,7 @@ fn kept_glyphs_glide_to_their_new_advance() {
     rt.state.text = "11:00".into();
     rt.invalidate();
     rt.frame(0.0);
-    for _ in 0..240 {
-        rt.frame(1.0 / 120.0);
-    }
+    settle(&mut rt, 1.0 / 120.0, 240);
     let (rolled, plain) = widths(&rt);
     assert!((rolled - plain).abs() <= 0.25, "after a change the cells settle on the new run: {rolled} vs {plain}");
 }
@@ -355,9 +355,7 @@ fn a_value_picks_the_roll_direction() {
         let e = rt.elements().into_iter().find(|e| !e.inert && e.text.as_deref() == Some(text) && e.key.as_deref().is_some_and(|k| k.starts_with("dir."))).unwrap();
         let dy = e.rect[1] - e.target[1];
         assert!(if below { dy > 1.0 } else { dy < -1.0 }, "{text}: enters from {}: dy {dy}", if below { "below" } else { "above" });
-        for _ in 0..120 {
-            rt.frame(1.0 / 120.0);
-        }
+        settle(&mut rt, 1.0 / 120.0, 120);
     }
 }
 
@@ -476,9 +474,15 @@ fn leaving_glyphs_roll_the_way_this_change_moves() {
     assert!(ys.len() > 4 && ys.windows(2).all(|w| w[1] >= w[0] - 0.01) && ys[ys.len() - 1] > ys[0] + 2.0, "a first count down rolls the 9 out downward: {ys:?}");
 
     rt.update(|s, _| s.0 = "9s".into());
-    for _ in 0..8 {
+    // The roll fades a glyph in over the second half of its travel, so wait until the returning
+    // 9 shows; it is still rising when the value turns back.
+    let visible = |rt: &Runtime<(String, bool)>| rt.elements().into_iter().any(|e| !e.exiting && e.text.as_deref() == Some("9") && e.opacity > 0.2);
+    let mut frames = 0;
+    while frames < 40 && !visible(&rt) {
         rt.frame(1.0 / 120.0);
+        frames += 1;
     }
+    assert!(frames < 40, "the returning 9 shows before it lands");
     rt.update(|s, _| s.0 = "8s".into());
     let ys = exit_path(&mut rt, "9");
     // It was rising; the spring carries that on for a moment before it turns, under a point.

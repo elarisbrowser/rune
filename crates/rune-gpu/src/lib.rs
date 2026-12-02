@@ -6,7 +6,7 @@
 
 pub mod backend;
 pub mod configure;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 #[doc(hidden)]
 pub mod d3d11_interop;
 pub mod dx12_compiler;
@@ -23,6 +23,8 @@ pub mod metal;
 mod naga_override_tests;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pick;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod shared_texture;
 pub mod springs;
 
 pub use backend::GpuBackend;
@@ -68,12 +70,12 @@ pub fn skip_test_without_gpu_with(allow: bool, error: &str) -> bool {
     panic!("{error}");
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 use objc2::runtime::AnyObject;
 
 /// Runs `f` on the CAMetalLayer `surface` presents into, under wgpu-hal's lock on wgpu's Metal
 /// backend. `None` when the surface is on neither backend.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 #[allow(unsafe_code)]
 pub fn with_layer<R>(surface: &wgpu::Surface<'_>, f: impl FnOnce(&AnyObject) -> R) -> Option<R> {
     // SAFETY: the layer is only borrowed, under wgpu's lock.
@@ -92,7 +94,7 @@ pub fn with_layer<R>(surface: &wgpu::Surface<'_>, f: impl FnOnce(&AnyObject) -> 
 
 /// Whether `queue` is Rune's native Metal backend's, where a frame's submit and present commit
 /// one command buffer, too cheap to hand to a present thread.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn native(queue: &wgpu::Queue) -> bool {
     #[cfg(feature = "metal-backend")]
     return metal::owns(queue);

@@ -21,10 +21,12 @@ fn collate(a: &str, b: &str) -> Ordering {
 
     use windows_sys::Win32::Globalization::{CompareStringEx, LINGUISTIC_IGNORECASE, NORM_LINGUISTIC_CASING, SORT_DIGITSASNUMBERS};
 
+    type CollateState = (u64, Vec<u16>, Vec<u16>, Vec<u16>);
+
     thread_local! {
         /// The locale name (null-terminated UTF-16) for the language epoch it was made in, and
         /// the two strings' buffers, kept so a sort allocates nothing per comparison.
-        static STATE: RefCell<(u64, Vec<u16>, Vec<u16>, Vec<u16>)> = const { RefCell::new((u64::MAX, Vec::new(), Vec::new(), Vec::new())) };
+        static STATE: RefCell<CollateState> = const { RefCell::new((u64::MAX, Vec::new(), Vec::new(), Vec::new())) };
     }
     STATE.with_borrow_mut(|(epoch, locale, x, y)| {
         let now = super::language::epoch();
@@ -56,7 +58,7 @@ fn collate(a: &str, b: &str) -> Ordering {
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 #[allow(unsafe_code)]
 fn collate(a: &str, b: &str) -> Ordering {
     use std::cell::RefCell;
@@ -80,13 +82,13 @@ fn collate(a: &str, b: &str) -> Ordering {
     })
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
 fn collate(a: &str, b: &str) -> Ordering {
     natural(a, b)
 }
 
 /// Characters case-folded, and each run of ASCII digits by its value (leading zeros aside).
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 fn natural(a: &str, b: &str) -> Ordering {
     let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
     loop {

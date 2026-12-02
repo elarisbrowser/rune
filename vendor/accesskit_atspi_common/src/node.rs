@@ -34,6 +34,13 @@ use crate::{
 
 pub(crate) struct NodeWrapper<'a>(pub(crate) &'a NodeRef<'a>);
 
+/// Rune (vendor/accesskit_atspi_common.patch): a table cell with its place (ARIA's row and column
+/// index) reaches AT-SPI as a TableCell, its span and table with it, which Orca reads with a merged
+/// cell.
+fn is_table_cell(node: &NodeRef) -> bool {
+    matches!(node.role(), Role::Cell | Role::GridCell | Role::ColumnHeader | Role::RowHeader) && node.data().row_index().is_some() && node.data().column_index().is_some()
+}
+
 impl NodeWrapper<'_> {
     pub(crate) fn name(&self) -> Option<String> {
         if self.0.label_comes_from_value() {
@@ -456,6 +463,13 @@ impl NodeWrapper<'_> {
         if let Some(current) = self.aria_current() {
             attributes.insert("current", current.to_string());
         }
+        // Rune (vendor/accesskit_atspi_common.patch): a heading's level, 1 to 9 (Chromium caps
+        // aria-level there), as Chromium and Firefox give it to AT-SPI ("level"), which Orca
+        // reads ("heading level 2") and its heading-by-level keys go by. Rune sets AccessKit's
+        // level one less (`a11y/node.rs`), and ARIA's default is 2.
+        if self.0.role() == Role::Heading {
+            attributes.insert("level", self.0.level().map_or(2, |l| l + 1).clamp(1, 9).to_string());
+        }
 
         attributes
     }
@@ -539,6 +553,9 @@ impl NodeWrapper<'_> {
         }
         if self.supports_value() {
             interfaces.insert(Interface::Value);
+        }
+        if is_table_cell(self.0) {
+            interfaces.insert(Interface::TableCell);
         }
         interfaces
     }
@@ -920,6 +937,38 @@ impl PlatformNode {
         self.resolve(|node| {
             i32::try_from(node.filtered_children(&filter).count())
                 .map_err(|_| Error::TooManyChildren)
+        })
+    }
+
+    /// Rune (vendor/accesskit_atspi_common.patch): a table cell's row and column (0-based).
+    pub fn table_cell_position(&self) -> Result<(i32, i32)> {
+        self.resolve(|node| {
+            let d = node.data();
+            let n = |v: Option<usize>| i32::try_from(v.unwrap_or(0)).unwrap_or(i32::MAX);
+            Ok((n(d.row_index()), n(d.column_index())))
+        })
+    }
+
+    /// Rune (vendor/accesskit_atspi_common.patch): the rows and columns a table cell covers.
+    pub fn table_cell_span(&self) -> Result<(i32, i32)> {
+        self.resolve(|node| {
+            let d = node.data();
+            let n = |v: Option<usize>| i32::try_from(v.unwrap_or(1).max(1)).unwrap_or(i32::MAX);
+            Ok((n(d.row_span()), n(d.column_span())))
+        })
+    }
+
+    /// Rune (vendor/accesskit_atspi_common.patch): the table a cell is in.
+    pub fn table_cell_table(&self) -> Result<Option<FullNodeId>> {
+        self.resolve(|node| {
+            let mut up = node.filtered_parent(&filter);
+            while let Some(p) = up {
+                if matches!(p.role(), Role::Table | Role::Grid | Role::TreeGrid) {
+                    return Ok(Some(p.id()));
+                }
+                up = p.filtered_parent(&filter);
+            }
+            Ok(None)
         })
     }
 
@@ -2214,6 +2263,38 @@ mod tests {
         assert_eq!(attrs("treegrid").get("setsize"), None, "treegrid container must not report its own children count");
         assert_eq!(attrs("row").get("setsize").map(String::as_str), Some("5"), "levelled treegrid row reads its own size");
         assert_eq!(attrs("group").get("setsize"), None, "group container must not report its own children count");
+    }
+
+    #[test]
+    fn a_heading_reports_its_level_and_aria_default_and_other_roles_none() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1), NodeId(2), NodeId(3), NodeId(4)]);
+        let mut h1 = Node::new(Role::Heading);
+        h1.set_author_id("h1");
+        h1.set_level(0);
+        let mut h6 = Node::new(Role::Heading);
+        h6.set_author_id("h6");
+        h6.set_level(5);
+        let mut plain = Node::new(Role::Heading);
+        plain.set_author_id("plain");
+        let mut item = Node::new(Role::TreeItem);
+        item.set_author_id("item");
+        item.set_level(1);
+        let update = TreeUpdate {
+            nodes: vec![(NodeId(0), root), (NodeId(1), h1), (NodeId(2), h6), (NodeId(3), plain), (NodeId(4), item)],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+        };
+        let t = Tree::new(update, false);
+        let attrs = |key: &str| {
+            let node = t.state().root().children().find(|c| c.author_id() == Some(key)).unwrap();
+            NodeWrapper(&node).attributes()
+        };
+        assert_eq!(attrs("h1").get("level").map(String::as_str), Some("1"));
+        assert_eq!(attrs("h6").get("level").map(String::as_str), Some("6"));
+        assert_eq!(attrs("plain").get("level").map(String::as_str), Some("2"), "ARIA's default heading level");
+        assert_eq!(attrs("item").get("level"), None, "only headings report a level");
     }
 
     #[test]

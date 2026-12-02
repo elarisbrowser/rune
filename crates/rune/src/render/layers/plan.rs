@@ -24,6 +24,7 @@ pub(super) struct Layer {
     pub(super) opacity: f32,
     pub(super) blend: Blend,
     pub(super) blur: f32,
+    pub(super) shader: Option<usize>,
     pub(super) support: f32,
     /// The node and signature `El::cache` asked to keep it under.
     pub(super) cache: Option<(u64, u64)>,
@@ -119,6 +120,8 @@ pub(super) enum Move {
     /// Drops a slot target's blur scratch: the layer draws unblurred from now on, and the scratch
     /// must go before a later layer makes a texture of its own (dev dropped it in the same place).
     Unblur(usize),
+    /// Drops a slot target's element-shader scratch when reused by an unshaded layer.
+    Unshader(usize),
     /// Drops a kept target.
     Drop(Kept),
 }
@@ -129,23 +132,120 @@ pub(in crate::render) fn is_scissor_clip(clip: [f32; 4], fade: [u32; 4]) -> bool
     clip == NO_CLIP || (fade == [0; 4] && clip.iter().all(|v| (v - v.round()).abs() < 1e-3))
 }
 
+/// Marks each surface draw in `draws` that sits inside a `Kind::Layer` scope in `instances`
+/// requiring an isolated target (matching [`Planner::decide`]): rotation (`El::rotate` /
+/// `El::live_rotation`), opacity != 1, additive blending, blur, cache, rounded clip, fade,
+/// non-scissor clip, or a cutout hole.
+///
+/// Used on Windows DirectComposition (`video_layer`) so a playing clip entering a turned or
+/// otherwise isolated layer leaves its upright hardware video layer on that very frame instead
+/// of waiting one frame for `SurfaceRenderer::drew_isolated`.
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn isolated_surfaces(
+    draws: &[crate::native_surface::SurfaceDraw],
+    instances: &[Instance],
+) -> Vec<bool> {
+    let mut out = vec![false; draws.len()];
+    if draws.is_empty() || instances.is_empty() {
+        return out;
+    }
+    let mut order: Vec<(u32, usize)> = draws
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.before_instance, i))
+        .collect();
+    order.sort_unstable_by_key(|&(before, _)| before);
+
+    let mut stack: Vec<(bool, bool)> = Vec::new();
+    let mut isolated_depth = 0usize;
+    let mut cursor = 0usize;
+
+    for (idx, inst) in instances.iter().enumerate() {
+        let pos = idx as u32;
+        while cursor < order.len() && order[cursor].0 <= pos {
+            out[order[cursor].1] = isolated_depth > 0;
+            cursor += 1;
+        }
+        if cursor >= order.len() {
+            break;
+        }
+        match inst.kind() {
+            Some(Kind::Layer) => {
+                let parent_additive = stack.last().is_some_and(|&(_, add)| add);
+                let opacity = inst.fill[3].clamp(0.0, 1.0);
+                let additive = inst.params[0] == 1.0;
+                let blur = layer_blur::sigma(inst.params[2]);
+                let cache = inst.params[3] == 1.0;
+                let shader = inst.params[3] == LAYER_SHADER_PARAM;
+                let turn = inst.border[1] != 0.0;
+                let hole = if cache { 0.0 } else { inst.radii[3] };
+                let isolates = cache
+                    || shader
+                    || opacity != 1.0
+                    || additive
+                    || parent_additive
+                    || blur > 0.0
+                    || inst.fade[3] != 0
+                    || !is_scissor_clip(inst.clip, inst.fade)
+                    || turn
+                    || hole != 0.0;
+                stack.push((isolates, additive));
+                if isolates {
+                    isolated_depth += 1;
+                }
+            }
+            Some(Kind::LayerEnd) => {
+                if let Some((isolates, _)) = stack.pop()
+                    && isolates
+                {
+                    isolated_depth -= 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    while cursor < order.len() {
+        out[order[cursor].1] = isolated_depth > 0;
+        cursor += 1;
+    }
+    out
+}
+
 /// A layer's bounds, from the edges of what it draws.
 pub(super) fn rect_of(edges: [f32; 4]) -> [f32; 4] {
     [edges[0], edges[1], (edges[2] - edges[0]).max(0.0), (edges[3] - edges[1]).max(0.0)]
 }
 
+/// Hides the layers `open` still holds when a frame's instances end, and every layer opened after
+/// the first of them (all inside it): a layer never closed draws nothing, its scope running to the
+/// frame's last instance.
+pub(super) fn hide_unclosed(plan: &mut [Layer], open: &mut Vec<usize>, instances: usize) {
+    let Some(&first) = open.first() else { return };
+    let last = instances.saturating_sub(1) as u32;
+    for &at in open.iter() { plan[at].end = last; }
+    for l in &mut plan[first..] { l.planned = Planned::Hidden; }
+    open.clear();
+}
+
+/// Layer target dimensions are rounded up to whole 64-pixel buckets.
+const BUCKET: u32 = 64;
+
 /// A target's texture size for `bounds`: whole 64-pixel buckets, beside the size it was asked for.
 fn bucket_of(bounds: [f32; 4]) -> ([u32; 2], u32, u32) {
     let (width, height) = (bounds[2] as u32, bounds[3] as u32);
-    ([width.div_ceil(64) * 64, height.div_ceil(64) * 64], width, height)
+    ([width.div_ceil(BUCKET) * BUCKET, height.div_ceil(BUCKET) * BUCKET], width, height)
 }
 
-/// Whether a target of `size` fits a layer drawing `width`×`height` (bucket `bucket`).
-/// The minimum bucket is unavoidable for tiny controls: do not recreate that same bucket
-/// every frame when rounding alone exceeds the 2x area limit.
+/// Whether a target of `size` fits a layer drawing `width`×`height` (bucket `bucket`), used alike
+/// when keeping a slot's target, handing one to a later layer, and claiming a parked spare.
+/// Exact-bucket targets always fit even when bucket rounding alone exceeds twice the layer's area,
+/// and the 2x area cap floors each axis to one bucket so tiny or thin layers keep a spare they
+/// claimed and do not thrash on every step.
 fn size_fits(size: [u32; 2], width: u32, height: u32, bucket: [u32; 2]) -> bool {
     size[0] >= width && size[1] >= height && (size == bucket
-        || u64::from(size[0]) * u64::from(size[1]) <= 2 * u64::from(width) * u64::from(height))
+        || u64::from(size[0]) * u64::from(size[1])
+            <= 2 * u64::from(width.max(BUCKET)) * u64::from(height.max(BUCKET)))
 }
 
 /// What a texel of a layer target costs.
@@ -307,8 +407,9 @@ impl Planner {
     /// takes. It reads each target where `pools` holds it: a layer whose slot fits reads no spare,
     /// and when a slot does not fit it also checks later layers' slots (`later_taker`) before
     /// dropping the target or reading a spare. It moves nothing and needs no device, so a walk of
-    /// frames drives it.
-    pub(super) fn decide<T: Describe>(&mut self, plan: &[Layer], pools: &Pools<'_, T>, budget: u64, isolate: bool, max_dim: u32) {
+    /// frames drives it. A cache's target is at most `max_dim` a side; any target at most
+    /// `max_target`, the device's limit, past which a layer draws straight into its parent.
+    pub(super) fn decide<T: Describe>(&mut self, plan: &[Layer], pools: &Pools<'_, T>, budget: u64, isolate: bool, max_dim: u32, max_target: u32) {
         let bpp = bpp();
         self.dispositions.clear();
         self.dispositions.resize(plan.len(), Disposition::Skip);
@@ -384,13 +485,28 @@ impl Planner {
             // group draws straight into its parent too (`Renderer::draw_layer_range`). That keeps a
             // clipped pane's video in the window's own pass, where its own layer can show it.
             let scissor_clip = is_scissor_clip(layer.clip, layer.fade);
-            if cache.is_none() && layer.opacity == 1.0 && layer.blend == Blend::SourceOver && !additive_parent
+            if cache.is_none() && layer.shader.is_none() && layer.opacity == 1.0 && layer.blend == Blend::SourceOver && !additive_parent
                 && layer.blur == 0.0 && layer.fade[3] == 0 && scissor_clip
                 && layer.turn.is_none() && layer.hole[3] == 0.0 {
                 self.dispositions[index] = Disposition::Inline;
                 continue;
             }
-            self.dispositions[index] = Disposition::Render { rect: bounds, cache };
+            let (bucket, width, height) = bucket_of(bounds);
+            self.dispositions[index] = if width == 0 || height == 0 {
+                Disposition::Skip
+            } else if bucket[0] > max_target || bucket[1] > max_target {
+                // No texture that size can be made: drawn unisolated beats failing the frame.
+                static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!(
+                        "rune: layer target {}x{} exceeds device max_texture_dimension_2d ({max_target}); drawing inline without layer isolation",
+                        bucket[0], bucket[1],
+                    );
+                }
+                Disposition::Inline
+            } else {
+                Disposition::Render { rect: bounds, cache }
+            };
         }
         self.trim(active, budget, pools);
         // Reconcile slots against the settled dispositions. Closed or flattened layers park their
@@ -413,6 +529,7 @@ impl Planner {
                     self.slots.swap(index, later);
                     self.moves.push(Move::Swap(index, later));
                     if plan[later].blur == 0.0 { self.moves.push(Move::Unblur(later)); }
+                    if plan[later].shader.is_none() { self.moves.push(Move::Unshader(later)); }
                 } else {
                     self.slots[index] = None;
                     self.moves.push(Move::DropSlot(index));
@@ -420,11 +537,7 @@ impl Planner {
                 }
             }
             if self.slots[index].is_none() {
-                let spare = self.parked.position(pools, |t| {
-                    let size = t.size;
-                    size[0] >= width && size[1] >= height
-                        && u64::from(size[0]) * u64::from(size[1]) <= 2 * u64::from(width.max(64)) * u64::from(height.max(64))
-                });
+                let spare = self.parked.position(pools, |t| size_fits(t.size, width, height, bucket));
                 match spare {
                     Some(at) => {
                         self.slots[index] = Some(self.parked.swap_remove(at));
@@ -436,8 +549,9 @@ impl Planner {
                     }
                 }
             }
-            // The scratch a blur left behind goes before the next layer makes its own texture.
+            // The scratch a blur or element shader left behind goes before the next layer makes its own texture.
             if layer.blur == 0.0 { self.moves.push(Move::Unblur(index)); }
+            if layer.shader.is_none() { self.moves.push(Move::Unshader(index)); }
         }
     }
 

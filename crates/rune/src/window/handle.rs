@@ -9,11 +9,14 @@ pub(super) type Request = Box<dyn FnOnce(usize) -> WakeEvent + Send>;
 pub(super) struct NativeWindow {
     pub(super) window: Mutex<Weak<Window>>,
     pub(super) number: AtomicU32,
+    pub(super) transient_outcome: std::sync::atomic::AtomicU8,
     pub(super) ready: AtomicBool,
     /// True when routed through `Route::Callback` (no `winit::window::Window` backs this handle).
     pub(super) non_winit: AtomicBool,
     /// Logical scale bits published by non-winit hosts while shown (0 = unset/closed).
     pub(super) scale_bits: std::sync::atomic::AtomicU64,
+    /// Requested keep-awake state (`0` = unset, `1` = false, `2` = true).
+    pub(super) keep_awake: std::sync::atomic::AtomicU8,
     #[cfg(target_os = "windows")]
     pub(super) no_activate: AtomicBool,
     #[cfg(target_os = "windows")]
@@ -23,13 +26,35 @@ pub(super) struct NativeWindow {
     pub(super) route: Mutex<Route>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub(super) enum BoundSink {
+    EventLoop(EventLoopProxy<WakeEvent>),
+    #[cfg(test)]
+    Test(Arc<dyn Fn(WakeEvent) + Send + Sync>),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BoundSink {
+    fn send(&self, event: WakeEvent) {
+        match self {
+            Self::EventLoop(proxy) => {
+                proxy.send_event(event).ok();
+            }
+            #[cfg(test)]
+            Self::Test(send) => send(event),
+        }
+    }
+}
+
 /// Where a window's requests go.
 pub(super) enum Route {
     /// No host yet, or a headless run, which takes them each turn (`take_headless`).
     Unbound { queued: Vec<Request> },
-    /// The host's event loop and slot.
+    /// The host's event loop and slot, plus any activation token extracted from pre-bind
+    /// `WindowHandle::activate` requests for a window that opens visibly at launch.
     #[cfg(not(target_arch = "wasm32"))]
-    Bound { proxy: EventLoopProxy<WakeEvent>, slot: usize },
+    Bound { proxy: BoundSink, slot: usize, startup_token: Option<String> },
     /// Non-winit host callback (Android page stack and host-side tests).
     #[cfg(not(target_arch = "wasm32"))]
     Callback { send: Arc<dyn Fn(WakeEvent) + Send + Sync>, slot: usize },
@@ -49,13 +74,52 @@ impl WindowHandle {
     pub(crate) fn new(key: &str) -> Self { Self { native: Arc::default(), key: key.into() } }
 
     /// Routes requests to the window's host, starting with those queued before it existed.
+    /// When `extract_startup_token` is true (the window opens visibly during initial
+    /// `Host::resume`), extracts any leading pre-bind `WindowHandle::activate` token so
+    /// `Host::resume` passes it into `create_window` (`with_activation_token`) instead of
+    /// deferring it to a post-map `WakeEvent::Window`.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn bind(&self, proxy: EventLoopProxy<WakeEvent>, slot: usize) {
-        let mut route = self.native.route.lock().unwrap();
-        if let Route::Unbound { queued } = &mut *route {
-            for request in std::mem::take(queued) { proxy.send_event(request(slot)).ok(); }
+    pub(super) fn bind(&self, proxy: EventLoopProxy<WakeEvent>, slot: usize, extract_startup_token: bool) {
+        self.bind_sink(BoundSink::EventLoop(proxy), slot, extract_startup_token);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bind_sink(&self, proxy: BoundSink, slot: usize, extract_startup_token: bool) {
+        let queued = {
+            let mut route = crate::sync::lock_unpoisoned(&self.native.route);
+            let queued = match &mut *route {
+                Route::Unbound { queued } => Some(std::mem::take(queued)),
+                Route::Bound { .. } | Route::Callback { .. } => None,
+            };
+            *route = Route::Bound { proxy: proxy.clone(), slot, startup_token: None };
+            queued
+        };
+        let Some(queued) = queued.filter(|q| !q.is_empty()) else { return };
+        let events: Vec<WakeEvent> = queued.into_iter().map(|request| request(slot)).collect();
+        let (token, remaining) = if extract_startup_token {
+            extract_startup_activation_token(events)
+        } else {
+            (None, events)
+        };
+        if token.is_some()
+            && let Route::Bound { startup_token, .. } =
+                &mut *crate::sync::lock_unpoisoned(&self.native.route)
+        {
+            *startup_token = token;
         }
-        *route = Route::Bound { proxy, slot };
+        for event in remaining {
+            proxy.send(event);
+        }
+    }
+
+    /// Takes the activation token extracted from pre-bind `WindowHandle::activate` requests.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn take_startup_token(&self) -> Option<String> {
+        let mut route = crate::sync::lock_unpoisoned(&self.native.route);
+        match &mut *route {
+            Route::Bound { startup_token, .. } => startup_token.take(),
+            Route::Unbound { .. } | Route::Callback { .. } => None,
+        }
     }
 
     /// Routes requests to a non-winit host callback (Android page stack and host-side tests),
@@ -65,7 +129,7 @@ impl WindowHandle {
     pub(crate) fn bind_callback(&self, send: Arc<dyn Fn(WakeEvent) + Send + Sync>, slot: usize) {
         self.native.non_winit.store(true, Ordering::Release);
         let queued = {
-            let mut route = self.native.route.lock().unwrap();
+            let mut route = crate::sync::lock_unpoisoned(&self.native.route);
             let queued = match &mut *route {
                 Route::Unbound { queued } => std::mem::take(queued),
                 Route::Bound { .. } | Route::Callback { .. } => Vec::new(),
@@ -96,7 +160,7 @@ impl WindowHandle {
     /// A headless run never binds a host; it takes the queued requests instead.
     #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
     pub(crate) fn take_headless(&self) -> Vec<WakeEvent> {
-        let queued = match &mut *self.native.route.lock().unwrap() {
+        let queued = match &mut *crate::sync::lock_unpoisoned(&self.native.route) {
             Route::Unbound { queued } => std::mem::take(queued),
             #[cfg(not(target_arch = "wasm32"))]
             Route::Bound { .. } | Route::Callback { .. } => Vec::new(),
@@ -106,19 +170,21 @@ impl WindowHandle {
 
     #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
     pub(crate) fn headless_pending(&self) -> bool {
-        matches!(&*self.native.route.lock().unwrap(), Route::Unbound { queued } if !queued.is_empty())
+        matches!(&*crate::sync::lock_unpoisoned(&self.native.route), Route::Unbound { queued } if !queued.is_empty())
     }
 
     pub(super) fn send(&self, request: impl FnOnce(usize) -> WakeEvent + Send + 'static) {
         #[cfg(not(target_arch = "wasm32"))]
-        let callback = {
-            let mut route = self.native.route.lock().unwrap();
+        enum Dispatch {
+            Bound(BoundSink, usize),
+            Callback(Arc<dyn Fn(WakeEvent) + Send + Sync>, usize),
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let dispatch = {
+            let mut route = crate::sync::lock_unpoisoned(&self.native.route);
             match &mut *route {
-                Route::Bound { proxy, slot } => {
-                    proxy.send_event(request(*slot)).ok();
-                    return;
-                }
-                Route::Callback { send, slot } => Some((Arc::clone(send), *slot)),
+                Route::Bound { proxy, slot, .. } => Dispatch::Bound(proxy.clone(), *slot),
+                Route::Callback { send, slot } => Dispatch::Callback(Arc::clone(send), *slot),
                 Route::Unbound { queued } => {
                     queued.push(Box::new(request));
                     return;
@@ -126,15 +192,16 @@ impl WindowHandle {
             }
         };
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some((send, slot)) = callback {
-            send(request(slot));
+        match dispatch {
+            Dispatch::Bound(proxy, slot) => proxy.send(request(slot)),
+            Dispatch::Callback(send, slot) => send(request(slot)),
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let mut route = self.native.route.lock().unwrap();
-            if let Route::Unbound { queued } = &mut *route {
-                queued.push(Box::new(request));
-            }
+            // The web host binds no route, so `Unbound` is the only variant here.
+            let mut route = crate::sync::lock_unpoisoned(&self.native.route);
+            let Route::Unbound { queued } = &mut *route;
+            queued.push(Box::new(request));
         }
     }
 
@@ -149,7 +216,23 @@ impl WindowHandle {
     /// and pacing: current totals, and per-second rates updated once a second while it draws.
     pub fn surface_stats(&self) -> SurfaceStats { crate::frame::surface_stats::read(&self.native.stats) }
     pub(super) fn window(&self) -> Result<Arc<Window>, String> {
-        self.native.window.lock().unwrap().upgrade().ok_or_else(|| "window is closed".into())
+        crate::sync::lock_unpoisoned(&self.native.window).upgrade().ok_or_else(|| "window is closed".into())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
+    pub(crate) fn native_window(&self) -> Option<Arc<Window>> {
+        self.window().ok()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_transient_outcome(&self, outcome: Option<crate::TransientOutcome>) {
+        self.native.transient_outcome.store(crate::TransientOutcome::to_raw(outcome), Ordering::Release);
+    }
+    /// Outcome of attaching this window to its configured [`TransientParent`](crate::TransientParent)
+    /// before it mapped for the current native lifetime. Returns `None` when no transient parent was
+    /// configured, before the native window exists, or after it closes.
+    pub fn transient_outcome(&self) -> Option<crate::TransientOutcome> {
+        let _window = self.window().ok()?;
+        crate::TransientOutcome::from_raw(self.native.transient_outcome.load(Ordering::Acquire))
     }
     /// macOS CGWindowID for ScreenCaptureKit exclusion; None before registration or after destruction.
     pub fn window_number(&self) -> Option<u32> {
@@ -167,9 +250,34 @@ impl WindowHandle {
         let bits = self.native.scale_bits.load(Ordering::Acquire);
         (bits != 0).then(|| f64::from_bits(bits))
     }
+    /// The display this window currently occupies, resolved the same way as [`crate::displays`]
+    /// (including Wayland `wl_output` / `zxdg_output_v1` logical geometry and fractional scale).
+    ///
+    /// Unlike [`Self::placement`], this works on Wayland once the compositor has mapped the window
+    /// onto an output, so callers can read the window's monitor bounds, scale, native identity, or
+    /// [`Display::work_area`](crate::Display::work_area) without relying on desktop window
+    /// coordinates. Returns `None` before creation, while closed, on Wayland before the window
+    /// enters an output, and on headless, web, or non-winit runs. Call it on the UI thread.
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("browser", AppSpec::new("Browser", (960.0, 640.0), || (), |_, _| el()))
+    ///     .on_window(|handle| {
+    ///         if let Some(display) = handle.display() {
+    ///             let _work_area = display.work_area();
+    ///         }
+    ///     });
+    /// let _ = spec;
+    /// ```
+    pub fn display(&self) -> Option<crate::Display> {
+        let window = self.window().ok()?;
+        crate::window::displays::for_window(&window)
+    }
     /// Where the window is on the desktop and whether it's maximized, minimized or full screen,
     /// to save and reopen it there. None while it's closed, and on Wayland, which hides window
-    /// positions. Call it on the UI thread.
+    /// positions (use [`Self::display`] when you only need the window's current monitor). Call it
+    /// on the UI thread.
     pub fn placement(&self) -> Option<crate::windows::WindowPlacement> {
         let window = self.window().ok()?;
         #[cfg(target_os = "macos")]
@@ -177,6 +285,29 @@ impl WindowHandle {
         #[cfg(not(target_os = "macos"))]
         let panel = false;
         crate::window::placement::sample_native_placement(&window, panel, None)
+    }
+    /// Captures macOS AppKit's opaque restorable state for this window (`NSKeyedArchiver` +
+    /// `NSWindow.encodeRestorableState(with:)`), including its Space assignment, so passing the
+    /// bytes back to [`MacWindowOptions::restorable_state`](crate::MacWindowOptions::restorable_state)
+    /// on the next launch reopens the window on that Space. Returns `None` before creation, after
+    /// closing, off the UI thread, and on non-macOS, headless, or web runs.
+    ///
+    /// Moving a window to another Space via Mission Control without changing its frame or
+    /// maximized/full-screen flags does not re-fire [`App::on_placement`](crate::App::on_placement),
+    /// which deduplicates against [`WindowPlacement`](crate::WindowPlacement). Sample this method
+    /// in [`App::on_quit`](crate::App::on_quit) or [`App::on_close`](crate::App::on_close) (or
+    /// [`App::on_close_request`](crate::App::on_close_request) while the window is still on
+    /// screen) so Space-only moves are preserved. Call it on the UI thread.
+    pub fn restorable_state(&self) -> Option<Vec<u8>> {
+        #[cfg(target_os = "macos")]
+        {
+            let window = self.window().ok()?;
+            crate::platform::macos::restorable_state::capture(&window)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
     }
     /// Shows `state` on the window's taskbar button: a progress bar and a count badge (see
     /// [`crate::Taskbar`]). macOS shows the count on the Dock icon, summed over the app's windows
@@ -243,6 +374,37 @@ impl WindowHandle {
         #[cfg(target_arch = "wasm32")]
         let _ = exclude;
     }
+    /// Requests (`true`) or releases (`false`) display idle inhibition while this window is
+    /// shown, retained across native window recreation and overriding any creation-time
+    /// [`App::keep_awake`](crate::App::keep_awake) option.
+    ///
+    /// Safe to call from any thread; requests made before the window starts apply once it
+    /// shows. Read the latest requested state immediately with [`Self::keeps_awake`].
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("wall", AppSpec::new("Wall", (1280.0, 720.0), || (), |_, _| el()))
+    ///     .on_created(|handle| handle.set_keep_awake(true));
+    /// let _ = spec;
+    /// ```
+    pub fn set_keep_awake(&self, keep_awake: bool) {
+        self.set_keep_awake_state(keep_awake);
+        self.send(move |slot| WakeEvent::KeepAwake(slot, keep_awake));
+    }
+    /// Whether display idle inhibition is currently requested for this window
+    /// ([`App::keep_awake`](crate::App::keep_awake), [`Self::set_keep_awake`], or
+    /// [`crate::Tx::set_keep_awake`]).
+    pub fn keeps_awake(&self) -> bool {
+        self.native.keep_awake.load(Ordering::Acquire) == 2
+    }
+    pub(crate) fn seed_keep_awake(&self, keep_awake: bool) {
+        let encoded = if keep_awake { 2 } else { 1 };
+        self.native.keep_awake.compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire).ok();
+    }
+    pub(crate) fn set_keep_awake_state(&self, keep_awake: bool) {
+        self.native.keep_awake.store(if keep_awake { 2 } else { 1 }, Ordering::Release);
+    }
     /// Overrides this window's native light or dark chrome at runtime, retained across native
     /// recreation.
     ///
@@ -307,7 +469,7 @@ impl WindowHandle {
     }
     pub fn place(&self, display: crate::DisplayTarget, placement: crate::OverlayPlacement) {
         let place = crate::windows::PlaceRequest::new(display, placement);
-        self.send(move |slot| WakeEvent::Place(slot, place));
+        self.send(move |slot| WakeEvent::Place(slot, Box::new(place)));
     }
     /// Sets which edge or corner of this window stays fixed when Rune resizes it
     /// ([`App::resize_anchor`](crate::App::resize_anchor),
@@ -323,6 +485,53 @@ impl WindowHandle {
     /// ```
     pub fn set_resize_anchor(&self, anchor: crate::ResizeAnchor) {
         self.send(move |slot| WakeEvent::ResizeAnchor(slot, anchor));
+    }
+    /// Updates this window's minimum and maximum content sizes in logical points while it runs
+    /// ([`Tx::set_window_size_limits`](crate::Tx::set_window_size_limits) from outside a handler).
+    ///
+    /// Passing `None` (or non-positive / non-finite axes) for `min` removes the minimum floor;
+    /// passing `None` (or a non-positive / non-finite axis) for `max` removes the maximum cap.
+    /// When `min` exceeds `max` on an axis, `min` clamps to `max`. Requests are delivered in
+    /// order, so a [`Self::resize`] or [`Self::resize_instant`] called next sees the new limits.
+    /// Retained across native window recreation; ignored on web.
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("device", AppSpec::new("Device", (420.0, 560.0), || (), |_, _| el()))
+    ///     .on_created(|handle| {
+    ///         handle.set_size_limits(Some((200.0, 240.0)), None);
+    ///         handle.resize((200.0, 240.0));
+    ///     });
+    /// let _ = spec;
+    /// ```
+    pub fn set_size_limits(&self, min: Option<(f32, f32)>, max: Option<(f32, f32)>) {
+        let limits = crate::window::spec::WindowSizeLimits::new(min, max);
+        self.send(move |slot| WakeEvent::SizeLimits(slot, limits));
+    }
+    /// Constrains this window's content area to `ratio = Some((width, height))`, or clears the
+    /// constraint with `None` (or any non-positive / non-finite ratio). Retained across native
+    /// window recreation.
+    ///
+    /// Enforced during user resizes on macOS (`NSWindow.contentAspectRatio`), Windows
+    /// (`WM_SIZING` content-area adjustment, composing with `min_size`/`max_size`), and X11
+    /// (`WM_NORMAL_HINTS` `PAspect`); Wayland exposes no toplevel aspect-ratio protocol for user
+    /// drags. Programmatic resizes ([`Self::resize`], [`Self::resize_instant`],
+    /// [`crate::Tx::resize_window`]) that overflow the screen's usable area (or `max_size`)
+    /// scale their content area down proportionally at `ratio` without shrinking below
+    /// `min_size`. Safe to call from any thread; requests made before the window starts apply
+    /// once it does. Ignored on iOS, Android, web, and headless runs without a desktop.
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("device", AppSpec::new("Device", (360.0, 780.0), || (), |_, _| el()))
+    ///     .on_created(|handle| handle.set_aspect_ratio(Some((9.0, 19.5))));
+    /// let _ = spec;
+    /// ```
+    pub fn set_aspect_ratio(&self, ratio: Option<(f32, f32)>) {
+        let ratio = crate::window::spec::sanitize_aspect_ratio(ratio);
+        self.send(move |slot| WakeEvent::AspectRatio(slot, ratio));
     }
     /// [`crate::Tx::resize_window`] from outside a handler, on `tok::motion::DEFAULT`.
     pub fn resize(&self, size: (f32, f32)) {
@@ -419,6 +628,32 @@ impl WindowHandle {
         let handle = window.display_handle().map_err(|e| e.to_string())?;
         Ok(f(handle))
     }
+}
+
+/// Extracts any leading pre-bind `WindowRequest::Open(Some(token))` before the first `Hide` or
+/// `Close`, removing the consumed `Open(Some(_))` events while preserving all other queued events
+/// in order. When multiple leading activation tokens were queued, the latest wins.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn extract_startup_activation_token(events: Vec<WakeEvent>) -> (Option<String>, Vec<WakeEvent>) {
+    let mut token = None;
+    let mut seen_hide_or_close = false;
+    let mut remaining = Vec::with_capacity(events.len());
+    for event in events {
+        if !seen_hide_or_close {
+            match event {
+                WakeEvent::Window(_, WindowRequest::Open(Some(t))) if !t.is_empty() => {
+                    token = Some(t);
+                    continue;
+                }
+                WakeEvent::Window(_, WindowRequest::Hide | WindowRequest::Close) => {
+                    seen_hide_or_close = true;
+                }
+                _ => {}
+            }
+        }
+        remaining.push(event);
+    }
+    (token, remaining)
 }
 
 #[cfg(target_os = "macos")]

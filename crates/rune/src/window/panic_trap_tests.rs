@@ -2,6 +2,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{PanicTrap, is_nested_run_loop_mode};
+use crate::window::DriverBridge;
 use crate::runtime::{Env, Runtime};
 use crate::window::host::app::{test_app, test_app_with_close_request, test_app_with_requests};
 use crate::{Cx, El, Tx, el};
@@ -148,7 +149,7 @@ fn on_focus_and_on_close_panics_are_captured_with_original_message_and_skip_quit
     );
     let mut trap = PanicTrap::default();
     let mut exited = 0;
-    trap.guard(|| exited += 1, || { let _ = app.run_on_quit_request(); });
+    trap.guard(|| exited += 1, || { let _ = app.run_on_quit_request(crate::QuitReason::User); });
     assert_eq!(exited, 1);
     assert!(trap.is_panicking());
     if !trap.is_panicking() {

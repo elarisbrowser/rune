@@ -7,8 +7,10 @@
 
 #![allow(unsafe_code)]
 
+use super::super::pcm::decode_f32_samples;
 use super::machine::Anchor;
 use super::mf::Sound;
+use crate::lock::lock;
 use rune_core::time::Instant;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
@@ -46,16 +48,16 @@ pub(super) struct Clock {
 
 impl Clock {
     pub(super) fn set(&self, anchor: Option<Anchor>) {
-        *self.anchor.lock().unwrap() = anchor;
+        *lock(&self.anchor) = anchor;
         self.changed.notify_all();
     }
     pub(super) fn get(&self) -> Option<Anchor> {
-        *self.anchor.lock().unwrap()
+        *lock(&self.anchor)
     }
     /// Moves the clock `by` seconds to where the sound plays, unless the UI replaced it since
     /// `anchor` was read.
     pub(super) fn nudge(&self, anchor: Anchor, by: f64) {
-        let mut current = self.anchor.lock().unwrap();
+        let mut current = lock(&self.anchor);
         if *current == Some(anchor) {
             *current = Some(Anchor { pos: anchor.pos + by, ..anchor });
         }
@@ -63,7 +65,7 @@ impl Clock {
     /// Sleeps until the clock runs at 1x (or patience passes) while it doesn't: sound plays
     /// only at normal speed.
     fn wait_while_stopped(&self, patience: Duration) {
-        let anchor = self.anchor.lock().unwrap();
+        let anchor = lock(&self.anchor);
         if anchor.is_none_or(|a| (a.rate - 1.0).abs() >= 1e-6) {
             self.changed.wait_timeout(anchor, patience).ok();
         }
@@ -130,7 +132,7 @@ impl Queue {
         if end <= skip_before {
             return None;
         }
-        let mut feed = self.feed.lock().unwrap();
+        let mut feed = lock(&self.feed);
         feed.samples += samples.len();
         feed.chunks.push_back(Chunk { pts, samples });
         Some(end)
@@ -138,7 +140,7 @@ impl Queue {
 
     /// Forgets queued sound (a seek).
     pub(super) fn flush(&self) {
-        let mut feed = self.feed.lock().unwrap();
+        let mut feed = lock(&self.feed);
         feed.chunks.clear();
         feed.samples = 0;
         feed.cursor = None;
@@ -146,7 +148,7 @@ impl Queue {
 
     /// Drops queued sound that playback has already passed while muted.
     pub(super) fn discard_before(&self, pos: f64) {
-        let mut feed = self.feed.lock().unwrap();
+        let mut feed = lock(&self.feed);
         if feed.chunks.is_empty() {
             return;
         }
@@ -154,13 +156,13 @@ impl Queue {
     }
 
     pub(super) fn set_gain(&self, gain: f32) {
-        self.feed.lock().unwrap().gain = gain.clamp(0.0, 1.0);
+        lock(&self.feed).gain = gain.clamp(0.0, 1.0);
     }
 
     /// Enough is queued; the decoder may wait.
     pub(super) fn full(&self) -> bool {
         let per_second = f64::from(self.sound.rate) * f64::from(self.sound.channels);
-        self.feed.lock().unwrap().samples as f64 >= AHEAD * per_second
+        lock(&self.feed).samples as f64 >= AHEAD * per_second
     }
 }
 
@@ -175,7 +177,7 @@ pub(super) struct Output {
 impl Output {
     pub(super) fn open(queue: &Queue, clock: Arc<Clock>) -> Result<Self, String> {
         let stream = {
-            let mut feed = queue.feed.lock().unwrap();
+            let mut feed = lock(&queue.feed);
             feed.stream = feed.stream.wrapping_add(1).max(1);
             feed.cursor = None;
             feed.stream
@@ -188,10 +190,10 @@ impl Output {
                 // SAFETY: COM for this thread, matched below.
                 let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
                 match Stream::new(sound) {
-                    Ok(s) => {
-                        ready.send(Ok(())).ok();
+                    Ok(s) if ready.send(Ok(())).is_ok() => {
                         s.run(&thread_feed, stream, &thread_clock, sound);
                     }
+                    Ok(_) => {}
                     Err(e) => {
                         ready.send(Err(e)).ok();
                     }
@@ -202,8 +204,20 @@ impl Output {
                 }
             })
             .map_err(|e| e.to_string())?;
-        started.recv().map_err(|_| "the sound thread stopped".to_string())??;
-        Ok(Self { feed: queue.feed.clone(), clock, stream })
+        match started.recv_timeout(Duration::from_millis(750)) {
+            Ok(Ok(())) => Ok(Self { feed: queue.feed.clone(), clock, stream }),
+            Ok(Err(e)) => Err(e),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let mut feed = lock(&queue.feed);
+                if feed.stream == stream {
+                    feed.stream = feed.stream.wrapping_add(1);
+                }
+                Err("opening sound output timed out".into())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err("the sound thread stopped".into())
+            }
+        }
     }
 
     /// Nothing plays: paused, stalled or ended.
@@ -218,7 +232,7 @@ impl Output {
 impl Drop for Output {
     fn drop(&mut self) {
         {
-            let mut feed = self.feed.lock().unwrap();
+            let mut feed = lock(&self.feed);
             if feed.stream == self.stream {
                 feed.stream = feed.stream.wrapping_add(1);
             }
@@ -229,25 +243,38 @@ impl Drop for Output {
 
 /// A decoded float sample's interleaved values.
 fn samples(sample: &IMFSample) -> Option<Vec<f32>> {
-    // SAFETY: the buffer is locked for the copy and unlocked after it.
+    // SAFETY: the buffer is locked for the copy and unlocked after it; Media Foundation promises
+    // neither alignment nor a non-null pointer for an empty buffer, so the bytes are read as bytes.
     unsafe {
         let buffer = sample.ConvertToContiguousBuffer().ok()?;
         let (mut base, mut len) = (std::ptr::null_mut(), 0u32);
         buffer.Lock(&mut base, None, Some(&mut len)).ok()?;
-        let values = std::slice::from_raw_parts(base.cast::<f32>(), len as usize / 4).to_vec();
+        let bytes: &[u8] = if base.is_null() || len == 0 { &[] } else { std::slice::from_raw_parts(base, len as usize) };
+        let values = decode_f32_samples(bytes);
         buffer.Unlock().ok();
         Some(values)
+    }
+}
+
+/// The stream's wake event, closed when dropped so no return path leaks it.
+struct OwnedEvent(HANDLE);
+
+impl Drop for OwnedEvent {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` came from `CreateEventW` and is closed only here.
+        unsafe { CloseHandle(self.0).ok() };
     }
 }
 
 struct Stream {
     client: IAudioClient,
     render: IAudioRenderClient,
-    event: HANDLE,
     frames: u32,
     latency: Duration,
     /// The device's position counter and its ticks per second, when available.
     position: Option<(IAudioClock, u64)>,
+    /// Declared last, so the audio interfaces that signal it are released before it closes.
+    event: OwnedEvent,
 }
 
 /// Smoothed audio-vs-clock drift and learned start-latency bias.
@@ -304,8 +331,8 @@ impl Stream {
             };
             let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
             client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER.as_nanos() as i64 / 100, 0, &format, None).map_err(|e| e.message())?;
-            let event = CreateEventW(None, false, false, None).map_err(|e| e.message())?;
-            client.SetEventHandle(event).map_err(|e| e.message())?;
+            let event = OwnedEvent(CreateEventW(None, false, false, None).map_err(|e| e.message())?);
+            client.SetEventHandle(event.0).map_err(|e| e.message())?;
             let render: IAudioRenderClient = client.GetService().map_err(|e| e.message())?;
             let frames = client.GetBufferSize().map_err(|e| e.message())?;
             let latency = Duration::from_nanos(client.GetStreamLatency().unwrap_or(0).max(0) as u64 * 100);
@@ -345,8 +372,8 @@ impl Stream {
                 clock.wait_while_stopped(Duration::from_secs(1));
             }
             // SAFETY: a wait on this stream's own event.
-            let woke = started && unsafe { WaitForSingleObject(self.event, 20) } == WAIT_OBJECT_0;
-            if feed.lock().unwrap().stream != stream {
+            let woke = started && unsafe { WaitForSingleObject(self.event.0, 20) } == WAIT_OBJECT_0;
+            if lock(feed).stream != stream {
                 break;
             }
             let anchor = clock.get().filter(|a| (a.rate - 1.0).abs() < 1e-6);
@@ -360,7 +387,7 @@ impl Stream {
                     started = false;
                     written = 0;
                     since = None;
-                    let mut guard = feed.lock().unwrap();
+                    let mut guard = lock(feed);
                     if guard.stream == stream {
                         guard.cursor = None;
                     }
@@ -381,7 +408,7 @@ impl Stream {
                 let Ok(data) = self.render.GetBuffer(free) else { continue };
                 let out = std::slice::from_raw_parts_mut(data.cast::<f32>(), free as usize * channels);
                 let (alive, off) = {
-                    let mut guard = feed.lock().unwrap();
+                    let mut guard = lock(feed);
                     if guard.stream != stream {
                         out.fill(0.0);
                         (false, None)
@@ -410,11 +437,8 @@ impl Stream {
                 clock.nudge(anchor, nudge);
             }
         }
-        // SAFETY: stops this stream and closes its event.
-        unsafe {
-            self.client.Stop().ok();
-            CloseHandle(self.event).ok();
-        }
+        // SAFETY: stops this stream; dropping it closes its event.
+        unsafe { self.client.Stop().ok() };
     }
 }
 

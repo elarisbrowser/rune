@@ -115,6 +115,7 @@ impl Inh {
     }
 
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn pack_flags(
         held_moving: bool,
         scale_tracked: bool,
@@ -164,6 +165,8 @@ pub(in crate::runtime) struct InhCold {
     pub(in crate::runtime) anchor: [f32; 2],
     pub(in crate::runtime) anchor_to: [f32; 2],
     pub(in crate::runtime) blur: f32,
+    /// Composed `El::brightness` / hover / press brightness multiplier for this subtree (default `1.0`).
+    pub(in crate::runtime) brightness: f32,
     /// The part of `dx`/`dy` from flights' covers above.
     pub(in crate::runtime) cover: [f32; 2],
     /// The nearest `El::press_color` above or here, and how far a press on it is held (0-1).
@@ -186,6 +189,12 @@ pub(in crate::runtime) struct InhCold {
     pub(in crate::runtime) snap_steady: [f32; 2],
     /// Origin in points of the paint containment above (`El::paint_contained`).
     pub(in crate::runtime) snap_contain: [f32; 2],
+    /// Accumulated paint-only whole-pixel snap delta (device px) for unscaled `El::offset` /
+    /// `El::live_offset` targets above, keeping `Scene` / `Runtime::elements` fractional.
+    pub(in crate::runtime) snap_offset: [f32; 2],
+    /// Vertical device-pixel phase in `[-0.5, 0.5)` (1/64 px grid) absorbed from reflow above
+    /// stationary rows inside an ancestor scroll viewport (`scroll_drawn::SnapPhase`).
+    pub(in crate::runtime) snap_phase: f32,
     /// Nearest scaled snap layer above or here, as an index plus one (0: none).
     pub(in crate::runtime) snap_layer: u32,
     /// The parent's edges, for centring.
@@ -204,6 +213,7 @@ impl InhCold {
         anchor: [0.0; 2],
         anchor_to: [0.0; 2],
         blur: 0.0,
+        brightness: 1.0,
         cover: [0.0; 2],
         pressed: 0.0,
         press_to: None,
@@ -215,6 +225,8 @@ impl InhCold {
         press_off_by: [0.0; 2],
         snap_steady: [0.0; 2],
         snap_contain: [0.0; 2],
+        snap_offset: [0.0; 2],
+        snap_phase: 0.0,
         snap_layer: 0,
         snap_parent: None,
     };
@@ -226,6 +238,19 @@ impl InhCold {
         *rigid = [rigid[0] - c[0] + o[0], rigid[1] - c[1] + o[1]];
         self.snap_steady = [self.snap_steady[0] - c[0] + o[0], self.snap_steady[1] - c[1] + o[1]];
         self.snap_contain = o;
+    }
+
+    /// `El::paint_contained_self` at this element's window-point origin `o`: establishes a fresh
+    /// containment root for the element itself and its subtree so a nested `El::paint_contained`
+    /// cleanly replaces `o` without double-counting it.
+    #[inline]
+    pub(in crate::runtime) fn contain_self(&mut self, rigid: &mut [f32; 2], o: [f32; 2]) {
+        *rigid = o;
+        self.snap_steady = o;
+        self.snap_contain = o;
+        self.snap_offset = [0.0; 2];
+        self.snap_phase = 0.0;
+        self.snap_parent = None;
     }
 }
 
@@ -263,11 +288,11 @@ impl ScaleMotion {
 #[inline(always)]
 fn hash_f32s(h: &mut rune_motion::Fx, v: &[f32]) {
     use std::hash::Hasher;
-    let mut pairs = v.chunks_exact(2);
-    for p in &mut pairs {
+    let (pairs, remainder) = v.as_chunks::<2>();
+    for p in pairs {
         h.write_u64(u64::from(p[0].to_bits()) | u64::from(p[1].to_bits()) << 32);
     }
-    if let [x] = pairs.remainder() {
+    if let [x] = remainder {
         h.write_u32(x.to_bits());
     }
 }
@@ -288,8 +313,8 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
         h.write_u8(0);
     } else {
         h.write_u8(1);
-        hash_f32s(&mut h, &[c.first_fade, c.blur, c.pressed, c.scale_target]);
-        for a in [c.fade, c.fade_origin, c.paint_fade, c.paint_fade_origin, c.group_rect] {
+        hash_f32s(&mut h, &[c.first_fade, c.blur, c.brightness, c.pressed, c.scale_target]);
+        for a in [c.fade, c.fade_origin, c.paint_fade, c.paint_fade_origin] {
             hash_f32s(&mut h, &a);
         }
         h.write_u8(u8::from(c.group_hidden));
@@ -299,6 +324,8 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
         hash_f32s(&mut h, &c.press_off_by);
         hash_f32s(&mut h, &c.snap_steady);
         hash_f32s(&mut h, &c.snap_contain);
+        hash_f32s(&mut h, &c.snap_offset);
+        hash_f32s(&mut h, &[c.snap_phase]);
         match c.rounded {
             Some((a, b)) => { h.write_u8(1); hash_f32s(&mut h, &a); hash_f32s(&mut h, &b); }
             None => h.write_u8(0),
@@ -324,7 +351,7 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
         }
     }
     let base = h.finish();
-    let full = keep::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]]);
+    let full = keep::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], c.group_rect);
     (full, base)
 }
 

@@ -5,6 +5,9 @@
 use std::borrow::Cow;
 use crate::El;
 
+mod actions;
+mod table;
+
 /// How assistive technology announces changes to an element's text ([`El::live_region`]), as ARIA's
 /// `aria-live`. Role `"status"` is polite and `"alert"` assertive unless set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -221,6 +224,10 @@ pub(crate) struct A11yMore {
     pub row_index: Option<usize>,
     /// 1-based column index of a `row`, `cell`, `gridcell`, `columnheader` or `rowheader` (`El::column_index`).
     pub column_index: Option<usize>,
+    /// Rows a merged `cell`, `gridcell`, `columnheader` or `rowheader` covers (`El::row_span`).
+    pub row_span: Option<usize>,
+    /// Columns a merged `cell`, `gridcell`, `columnheader` or `rowheader` covers (`El::column_span`).
+    pub column_span: Option<usize>,
     /// Whether a `listbox`, `tree`, `grid` or `tablist` allows multiple selected items (`El::multiselectable`).
     pub multiselectable: bool,
     /// Whether user input or selection is required (`El::required`).
@@ -239,6 +246,8 @@ pub(crate) struct A11yMore {
     pub owns: Option<String>,
     /// Starting ordinal of an ordered `"list"` element (HTML `<ol start="…">`).
     pub list_start: Option<u64>,
+    /// Test selector identifier (`El::test_id`).
+    pub test_id: Option<String>,
 }
 
 /// Accessibility state beyond role and label (`El::level`, `El::expanded`, `El::secure`, and
@@ -473,8 +482,17 @@ impl El {
         range.step = Some(step);
         self
     }
-    /// Whether a checkbox, switch, radio button or toggle button is on (ARIA `aria-checked`
-    /// or `aria-pressed`). Leave it unset on controls that can't be.
+    /// Whether a toggleable or selectable control is on across native AccessKit and the web
+    /// accessibility mirror:
+    ///
+    /// - `checkbox`, `switch`, `radio`, `menuitem`, `menuitemcheckbox`, `menuitemradio`, and
+    ///   `treeitem`: checked state (AccessKit `toggled`, ARIA `aria-checked`).
+    /// - `button`: pressed state (AccessKit `toggled`, ARIA `aria-pressed`).
+    /// - `option` and `tab`: selected state (AccessKit `selected`, ARIA `aria-selected`),
+    ///   taking precedence over [`El::focus_selected`] so a multi-select listbox can mark
+    ///   several options selected independently of the active Tab stop.
+    ///
+    /// Leave it unset on controls that carry none of these states.
     pub fn checked(mut self, on: bool) -> Self {
         self.cold_mut().a11y.checked = Some(if on { Checked::True } else { Checked::False });
         self
@@ -681,7 +699,8 @@ impl El {
     /// This element's place in its set, 1-based, and the set's size (ARIA `aria-posinset` and
     /// `aria-setsize`): a row of a list that builds only some of its rows says where it is.
     /// Item rows of `virtual_rows` and `virtualize` lists get it without this; non-item rows
-    /// such as headings do not.
+    /// such as headings do not. On `virtual_rows` lists with non-item rows or unknown totals,
+    /// prefer [`El::virtual_row_set_pos`] on the container so `memo` rows stay cached on prepend.
     pub fn position_in_set(mut self, position: usize, size: usize) -> Self {
         self.cold_mut().a11y.more().set = Some((position, size));
         self
@@ -703,122 +722,25 @@ impl El {
         self.cold_mut().a11y.more().list_start = Some(start);
         self
     }
-    /// Total number of rows in a `table`, `grid` or `treegrid` (ARIA `aria-rowcount`), when
-    /// not all rows are mounted. Overrides the count a `virtual_rows` container derives from its
-    /// rows.
-    pub fn row_count(mut self, count: usize) -> Self {
-        self.cold_mut().a11y.more().row_count = Some(count);
-        self
-    }
-    /// Total number of columns in a `table`, `grid` or `treegrid` (ARIA `aria-colcount`), when
-    /// not all columns are mounted.
-    pub fn column_count(mut self, count: usize) -> Self {
-        self.cold_mut().a11y.more().column_count = Some(count);
-        self
-    }
-    /// This element's 1-based row index in a `table`, `grid` or `treegrid` (ARIA
-    /// `aria-rowindex`), on a `row`, `cell`, `gridcell`, `columnheader` or `rowheader`.
-    /// Rows directly under a `virtual_rows` `table` or `grid` get it without this.
-    pub fn row_index(mut self, index: usize) -> Self {
-        self.cold_mut().a11y.more().row_index = Some(index);
-        self
-    }
-    /// This element's 1-based column index in a `table`, `grid` or `treegrid` (ARIA
-    /// `aria-colindex`), on a `row`, `cell`, `gridcell`, `columnheader` or `rowheader`.
-    pub fn column_index(mut self, index: usize) -> Self {
-        self.cold_mut().a11y.more().column_index = Some(index);
-        self
-    }
-    /// The keyboard shortcut that does what this control does, as the platform writes it
-    /// (`"Ctrl+S"`, `"⌘S"`), for assistive technology to read.
-    pub fn shortcut_hint(mut self, keys: impl Into<String>) -> Self {
-        self.cold_mut().a11y.more().shortcut = Some(keys.into());
-        self
-    }
-    /// Handle assistive-technology actions ([`accesskit::Action`]) sent to descendants that do
-    /// not handle them directly.
+    /// Test selector identifier for automated tests: emitted on web accessibility mirror nodes,
+    /// `--html` exports, and active focused text-input proxies under
+    /// [`App::test_id_attribute`](crate::App::test_id_attribute) (default `"data-testid"`), and
+    /// reported on [`ElementInfo::test_id`](crate::ElementInfo::test_id) and `--tree` JSON
+    /// (`"testId"`).
     ///
-    /// Use this on a composite container (`"listbox"`, `"tree"`, `"grid"`, `"table"`, `"menu"`,
-    /// `"tablist"`) that owns pointer and keyboard input instead of placing [`El::on_press`] on
-    /// every row. While this container is enabled and reachable, actionable descendant items with
-    /// composite-item roles (`"option"`, `"treeitem"`, `"row"`, `"cell"`, `"gridcell"`, `"tab"`,
-    /// `"menuitem"`, `"menuitemcheckbox"`, `"menuitemradio"`) advertise `Action::Click` in the
-    /// accessibility tree and web mirror; decorative and non-item descendants do not.
-    ///
-    /// When an unhandled element action arrives on an enabled descendant, Rune walks live,
-    /// enabled ancestors innermost-first and calls `f` with the target element's key (or its path
-    /// when unkeyed) and the requested action. Return `true` to consume the action, or `false` to
-    /// let an enclosing `on_a11y_action` handle it.
-    ///
-    /// ```
-    /// # use rune::{accesskit::Action, col, el, text};
-    /// # struct State { selected: String }
-    /// col().key("list").role("listbox").label("Files")
-    ///     .on_a11y_action(|s: &mut State, key, action, _| {
-    ///         if action == Action::Click {
-    ///             s.selected = key.to_owned();
-    ///             return true;
-    ///         }
-    ///         false
-    ///     })
-    ///     .child(el().key("o1").role("option").label("README.md").child(text("README.md")));
-    /// ```
-    pub fn on_a11y_action<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, &str, accesskit::Action, &mut crate::el::Tx) -> bool + 'static,
-    ) -> Self {
-        self.handlers.on_a11y_action = Some(std::rc::Rc::new(move |s, key, action, tx| {
-            f(crate::states::downcast::<S>(s), key, action, tx)
-        }));
-        self
-    }
-
-    /// Add a named custom accessibility action on this element (VoiceOver's Actions rotor on
-    /// macOS, AT-SPI's `Action` interface on Linux, and visually hidden action buttons in the
-    /// web accessibility mirror).
-    ///
-    /// Use this on composite rows or cards whose secondary actions (such as "Open", "Pin", or
-    /// "More") appear only on hover or focus, so screen reader users can discover and invoke
-    /// them directly from the element without mounting extra Tab stops on every row.
-    ///
-    /// Repeatable: call once per action. Calling again with the same `id` updates that action's
-    /// label and handler in place. An empty `id` or blank `label` is ignored. Custom actions are
-    /// advertised only while the element is enabled, non-inert, and not occluded by a modal; they
-    /// do not alter the element's role, focusability, or pointer hit testing.
-    ///
-    /// ```
-    /// # use rune::{el, text};
-    /// # struct State { opened: bool, more: bool }
-    /// let _row = el()
-    ///     .key("row-1")
-    ///     .role("article")
-    ///     .label("Row one")
-    ///     .focusable(true)
-    ///     .a11y_action("open", "Open", |s: &mut State, _| s.opened = true)
-    ///     .a11y_action("more", "More", |s: &mut State, _| s.more = true)
-    ///     .child(text("Row one"));
-    /// ```
-    pub fn a11y_action<S: 'static>(
-        mut self,
-        id: impl Into<String>,
-        label: impl Into<String>,
-        f: impl Fn(&mut S, &mut crate::el::Tx) + 'static,
-    ) -> Self {
+    /// Duplicates are allowed (for repeated list rows or menu items). Unmirrored containers
+    /// carrying a test id emit a plain `<div>` with no ARIA role in the web mirror, and text
+    /// elements with a test id do not merge into neighbouring text runs. Passing an empty string
+    /// clears any previous test id without allocating.
+    pub fn test_id(mut self, id: impl Into<String>) -> Self {
         let id = id.into();
-        let label = label.into();
-        if id.is_empty() || label.trim().is_empty() {
+        if id.is_empty() {
+            if let Some(more) = self.cold.a11y.more.as_ref() && more.test_id.is_some() {
+                self.cold_mut().a11y.more().test_id = None;
+            }
             return self;
         }
-        let handler: crate::el::PressFn = std::rc::Rc::new(move |s, tx| {
-            f(crate::states::downcast::<S>(s), tx)
-        });
-        let actions = self.handlers.custom_a11y_actions.get_or_insert_with(Default::default);
-        if let Some(existing) = actions.iter_mut().find(|a| a.id == id) {
-            existing.label = label;
-            existing.handler = handler;
-        } else {
-            actions.push(crate::el::CustomA11yAction { id, label, handler });
-        }
+        self.cold_mut().a11y.more().test_id = Some(id);
         self
     }
 }

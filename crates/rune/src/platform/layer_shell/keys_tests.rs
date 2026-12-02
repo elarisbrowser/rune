@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
@@ -10,34 +10,8 @@ use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
 use crate::el::Align;
 use crate::overlay::keys::{KeyHold, KeyHoldEvent};
 use crate::overlay::{Placement, ScreenEdge};
+use crate::platform::wayland::wire_test_support::{push_str, push_u32, send_msg, u32_at};
 use crate::{KeyPolicy, OverlayOptions};
-
-fn push_u32(buf: &mut Vec<u8>, v: u32) {
-    buf.extend_from_slice(&v.to_ne_bytes());
-}
-
-fn push_str(buf: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
-    push_u32(buf, (bytes.len() + 1) as u32);
-    buf.extend_from_slice(bytes);
-    buf.push(0);
-    while buf.len() % 4 != 0 {
-        buf.push(0);
-    }
-}
-
-fn send_msg(stream: &mut UnixStream, sender_id: u32, opcode: u16, payload: &[u8]) -> std::io::Result<()> {
-    let total = 8 + payload.len();
-    let mut msg = Vec::with_capacity(total);
-    push_u32(&mut msg, sender_id);
-    push_u32(&mut msg, ((total as u32) << 16) | u32::from(opcode));
-    msg.extend_from_slice(payload);
-    stream.write_all(&msg)
-}
-
-fn u32_at(buf: &[u8], offset: usize) -> u32 {
-    u32::from_ne_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]])
-}
 
 #[derive(Default)]
 struct SurfaceLog {
@@ -51,10 +25,12 @@ struct SurfaceLog {
 /// `shell_version`, and `wl_seat`. Records every `zwlr_layer_surface_v1.set_keyboard_interactivity`
 /// (opcode 4) before each surface's first `wl_surface.commit` (opcode 6), and replies with
 /// `zwlr_layer_surface_v1.configure` on that initial commit.
+type CommitLog = Arc<Mutex<Vec<Vec<u32>>>>;
+
 fn spawn_interactivity_compositor(
     mut server: UnixStream,
     shell_version: u32,
-) -> (Arc<Mutex<Vec<Vec<u32>>>>, Arc<Mutex<Vec<Vec<u32>>>>, std::thread::JoinHandle<()>) {
+) -> (CommitLog, CommitLog, std::thread::JoinHandle<()>) {
     let first_commits = Arc::new(Mutex::new(Vec::<Vec<u32>>::new()));
     let post_commits = Arc::new(Mutex::new(Vec::<Vec<u32>>::new()));
     let first_out = first_commits.clone();
@@ -93,15 +69,11 @@ fn spawn_interactivity_compositor(
                     push_u32(&mut p, name);
                     push_str(&mut p, iface);
                     push_u32(&mut p, ver);
-                    if send_msg(&mut server, reg_id, 0, &p).is_err() {
-                        return;
-                    }
+                    send_msg(&mut server, reg_id, 0, &p).ok();
                 }
             } else if sender_id == 1 && opcode == 0 && payload.len() >= 4 {
                 let cb_id = u32_at(&payload, 0);
-                if send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).is_err() {
-                    break;
-                }
+                send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).ok();
             } else if registries.contains(&sender_id) && opcode == 0 && payload.len() >= 8 {
                 let name = u32_at(&payload, 0);
                 let str_len = u32_at(&payload, 4) as usize;
@@ -113,7 +85,7 @@ fn spawn_interactivity_compositor(
                         shells.insert(new_id);
                     } else if name == 3 {
                         // Pointer (1) | Keyboard (2)
-                        let _ = send_msg(&mut server, new_id, 0, &3u32.to_ne_bytes());
+                        send_msg(&mut server, new_id, 0, &3u32.to_ne_bytes()).ok();
                     }
                 }
             } else if shells.contains(&sender_id) && opcode == 0 && payload.len() >= 8 {
@@ -133,8 +105,9 @@ fn spawn_interactivity_compositor(
                 } else {
                     log.before_first_commit.push(mode);
                 }
-            } else if opcode == 7 && active_layers.remove(&sender_id).is_some() {
-            } else if opcode == 0 && active_surfaces.remove(&sender_id).is_some() {
+            } else if (opcode == 7 && active_layers.remove(&sender_id).is_some())
+                || (opcode == 0 && active_surfaces.remove(&sender_id).is_some())
+            {
             } else if opcode == 6 && let Some(&idx) = active_surfaces.get(&sender_id) {
                 let log = &mut logs[idx];
                 if !log.configured {
@@ -145,9 +118,7 @@ fn spawn_interactivity_compositor(
                     serial += 1;
                     push_u32(&mut cfg, 200);
                     push_u32(&mut cfg, 100);
-                    if send_msg(&mut server, log.layer_id, 0, &cfg).is_err() {
-                        break;
-                    }
+                    send_msg(&mut server, log.layer_id, 0, &cfg).ok();
                 }
             }
         }
@@ -190,8 +161,12 @@ fn a_surface_made_holding_the_keys_asks_for_them_in_its_first_commit_and_once() 
 
         let on_demand = OverlayOptions { keys: KeyPolicy::OnDemand, ..Default::default() };
         let l2 = super::LayerSurface::new(display, "ondemand-held", placement, false, &on_demand, None, true)
-            .expect("configured on-demand surface");
+            .expect("configured on-demand held surface");
         drop(l2);
+
+        let l2b = super::LayerSurface::new(display, "ondemand-unheld", placement, false, &on_demand, None, false)
+            .expect("configured on-demand unheld surface");
+        drop(l2b);
 
         let none = OverlayOptions { keys: KeyPolicy::None, ..Default::default() };
         let l3 = super::LayerSurface::new(display, "none-held", placement, false, &none, None, true)
@@ -199,7 +174,7 @@ fn a_surface_made_holding_the_keys_asks_for_them_in_its_first_commit_and_once() 
         drop(l3);
 
         let l4 = super::LayerSurface::new(display, "excl-unheld", placement, false, &exclusive, None, false)
-            .expect("configured unheld surface");
+            .expect("configured unheld exclusive surface");
         drop(l4);
 
         drop(host);
@@ -207,10 +182,11 @@ fn a_surface_made_holding_the_keys_asks_for_them_in_its_first_commit_and_once() 
         assert_eq!(
             *first_commits.lock().unwrap(),
             vec![
-                vec![1], // Exclusive, once, before first commit
-                vec![2], // OnDemand, once, before first commit
+                vec![1], // Exclusive held, once, before first commit
+                vec![2], // OnDemand held, once, before first commit
+                vec![2], // OnDemand unheld commits OnDemand on v4 so click-to-focus works on show
                 vec![0], // KeyPolicy::None stays None
-                vec![0], // hold_keys = false starts at None
+                vec![0], // Exclusive with hold_keys = false starts at None
             ],
         );
     }
@@ -230,20 +206,82 @@ fn a_surface_made_holding_the_keys_asks_for_them_in_its_first_commit_and_once() 
             .expect("configured exclusive v3 surface");
         drop(l1);
 
+        let l1b = super::LayerSurface::new(display, "excl-v3-unheld", placement, false, &exclusive, None, false)
+            .expect("configured unheld exclusive v3 surface");
+        drop(l1b);
+
         let on_demand = OverlayOptions { keys: KeyPolicy::OnDemand, ..Default::default() };
         let l2 = super::LayerSurface::new(display, "ondemand-v3", placement, false, &on_demand, None, true)
             .expect("configured on-demand v3 surface");
         drop(l2);
+
+        let l2b = super::LayerSurface::new(display, "ondemand-v3-unheld", placement, false, &on_demand, None, false)
+            .expect("configured unheld on-demand v3 surface");
+        drop(l2b);
 
         drop(host);
         server_thread.join().unwrap();
         assert_eq!(
             *first_commits.lock().unwrap(),
             vec![
-                vec![1], // Exclusive works on v3
-                vec![0], // OnDemand must not send v4 enum on v3
+                vec![1], // Exclusive held works on v3
+                vec![0], // Exclusive unheld starts at None on v3
+                vec![0], // OnDemand held must not send v4 enum on v3
+                vec![0], // OnDemand unheld must not send v4 enum on v3
             ],
         );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn on_demand_starts_interactive_on_v4_releases_to_none_and_re_enables_on_request_keys() -> std::io::Result<()> {
+    // Version 4: OnDemand starts at OnDemand (2) on show, drops to None (0) on release_keys,
+    // and returns to OnDemand (2) on request_keys.
+    {
+        let (client, server) = UnixStream::pair()?;
+        let (first_commits, post_commits, server_thread) = spawn_interactivity_compositor(server, 4);
+        let Ok(host) = Connection::from_socket(client) else { return Ok(()); };
+        let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+            NonNull::new(host.display().id().as_ptr().cast()).unwrap(),
+        ));
+        let placement = test_placement();
+        let options = OverlayOptions { keys: KeyPolicy::OnDemand, ..Default::default() };
+
+        let mut layer = super::LayerSurface::new(display, "ondemand-v4", placement, false, &options, None, false)
+            .expect("initial on-demand surface");
+        let _ = layer.release_keys();
+        let _ = layer.request_keys();
+        drop(layer);
+
+        drop(host);
+        server_thread.join().unwrap();
+        assert_eq!(*first_commits.lock().unwrap(), vec![vec![2]]);
+        assert_eq!(*post_commits.lock().unwrap(), vec![vec![0, 2]]);
+    }
+
+    // Version 3: OnDemand stays None (0) and request_keys / release_keys send no extra updates.
+    {
+        let (client, server) = UnixStream::pair()?;
+        let (first_commits, post_commits, server_thread) = spawn_interactivity_compositor(server, 3);
+        let Ok(host) = Connection::from_socket(client) else { return Ok(()); };
+        let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+            NonNull::new(host.display().id().as_ptr().cast()).unwrap(),
+        ));
+        let placement = test_placement();
+        let options = OverlayOptions { keys: KeyPolicy::OnDemand, ..Default::default() };
+
+        let mut layer = super::LayerSurface::new(display, "ondemand-v3", placement, false, &options, None, false)
+            .expect("initial on-demand v3 surface");
+        assert!(!layer.request_keys());
+        assert!(!layer.release_keys());
+        drop(layer);
+
+        drop(host);
+        server_thread.join().unwrap();
+        assert_eq!(*first_commits.lock().unwrap(), vec![vec![0]]);
+        assert_eq!(*post_commits.lock().unwrap(), vec![Vec::<u32>::new()]);
     }
 
     Ok(())
@@ -300,4 +338,175 @@ fn a_surface_made_in_place_of_one_that_held_the_keys_comes_up_holding_them() -> 
         ],
     );
     Ok(())
+}
+
+#[test]
+fn stalled_exclusive_layer_releases_keys_and_blurs_on_resume_without_leave() -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let (client, server) = UnixStream::pair()?;
+    let (first_commits, post_commits, server_thread) = spawn_interactivity_compositor(server, 4);
+    let Ok(host) = Connection::from_socket(client) else { return Ok(()); };
+    let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+        NonNull::new(host.display().id().as_ptr().cast()).unwrap(),
+    ));
+    let placement = test_placement();
+    let options = OverlayOptions { keys: KeyPolicy::Exclusive, ..Default::default() };
+
+    let mut layer = super::LayerSurface::new(display, "excl-stall", placement, false, &options, None, true)
+        .expect("exclusive layer surface");
+    for _ in 0..100 {
+        if !first_commits.lock().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let w = wakes.clone();
+    layer.watch_exclusive_keys_with_stall(
+        Arc::new(move || { w.fetch_add(1, Ordering::Relaxed); }),
+        true,
+        Duration::from_millis(60),
+    );
+    // Simulate active focus with a compositor that emits no synthetic wl_keyboard.leave.
+    layer.state.keyboard_focus = super::keyboard::FocusState::Focused;
+
+    let mut released = false;
+    for _ in 0..100 {
+        if layer.key_watchdog.as_ref().is_some_and(super::key_watchdog::KeyWatchdog::is_released_pending) {
+            released = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(released, "watchdog should release exclusive keys after stall timeout");
+    assert!(wakes.load(Ordering::Relaxed) >= 1, "watchdog should wake idle loop before releasing");
+
+    // When the event loop resumes, dispatch() reconciles focus and emits blur once.
+    let changes = layer.dispatch();
+    assert!(
+        changes.input.iter().any(|ev| matches!(ev, super::Input::Focus(false))),
+        "resuming after watchdog release must deliver blur even without wl_keyboard.leave"
+    );
+    assert!(!layer.has_keyboard_focus());
+
+    drop(layer);
+    drop(host);
+    server_thread.join().unwrap();
+    assert_eq!(*first_commits.lock().unwrap(), vec![vec![1]]);
+    assert_eq!(*post_commits.lock().unwrap(), vec![vec![0]]);
+    Ok(())
+}
+
+#[test]
+fn xkb_virtual_modifiers_distinguish_super_hyper_and_meta_in_layer_shell() {
+    use xkbcommon::xkb;
+
+    const MOD1: u32 = 1 << 3;
+    const MOD3: u32 = 1 << 5;
+    const MOD4: u32 = 1 << 6;
+
+    let compile = |symbols_body: &str| {
+        let map_str = format!(
+            r#"xkb_keymap {{
+                xkb_keycodes "test" {{
+                    minimum = 8;
+                    maximum = 255;
+                    <CAPS> = 66;
+                    <LALT> = 64;
+                    <LWIN> = 133;
+                    <AD01> = 24;
+                }};
+                xkb_types "test" {{
+                    virtual_modifiers Alt, Super, Hyper, Meta;
+                    type "ONE_LEVEL" {{
+                        modifiers = none;
+                        level_name[Level1] = "Any";
+                    }};
+                }};
+                xkb_compat "test" {{
+                    virtual_modifiers Alt, Super, Hyper, Meta;
+                    interpret Alt_L+AnyOf(all) {{ virtualModifier = Alt; action = SetMods(modifiers=modMapMods); }};
+                    interpret Super_L+AnyOf(all) {{ virtualModifier = Super; action = SetMods(modifiers=modMapMods); }};
+                    interpret Hyper_L+AnyOf(all) {{ virtualModifier = Hyper; action = SetMods(modifiers=modMapMods); }};
+                    interpret Meta_L+AnyOf(all) {{ virtualModifier = Meta; action = SetMods(modifiers=modMapMods); }};
+                }};
+                xkb_symbols "test" {{
+                    key <AD01> {{ [ q ] }};
+                    {symbols_body}
+                }};
+            }};"#
+        );
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        xkb::Keymap::new_from_string(&ctx, map_str, xkb::KEYMAP_FORMAT_TEXT_V1, xkb::COMPILE_NO_FLAGS)
+            .expect("valid synthetic xkb keymap")
+    };
+
+    // 1. caps:hyper (Super=Mod4, Hyper=Mod3, Alt=Mod1): Hyper does NOT set Mods::logo.
+    {
+        let keymap = compile(r#"
+            key <LALT> { [ Alt_L ] };
+            key <LWIN> { [ Super_L ] };
+            key <CAPS> { [ Hyper_L ] };
+            modifier_map Mod1 { <LALT> };
+            modifier_map Mod3 { <CAPS> };
+            modifier_map Mod4 { <LWIN> };
+        "#);
+        let masks = crate::input::xkb_mods::resolve_keymap_masks(&keymap);
+        let mut st = xkb::State::new(&keymap);
+
+        st.update_mask(MOD3, 0, 0, 0, 0, 0);
+        let mods = super::key_mods(&st, masks);
+        let ext = super::key_modifier_state(&st, masks);
+        assert!(!mods.logo, "Hyper on Mod3 must not set Mods::logo");
+        assert!(ext.hyper() && !ext.xkb_meta());
+
+        st.update_mask(MOD4, 0, 0, 0, 0, 0);
+        let mods = super::key_mods(&st, masks);
+        let ext = super::key_modifier_state(&st, masks);
+        assert!(mods.logo, "Super on Mod4 must set Mods::logo");
+        assert!(!ext.hyper() && !ext.xkb_meta());
+
+        st.update_mask(MOD3 | MOD4, 0, 0, 0, 0, 0);
+        assert!(super::key_mods(&st, masks).logo);
+        assert!(super::key_modifier_state(&st, masks).hyper());
+    }
+
+    // 2. altwin:hyper_win (Super unmapped, Hyper=Mod4): Mod4 reports hyper(), NOT Mods::logo.
+    {
+        let keymap = compile(r#"
+            key <LALT> { [ Alt_L ] };
+            key <LWIN> { [ Hyper_L ] };
+            modifier_map Mod1 { <LALT> };
+            modifier_map Mod4 { <LWIN> };
+        "#);
+        let masks = crate::input::xkb_mods::resolve_keymap_masks(&keymap);
+        let mut st = xkb::State::new(&keymap);
+        st.update_mask(MOD4, 0, 0, 0, 0, 0);
+        assert!(!super::key_mods(&st, masks).logo, "Hyper on Mod4 must not falsely set Mods::logo");
+        assert!(super::key_modifier_state(&st, masks).hyper());
+        assert!(!super::key_modifier_state(&st, masks).xkb_meta());
+    }
+
+    // 3. altwin:meta_win (Super unmapped, Meta=Mod4, Alt=Mod1): Mod4 reports xkb_meta(), NOT Mods::logo.
+    {
+        let keymap = compile(r#"
+            key <LALT> { [ Alt_L ] };
+            key <LWIN> { [ Meta_L ] };
+            modifier_map Mod1 { <LALT> };
+            modifier_map Mod4 { <LWIN> };
+        "#);
+        let masks = crate::input::xkb_mods::resolve_keymap_masks(&keymap);
+        let mut st = xkb::State::new(&keymap);
+        st.update_mask(MOD4, 0, 0, 0, 0, 0);
+        let mods = super::key_mods(&st, masks);
+        let ext = super::key_modifier_state(&st, masks);
+        assert!(!mods.logo && !mods.alt, "Meta on Mod4 must not set Mods::logo or Mods::alt");
+        assert!(ext.xkb_meta() && !ext.hyper());
+
+        st.update_mask(MOD1, 0, 0, 0, 0, 0);
+        assert!(super::key_mods(&st, masks).alt);
+        assert!(!super::key_modifier_state(&st, masks).xkb_meta());
+    }
 }

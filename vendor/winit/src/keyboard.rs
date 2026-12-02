@@ -1699,6 +1699,18 @@ bitflags! {
         const ALT = 0b100 << 6;
         /// This is the "windows" key on PC and "command" key on Mac.
         const SUPER = 0b100 << 9;
+        /// The "Caps Lock" key is active (toggled on).
+        const CAPS_LOCK = 0b100 << 12;
+        /// The "Num Lock" key is active (toggled on).
+        const NUM_LOCK = 0b100 << 15;
+        /// The "Scroll Lock" key is active (toggled on).
+        const SCROLL_LOCK = 0b100 << 18;
+        /// The "AltGraph" (`AltGr` / `ISO_Level3_Shift`) key is active.
+        const ALT_GRAPH = 0b100 << 21;
+        /// The "Hyper" modifier is active (Linux XKB `Hyper` / DOM `"Hyper"`, distinct from `SUPER`).
+        const HYPER = 0b100 << 24;
+        /// Linux XKB virtual `Meta` modifier is active on a distinct bit from `ALT` and `SUPER`.
+        const XKB_META = 0b100 << 27;
     }
 }
 
@@ -1721,6 +1733,36 @@ impl ModifiersState {
     /// Returns `true` if the super key is pressed.
     pub fn super_key(&self) -> bool {
         self.intersects(Self::SUPER)
+    }
+
+    /// Returns `true` if Caps Lock is active.
+    pub fn caps_lock(&self) -> bool {
+        self.intersects(Self::CAPS_LOCK)
+    }
+
+    /// Returns `true` if Num Lock is active.
+    pub fn num_lock(&self) -> bool {
+        self.intersects(Self::NUM_LOCK)
+    }
+
+    /// Returns `true` if Scroll Lock is active.
+    pub fn scroll_lock(&self) -> bool {
+        self.intersects(Self::SCROLL_LOCK)
+    }
+
+    /// Returns `true` if AltGraph (`AltGr` / `ISO_Level3_Shift`) is active.
+    pub fn alt_graph(&self) -> bool {
+        self.intersects(Self::ALT_GRAPH)
+    }
+
+    /// Returns `true` if the Hyper modifier is active.
+    pub fn hyper_key(&self) -> bool {
+        self.intersects(Self::HYPER)
+    }
+
+    /// Returns `true` if Linux XKB's virtual Meta modifier is active on a bit distinct from Alt/Super.
+    pub fn xkb_meta_key(&self) -> bool {
+        self.intersects(Self::XKB_META)
     }
 }
 

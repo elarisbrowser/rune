@@ -1,47 +1,65 @@
 //! Free paint helpers for rich-text block decorations, field carets, glyphs and rects.
 use super::*;
 
-#[allow(clippy::too_many_arguments)]
+/// How a text's decorations and line fills draw: its spec and laid-out flow, its rest origin and
+/// box edges `x` (device px), its scale `tk` about that origin rasterized at `raster`, the
+/// glide it moves by, and its colour, opacity and clip.
+pub(in crate::runtime) struct TextPaint<'a> {
+    pub(in crate::runtime) spec: &'a TextSpec,
+    pub(in crate::runtime) layout: TextFlow<'a>,
+    pub(in crate::runtime) origin: [f32; 2],
+    pub(in crate::runtime) x: (f32, f32),
+    pub(in crate::runtime) s: f32,
+    pub(in crate::runtime) tk: f32,
+    pub(in crate::runtime) raster: f32,
+    pub(in crate::runtime) scale_motion: ScaleMotion,
+    pub(in crate::runtime) glide: [f32; 2],
+    pub(in crate::runtime) color: Color,
+    pub(in crate::runtime) o: f32,
+    pub(in crate::runtime) srgb: bool,
+    pub(in crate::runtime) clip: [f32; 4],
+    pub(in crate::runtime) fade: [f32; 4],
+}
+
+/// Paragraph block backgrounds, quote bars and list markers under a rich text's glyphs.
 pub(in crate::runtime) fn emit_block_decorations(
     instances: &mut Vec<Instance>,
     text_sys: &mut TextSystem,
     images: &mut crate::pixels::ImageAtlas,
     glyph_scratch: &mut Vec<crate::text::GlyphQuad>,
-    spec: &TextSpec,
-    layout: TextFlow<'_>,
-    origin: [f32; 2],
-    (x0, x1): (f32, f32),
-    s: f32,
-    tk: f32,
-    raster: f32,
-    scale_motion: ScaleMotion,
-    glide: [f32; 2],
-    text_color: Color,
-    o: f32,
-    srgb: bool,
-    clip: [f32; 4],
-    fade: [f32; 4],
+    paint: &TextPaint<'_>,
 ) {
+    let &TextPaint {
+        spec, layout, origin, x: (x0, x1), s, tk, raster, scale_motion, glide, color: text_color, o, srgb, clip, fade,
+    } = paint;
     use crate::edit::{Block, MAX_LIST_LEVEL};
     let line_h_default = spec.style.line_px() * s * tk;
     let box_w = (x1 - x0).max(layout.full_width() * tk).max(40.0 * s * tk);
     let mut para_idx = 0usize;
     let mut first_line_of_para = true;
     let mut list_counts = [0u32; (MAX_LIST_LEVEL as usize) + 1];
-    let mut code_run: Option<(f32, f32)> = None;
+    let code_style = spec.cold.code_block_style;
+    type CodeGutterRun = (f32, f32, usize, Vec<(f32, u32)>);
+    let mut code_run: Option<CodeGutterRun> = None;
     let mut quote_run: Option<(f32, f32)> = None;
     let mut markers: Vec<(f32, f32, Block, u32)> = Vec::new();
+    let mut code_gutter_runs: Vec<CodeGutterRun> = Vec::new();
 
-    let flush_code = |instances: &mut Vec<Instance>, run: &mut Option<(f32, f32)>| {
-        if let Some((top, bot)) = run.take() {
-            let pad_y = if tk == 1.0 { (2.0 * s).round() } else { 2.0 * s * tk };
+    let mut flush_code = |instances: &mut Vec<Instance>, run: &mut Option<CodeGutterRun>| {
+        if let Some((top, bot, para_count, nums)) = run.take() {
+            let pad_y = code_style.layout().paint_pad_y_px(s, tk);
+            let bg_top = top - pad_y;
+            let bg_h = (bot - top) + 2.0 * pad_y;
             instances.push(rect_inst(
-                [x0 + glide[0], top - pad_y + glide[1], box_w, (bot - top) + 2.0 * pad_y],
+                [x0 + glide[0], bg_top + glide[1], box_w, bg_h],
                 premul(spec.rich_style().code_block_bg, o, srgb),
                 6.0 * s * tk,
                 clip,
                 fade,
             ));
+            if code_style.has_line_numbers() {
+                code_gutter_runs.push((bg_top, bg_h, para_count, nums));
+            }
         }
     };
     let flush_quote = |instances: &mut Vec<Instance>, run: &mut Option<(f32, f32)>| {
@@ -71,8 +89,22 @@ pub(in crate::runtime) fn emit_block_decorations(
         if blk == Block::Code {
             flush_quote(instances, &mut quote_run);
             match &mut code_run {
-                Some((_, b)) => *b = bot,
-                None => code_run = Some((top, bot)),
+                Some((_, b, count, nums)) => {
+                    *b = bot;
+                    if first_line_of_para {
+                        *count += 1;
+                        if code_style.has_line_numbers() {
+                            nums.push((baseline, *count as u32));
+                        }
+                    }
+                }
+                None => {
+                    let mut nums = Vec::new();
+                    if first_line_of_para && code_style.has_line_numbers() {
+                        nums.push((baseline, 1));
+                    }
+                    code_run = Some((top, bot, 1, nums));
+                }
             }
         } else if blk == Block::Quote {
             flush_code(instances, &mut code_run);
@@ -83,6 +115,18 @@ pub(in crate::runtime) fn emit_block_decorations(
         } else {
             flush_code(instances, &mut code_run);
             flush_quote(instances, &mut quote_run);
+            if blk == Block::Rule {
+                let rule_h = if tk == 1.0 { (1.0 * s).round().max(1.0) } else { (1.0 * s * tk).max(1.0 * tk) };
+                let mid_y = (top + bot) * 0.5 - rule_h * 0.5;
+                let ry = if tk == 1.0 { mid_y.round() } else { mid_y };
+                instances.push(rect_inst(
+                    [x0 + glide[0], ry + glide[1], box_w, rule_h],
+                    premul(spec.rich_style().quote_bar, o, srgb),
+                    rule_h * 0.5,
+                    clip,
+                    fade,
+                ));
+            }
         }
 
         if first_line_of_para {
@@ -109,7 +153,7 @@ pub(in crate::runtime) fn emit_block_decorations(
                         markers.push((indent, baseline, blk, list_counts[l]));
                     }
                 }
-                Block::Paragraph | Block::Quote | Block::Code => {
+                Block::Paragraph | Block::Quote | Block::Code | Block::Heading(_) | Block::Rule => {
                     if !is_soft {
                         list_counts = [0; (MAX_LIST_LEVEL as usize) + 1];
                     }
@@ -132,7 +176,10 @@ pub(in crate::runtime) fn emit_block_decorations(
         let bot = top + line_h_default;
         let baseline = top + spec.style.size * 0.8 * s * tk;
         match blk {
-            Block::Code => code_run = Some((top, bot)),
+            Block::Code => {
+                let nums = if code_style.has_line_numbers() { vec![(baseline, 1)] } else { Vec::new() };
+                code_run = Some((top, bot, 1, nums));
+            }
             Block::Quote => quote_run = Some((top, bot)),
             Block::Bullet(_) => {
                 let indent = (blk.indent_pt(spec.style.size) * s).round();
@@ -142,12 +189,72 @@ pub(in crate::runtime) fn emit_block_decorations(
                 let indent = (blk.indent_pt(spec.style.size) * s).round();
                 markers.push((indent, baseline, blk, 1));
             }
-            Block::Paragraph => {}
+            Block::Rule => {
+                let rule_h = if tk == 1.0 { (1.0 * s).round().max(1.0) } else { (1.0 * s * tk).max(1.0 * tk) };
+                let mid_y = (top + bot) * 0.5 - rule_h * 0.5;
+                let ry = if tk == 1.0 { mid_y.round() } else { mid_y };
+                instances.push(rect_inst(
+                    [x0 + glide[0], ry + glide[1], box_w, rule_h],
+                    premul(spec.rich_style().quote_bar, o, srgb),
+                    rule_h * 0.5,
+                    clip,
+                    fade,
+                ));
+            }
+            Block::Paragraph | Block::Heading(_) => {}
         }
     }
 
     flush_code(instances, &mut code_run);
     flush_quote(instances, &mut quote_run);
+
+    if !code_gutter_runs.is_empty() {
+        let num_color = code_style.line_number_color_value().unwrap_or_else(|| {
+            spec.rich_style().marker.unwrap_or_else(|| text_color.alpha(0.5))
+        });
+        let nc = premul(num_color, o, srgb);
+        let div_color = code_style.gutter_divider_value().unwrap_or_else(|| {
+            let qb = spec.rich_style().quote_bar;
+            qb.alpha(qb.a * 0.45)
+        });
+        let dc = premul(div_color, o, srgb);
+        let num_style = crate::tok::TextStyle { family: crate::tok::Family::Mono, ..spec.style };
+        let div_w = if tk == 1.0 { (1.0 * s).round().max(1.0) } else { (1.0 * s * tk).max(1.0 * tk) };
+        let cull_pad = spec.style.line_px() * 2.0 * s * tk;
+        for (bg_top, bg_h, para_count, nums) in code_gutter_runs {
+            let digits = crate::text::code_digits_for_count(para_count);
+            let geom = code_style.layout().line_geometry(spec.style.size, s, digits);
+            if let Some(div_x_px) = geom.divider_x && div_color.a > 0.0 {
+                let dx = origin[0] + div_x_px * tk;
+                let dx = if tk == 1.0 { dx.round() } else { dx };
+                instances.push(rect_inst([dx + glide[0], bg_top + glide[1], div_w, bg_h], dc, 0.0, clip, fade));
+            }
+            for (baseline_y, num) in nums {
+                if baseline_y + glide[1] + cull_pad < clip[1] || baseline_y + glide[1] - cull_pad > clip[3] {
+                    continue;
+                }
+                let label = num.to_string();
+                let nl = text_sys.layout_rich(&label, &[], num_style, s, None);
+                let nw = nl.full_width();
+                let n_base = nl.lines().next().map_or(spec.style.size * 0.8 * s, |l| l.metrics().baseline);
+                let nx = origin[0] + (geom.number_right_x - nw) * tk;
+                let ny = baseline_y - n_base * tk;
+                let n_origin = if tk == 1.0 { [nx.round(), ny.round()] } else { [nx, ny] };
+                let n_r_origin = if scale_motion == ScaleMotion::Still { n_origin } else { [0.0, 0.0] };
+                glyph_scratch.clear();
+                text_sys.set_glyph_inks(num_color, &[]);
+                text_sys.set_glide(glide);
+                text_sys.glyphs_for_layout_scaled(&nl, n_r_origin, raster, false, glyph_scratch);
+                text_sys.set_glide([0.0; 2]);
+                for q in &*glyph_scratch {
+                    instances.extend(
+                        glyph_or_image(q, text_sys, images, nc, clip, fade)
+                            .map(|g| zoom_glyph(g, n_origin, n_r_origin, tk / raster)),
+                    );
+                }
+            }
+        }
+    }
 
     if !markers.is_empty() {
         let marker_color = spec.rich_style().marker.unwrap_or_else(|| text_color.alpha(0.68));
@@ -191,22 +298,8 @@ pub(in crate::runtime) fn emit_block_decorations(
 }
 
 /// Full-width line background fills and left bars ([`El::line_fills`]) under glyphs.
-#[allow(clippy::too_many_arguments)]
-pub(in crate::runtime) fn emit_line_fills(
-    instances: &mut Vec<Instance>,
-    fills: &[crate::el::LineFill],
-    spec: &TextSpec,
-    layout: TextFlow<'_>,
-    origin: [f32; 2],
-    (x0, x1): (f32, f32),
-    s: f32,
-    tk: f32,
-    glide: [f32; 2],
-    o: f32,
-    srgb: bool,
-    clip: [f32; 4],
-    fade: [f32; 4],
-) {
+pub(in crate::runtime) fn emit_line_fills(instances: &mut Vec<Instance>, fills: &[crate::el::LineFill], paint: &TextPaint<'_>) {
+    let &TextPaint { spec, layout, origin, x: (x0, x1), s, tk, glide, o, srgb, clip, fade, .. } = paint;
     let box_w = (x1 - x0).max(layout.full_width() * tk);
     if box_w <= 0.0 || fills.is_empty() {
         return;
@@ -255,6 +348,9 @@ pub(in crate::runtime) fn input_caret(n: &Node, r: [f32; 4], scale: f32, s: f32,
     let (spec, laid, input) = (n.text.as_ref()?, n.text_layout.as_ref()?, n.input.as_ref()?);
     let layout = laid.view();
     let e = &input.edit;
+    if let Some(g) = input.geometry.as_deref() {
+        return geometry_caret(g, &spec.content, e, r, scale, s);
+    }
     let ins = n.inset.map(|v| v * scale * s);
     let (x0, x1) = (r[0] + ins[0], r[2] - ins[2]);
     let (y0, y1) = (r[1] + ins[1], r[3] - ins[3]);
@@ -288,9 +384,99 @@ pub(in crate::runtime) fn input_caret(n: &Node, r: [f32; 4], scale: f32, s: f32,
     Some(([caret_x, cy + h * 0.1, caret_w, h * 0.8], area))
 }
 
+/// `input_caret` for a field the app lays out (`El::text_geometry`): the caret and the input
+/// method's area from the app's lines, from the field's top-left `r` (device pixels).
+fn geometry_caret(g: &[crate::el::TextGeometryLine], content: &str, e: &crate::edit::TextEdit, r: [f32; 4], scale: f32, s: f32) -> Option<([f32; 4], [f32; 4])> {
+    let at = |b: usize| crate::el::TextGeometryLine::caret(g, content, b.min(content.len()));
+    let px = |v: f32| v * scale * s;
+    let [gx, gy, gh] = at(caret_index(e, content))?;
+    let (cx, cy, h) = (r[0] + px(gx), r[1] + px(gy), px(gh));
+    let point = |c: [f32; 3]| [(r[0] + px(c[0])) / s, (r[1] + px(c[1])) / s];
+    // Under the clause being converted, its left edge at the clause's start, as in a native field.
+    // The clause's end on the line it ends, even where that line breaks.
+    let end = |b: usize| crate::el::TextGeometryLine::caret_end(g, content, b.min(content.len()));
+    let area = match e.preedit_target().map(|(ta, tb)| (at(e.range().0 + ta), if tb > ta { end(e.range().0 + tb) } else { at(e.range().0 + tb) })) {
+        Some((Some(a), Some(b))) if (a[1] - b[1]).abs() < 0.5 && b[0] > a[0] => { let p = point(a); [p[0], p[1], (b[0] - a[0]) * scale, a[2] * scale] }
+        Some((Some(a), _)) => { let p = point(a); [p[0], p[1], 2.0 * scale, a[2] * scale] }
+        _ => [cx / s, cy / s, 2.0 * scale, h / s],
+    };
+    Some(([cx, cy + h * 0.1, (1.5 * s * scale).max(1.0), h * 0.8], area))
+}
+
 /// Whether `looping`'s sampled value multiplies the element's opacity.
 pub(in crate::runtime) fn fades(looping: Option<rune_motion::LoopSpec>) -> bool {
     matches!(looping.map(|l| l.kind), Some(rune_motion::LoopKind::Opacity { .. } | rune_motion::LoopKind::OpacityCycle(_) | rune_motion::LoopKind::Sequence(_)))
+}
+
+/// Whether rotated node `i` is a pure vector-shape leaf whose geometry can rotate directly
+/// about its pivot without allocating an offscreen `Kind::Layer` pass.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) fn can_direct_rotate_shape(
+    nodes: &[Node],
+    i: usize,
+    next: Option<usize>,
+    p: &rune_motion::Presented,
+    rounded: Option<([f32; 4], [f32; 4])>,
+    scene: &Scene,
+    node_index: &node_index::NodeIndex,
+    default_ring: Option<usize>,
+) -> bool {
+    let n = &nodes[i];
+    if !n.vis.has_shape()
+        || rounded.is_some()
+        || !p.mask.is_none()
+        || p.blur > 0.0
+        || n.vis_flags.cache()
+        || default_ring == Some(i)
+    {
+        return false;
+    }
+    if next.is_some_and(|j| nodes[j].parent == Some(i))
+        || nodes.get(i + 1).is_some_and(|c| c.parent == Some(i))
+        || scene
+            .exiting()
+            .iter()
+            .any(|&eid| node_index.get(&eid).is_some_and(|&ci| nodes[ci].parent == Some(i)))
+    {
+        return false;
+    }
+    let store = scene.store();
+    if store.is_animating(n.id, P_FILL)
+        || store.is_animating(n.id, P_BORDER)
+        || store.is_animating(n.id, P_HOVER_C)
+        || store.is_animating(n.id, P_PRESS_C)
+    {
+        return false;
+    }
+    let v = &n.vis;
+    v.fill.a == 0.0
+        && v.hover_fill.is_none()
+        && v.press_fill.is_none()
+        && v.hover().a == 0.0
+        && v.press().a == 0.0
+        && v.border_width() == 0.0
+        && v.border_bottom.is_none()
+        && v.hover_border.is_none()
+        && v.press_border.is_none()
+        && v.gradient.is_none()
+        && v.radial.is_none()
+        && v.outline.is_none()
+        && v.shadows.is_empty()
+        && v.icon.is_none()
+        && v.pixels.is_none()
+        && v.surface.is_none()
+        && v.grid.is_none()
+        && v.effect.is_none()
+        && v.backdrop_blur == 0.0
+        && v.clip.is_none()
+        && v.clip_radius.is_none()
+        && v.cutouts.is_empty()
+        && v.cold.get().is_none_or(|c| c.web_image.is_none())
+        && n.text.is_none()
+        && n.input.is_none()
+        && n.material.is_none()
+        && n.sticky.is_none()
+        && n.focus.get().is_none_or(|f| !f.enabled && f.fill.is_none() && f.highlight.is_none() && f.border.is_none())
 }
 
 /// How many separate things node `n` paints itself (fill, border, gradient, shape, image,
@@ -306,6 +492,7 @@ pub(in crate::runtime) fn own_paints(n: &Node) -> usize {
         v.pixels.is_some(),
         !v.shadows.is_empty(),
         n.text.is_some(),
+        n.text.as_deref().is_some_and(TextSpec::has_glyph_effects),
     ].into_iter().filter(|&b| b).count()
 }
 

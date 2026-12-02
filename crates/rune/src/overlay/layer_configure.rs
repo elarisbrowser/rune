@@ -9,38 +9,37 @@
 //! wait cleanly.
 
 use super::*;
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 use crate::machine::Effects;
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+use crate::platform::layer_shell_machine::scale::SurfaceScale;
 
 /// Where a Wayland layer-shell overlay sits between initial bufferless commit and its first
 /// compositor `configure`.
-#[cfg_attr(
-    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
-    allow(dead_code)
-)]
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Phase {
     /// No Wayland layer surface is waiting for its initial `configure`.
     #[default]
     Idle,
     /// A `LayerSurface` has sent its initial bufferless commit and is waiting for its first
-    /// `zwlr_layer_surface_v1.configure`. `scale` starts as the target monitor's integer scale
-    /// and updates if `wl_surface.preferred_buffer_scale` arrives before `configure`.
-    Configuring { scale: i32 },
+    /// `zwlr_layer_surface_v1.configure`. `scale` starts from the target monitor's scale and
+    /// updates if `wp_fractional_scale_v1.preferred_scale` or `wl_surface.preferred_buffer_scale`
+    /// arrives before `configure`.
+    Configuring { scale: SurfaceScale },
 }
 
-#[cfg_attr(
-    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
-    allow(dead_code)
-)]
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Event {
     /// A new unconfigured `LayerSurface` was created and committed with initial monitor `scale`.
-    Started { scale: i32 },
-    /// `wl_surface.preferred_buffer_scale` arrived before the initial `configure`.
-    Scale(i32),
+    Started { scale: SurfaceScale },
+    /// `wp_fractional_scale_v1.preferred_scale` or `wl_surface.preferred_buffer_scale` arrived
+    /// before the initial `configure`.
+    Scale(SurfaceScale),
     /// The initial `zwlr_layer_surface_v1.configure` arrived (with optional scale from the same
     /// dispatch).
-    Configured { width: u32, height: u32, scale: Option<i32> },
+    Configured { width: u32, height: u32, scale: Option<SurfaceScale> },
     /// The compositor sent `closed` on a live output or the display connection failed fatally
     /// before the initial `configure`.
     Closed,
@@ -52,15 +51,12 @@ pub(super) enum Event {
     Cancel,
 }
 
-#[cfg_attr(
-    not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
-    allow(dead_code)
-)]
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Effect {
     /// Create the GPU surface for the now-configured `LayerSurface` at `(width, height)`
     /// (0 on a side keeps the requested size) and backing `scale`, then finish ready/reveal.
-    Attach { width: u32, height: u32, scale: i32 },
+    Attach { width: u32, height: u32, scale: SurfaceScale },
     /// Drop the unconfigured `LayerSurface` and report it closed/unavailable.
     FailClosed,
     /// Drop the unconfigured `LayerSurface` and hide without recording a failure.
@@ -82,25 +78,29 @@ pub(super) enum StartLayer {
     OutputGone,
     /// Compositor lacks layer-shell or display connection failed: fall back to XWayland/toplevel.
     Fallback,
+    /// Role-specific surface (such as `WaylandSurface::SessionLock`) failed and must not fall
+    /// back to XWayland, a toplevel, or an ordinary window.
+    Failed(&'static str),
 }
 
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 pub(super) fn step(phase: &mut Phase, event: Event) -> Effects<Effect> {
     match (*phase, event) {
         (Phase::Idle, Event::Started { scale }) => {
-            *phase = Phase::Configuring { scale: scale.max(1) };
+            *phase = Phase::Configuring { scale: scale.normalized() };
             Effects::none()
         }
         (Phase::Configuring { .. }, Event::Started { scale }) => {
-            *phase = Phase::Configuring { scale: scale.max(1) };
+            *phase = Phase::Configuring { scale: scale.normalized() };
             Effects::one(Effect::DropLayer)
         }
         (Phase::Configuring { .. }, Event::Scale(scale)) => {
-            *phase = Phase::Configuring { scale: scale.max(1) };
+            *phase = Phase::Configuring { scale: scale.normalized() };
             Effects::none()
         }
         (Phase::Idle, Event::Scale(_)) => Effects::none(),
         (Phase::Configuring { scale: initial }, Event::Configured { width, height, scale }) => {
-            let final_scale = scale.unwrap_or(initial).max(1);
+            let final_scale = scale.unwrap_or(initial).normalized();
             *phase = Phase::Idle;
             Effects::one(Effect::Attach { width, height, scale: final_scale })
         }
@@ -127,6 +127,7 @@ pub(super) fn step(phase: &mut Phase, event: Event) -> Effects<Effect> {
 /// compositor `configure`.
 #[derive(Default)]
 pub(in crate::overlay) struct PendingLayer {
+    #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     pub(super) phase: Phase,
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     pub(super) layer: Option<crate::platform::layer_shell::LayerSurface>,
@@ -134,7 +135,14 @@ pub(in crate::overlay) struct PendingLayer {
 
 impl PendingLayer {
     pub(super) fn is_pending(&self) -> bool {
-        !matches!(self.phase, Phase::Idle)
+        #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        {
+            !matches!(self.phase, Phase::Idle)
+        }
+        #[cfg(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+        {
+            false
+        }
     }
 
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -176,13 +184,20 @@ impl OverlayCore {
     /// Cancels and drops any Wayland layer surface waiting for its initial `configure`. Returns
     /// `true` when a pending layer surface was destroyed.
     pub(super) fn cancel_pending_layer(&mut self) -> bool {
-        let effects = step(&mut self.pending_layer.phase, Event::Cancel);
-        let dropped = effects.into_iter().any(|effect| effect == Effect::DropLayer);
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        let had_layer = self.pending_layer.layer.take().is_some();
-        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-        let had_layer = false;
-        dropped || had_layer
+        #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        {
+            let effects = step(&mut self.pending_layer.phase, Event::Cancel);
+            let dropped = effects.into_iter().any(|effect| effect == Effect::DropLayer);
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            let had_layer = self.pending_layer.layer.take().is_some();
+            #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+            let had_layer = false;
+            dropped || had_layer
+        }
+        #[cfg(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+        {
+            false
+        }
     }
 
     /// Updates placement and commits on a Wayland layer surface that is still awaiting its first
@@ -203,39 +218,107 @@ impl OverlayCore {
 
         let Ok(display) = event_loop.display_handle() else { return StartLayer::Fallback };
         let display = display.as_raw();
-        // With no target, the compositor chooses an output; global pointer querying is forbidden.
+        // Resolve explicit targets against connected monitors, and `DisplayTarget::UnderPointer`
+        // from Rune's tracked pointer output -> focused window output -> primary -> compositor default.
         // If a specific display was targeted and is already gone, make no surface on another output.
+        let monitors: Vec<_> = event_loop.available_monitors().collect();
+        let output_ids: Vec<u32> = monitors.iter().map(|m| m.native_id()).collect();
+        let primary_id = event_loop
+            .primary_monitor()
+            .and_then(|p| monitors.iter().find(|m| **m == p).map(|m| m.native_id()));
+        let display_key = crate::platform::wayland::pointer::display_key(display);
+        let under_pointer = crate::platform::wayland::pointer::resolve_under_pointer_output(
+            display_key,
+            &output_ids,
+            primary_id,
+        );
         let output = match super::lifetime::resolve_wayland_output(
             &self.options.display,
-            |id| event_loop.available_monitors().any(|m| m == id.0).then(|| id.0.native_id()),
-            |id| event_loop.available_monitors().any(|m| m.native_id() == id),
+            |id| monitors.contains(&id.0).then(|| id.0.native_id()),
+            |id| output_ids.contains(&id),
+            under_pointer,
         ) {
             super::lifetime::WaylandOutputTarget::Any => None,
             super::lifetime::WaylandOutputTarget::Output(id) => Some(id),
             super::lifetime::WaylandOutputTarget::Gone => return StartLayer::OutputGone,
         };
         let monitor = monitor(event_loop, &self.options.display);
-        let scale = monitor.as_ref().map_or(1.0, |m| m.scale_factor()).ceil() as i32;
+        let output_area = monitor.as_ref().map(|m| super::placement::monitor_logical_area(event_loop, m));
+        let pointer_anchor = crate::platform::wayland::pointer::pointer_position_for_output(
+            display_key,
+            output.or_else(|| monitor.as_ref().map(|m| m.native_id())),
+        );
         let hold_keys = showing && self.key_hold.is_held();
-        let layer = match crate::platform::layer_shell::LayerSurface::new(
-            display,
-            self.name,
-            self.at,
-            self.interactive,
-            &self.options,
-            output,
-            hold_keys,
-        ) {
-            Ok(layer) => layer,
-            Err(crate::platform::layer_shell::NewError::OutputGone) => return StartLayer::OutputGone,
-            Err(crate::platform::layer_shell::NewError::Unavailable) => return StartLayer::Fallback,
+        let mut layer = if self.wayland_surface == crate::WaylandSurface::SessionLock {
+            let Some(lock_output) = output.or(primary_id).or_else(|| output_ids.first().copied()) else {
+                return StartLayer::OutputGone;
+            };
+            match crate::platform::layer_shell::LayerSurface::new_session_lock(
+                display,
+                self.name,
+                self.interactive,
+                &self.options,
+                lock_output,
+            ) {
+                Ok(layer) => layer,
+                Err(crate::platform::layer_shell::NewError::OutputGone) => return StartLayer::OutputGone,
+                Err(crate::platform::layer_shell::NewError::DuplicateOutput) => {
+                    return StartLayer::Failed("output already has a session lock surface");
+                }
+                Err(crate::platform::layer_shell::NewError::NoActiveLock) => {
+                    return StartLayer::Failed("no active session lock");
+                }
+                Err(crate::platform::layer_shell::NewError::Unavailable) => {
+                    return StartLayer::Failed("session lock surface is unavailable");
+                }
+            }
+        } else {
+            match crate::platform::layer_shell::LayerSurface::new_anchored(
+                display,
+                self.name,
+                self.at,
+                self.interactive,
+                &self.options,
+                self.wayland_layer,
+                output,
+                hold_keys,
+                output_area,
+                pointer_anchor,
+            ) {
+                Ok(layer) => layer,
+                Err(crate::platform::layer_shell::NewError::OutputGone) => return StartLayer::OutputGone,
+                Err(crate::platform::layer_shell::NewError::DuplicateOutput)
+                | Err(crate::platform::layer_shell::NewError::NoActiveLock)
+                | Err(crate::platform::layer_shell::NewError::Unavailable) => return StartLayer::Fallback,
+            }
         };
+        let scale = SurfaceScale::from_monitor(
+            monitor.as_ref().map_or(1.0, |m| m.scale_factor()),
+            layer.uses_fractional_scale(),
+        );
+        if let Some(ns) = &self.outside_namespace {
+            layer.configure_outside(ns.clone(), showing.then(|| self.outside_area.clone()).flatten());
+        }
+        if let Some(wake) = crate::sync::lock_unpoisoned(&self.shared.wake).clone() {
+            layer.watch_exclusive_keys(wake, hold_keys);
+        }
         self.wayland_globals = Some(layer.globals_handle());
-        self.shared.native.lock().unwrap().1 = crate::OverlayCapabilities::placed(
+        let mut caps = crate::OverlayCapabilities::placed(
             OverlaySupport::Unsupported,
             if layer.supports_keys() { OverlaySupport::Supported } else { OverlaySupport::Unsupported },
             OverlaySupport::Unsupported,
         );
+        caps.idle_inhibit = if layer.supports_idle_inhibit() {
+            OverlaySupport::Supported
+        } else {
+            OverlaySupport::Unsupported
+        };
+        caps.outside = if self.outside_namespace.is_some() && layer.supports_outside() {
+            OverlaySupport::Supported
+        } else {
+            OverlaySupport::Unsupported
+        };
+        crate::sync::lock_unpoisoned(&self.shared.native).1 = caps;
         let effects = step(&mut self.pending_layer.phase, Event::Started { scale });
         if effects.into_iter().any(|effect| effect == Effect::DropLayer) {
             self.pending_layer.layer = None;
@@ -292,11 +375,11 @@ impl OverlayCore {
             let Some(mut layer) = self.pending_layer.layer.take() else { return };
             if width > 0 { self.at.size.0 = width as f32; }
             if height > 0 { self.at.size.1 = height as f32; }
-            layer.set_buffer_scale(scale);
-            match self.attach(app, Backing::Layer(layer), scale as f32) {
+            layer.apply_scale_and_size(self.at.size, scale);
+            match self.attach(app, Backing::Layer(Box::new(layer)), scale.as_f32()) {
                 Some(live) => {
                     self.surface.made(live);
-                    self.shared.failure.lock().unwrap().take();
+                    crate::sync::lock_unpoisoned(&self.shared.failure).take();
                     self.sync_window_backdrop(app.rt_mut(), false);
                     let showing = self.presence.shown();
                     self.ready(app, showing);
@@ -312,7 +395,7 @@ impl OverlayCore {
                     }
                 }
                 None => {
-                    let has_failure = self.shared.failure.lock().unwrap().is_some();
+                    let has_failure = crate::sync::lock_unpoisoned(&self.shared.failure).is_some();
                     self.hide(app);
                     if !has_failure {
                         self.fail(app, "the platform could not create its window or surface".into());

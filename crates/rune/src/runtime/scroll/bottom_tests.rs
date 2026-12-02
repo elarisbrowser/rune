@@ -11,7 +11,7 @@ fn slack_waits_out_growth_then_closes_and_slack_after_that_closes_at_once() {
     s.settle(false, 1.0 + SLACK_WAIT * 0.9, dt, &spec);
     assert_eq!((s.phase, s.track.h), (SlackPhase::Held { grew_at: 1.0 }, 40.0), "held through the wait");
     s.settle(false, 1.0 + SLACK_WAIT, dt, &spec);
-    assert!(matches!(s.phase, SlackPhase::Closing { .. }) && s.track.h < 40.0);
+    assert!(matches!(s.phase, SlackPhase::Closing) && s.track.h < 40.0);
     let h = s.track.h;
     s.settle(true, 1.2, dt, &spec);
     assert_eq!((s.phase, s.track.h), (SlackPhase::Held { grew_at: 1.2 }, h), "growth holds it again");
@@ -25,33 +25,43 @@ fn slack_waits_out_growth_then_closes_and_slack_after_that_closes_at_once() {
     assert_eq!(s.track.h, 0.0);
     s.track.h = 10.0;
     s.settle(false, now + f64::from(dt), dt, &spec);
-    assert!(matches!(s.phase, SlackPhase::Closing { .. }), "the wait was already over");
+    assert!(matches!(s.phase, SlackPhase::Closing), "the wait was already over");
 }
 
 // One state type for every test here: each type monomorphises a whole `Runtime<S>`.
 #[derive(Default)]
-struct Chat { rows: usize, reports: Vec<bool>, instant: bool, reduced: bool, virtualized: bool, loose: bool, tall_tail: bool, composer: Option<crate::TextEdit>, sends: bool, track_drawn: bool, drawn: Vec<f32>, far: Vec<bool>, dock: Option<f32>, under: bool }
+struct Chat { rows: usize, reports: Vec<bool>, instant: bool, reduced: bool, virtualized: bool, virtual_rows: bool, loose: bool, tall_tail: bool, composer: Option<crate::TextEdit>, sends: bool, track_drawn: bool, drawn: Vec<f32>, far: Vec<bool>, dock: Option<f32>, under: bool, banner: Option<f32>, lift: f32, root_instant: bool, scroll_animated: bool, stack_instant: bool }
 
 fn view(s: &Chat, cx: &mut Cx<Chat>) -> El {
     cx.reduced_motion(s.reduced);
     let mut stack = col().key("stack").w_full().growth(GrowthSpec::default());
-    if s.virtualized { stack = stack.virtualize(60.0); }
-    for i in 0..s.rows {
-        let h = if s.tall_tail && i + 10 >= s.rows { 150.0 } else { 40.0 + (i % 3) as f32 * 10.0 };
-        let mut row = el().key(format!("r{i}")).w_full().h(h);
-        if i == 0 && s.track_drawn {
-            row = row.on_drawn_layout(|s: &mut Chat, r| s.drawn.push(r[1]));
+    if s.stack_instant { stack = stack.instant_changes(); }
+    if s.virtual_rows {
+        stack = stack.virtual_rows(s.rows, 48.0, |_: &Chat, i| std::borrow::Cow::Owned(format!("r{i}")), |_: &Chat, _| el().w_full().h(48.0));
+    } else {
+        if s.virtualized { stack = stack.virtualize(60.0); }
+        for i in 0..s.rows {
+            let h = if s.tall_tail && i + 10 >= s.rows { 150.0 } else { 40.0 + (i % 3) as f32 * 10.0 };
+            let mut row = el().key(format!("r{i}")).w_full().h(h);
+            if i == 0 && s.track_drawn {
+                row = row.on_drawn_layout(|s: &mut Chat, r| s.drawn.push(r[1]));
+            }
+            stack = stack.child(row);
         }
-        stack = stack.child(row);
     }
     let scroll = col().key("scroll").w_full().grow(1.0).shrink().scroll(ScrollSpec { stick_bottom: !s.loose })
         .on_at_bottom(|s: &mut Chat, at| s.reports.push(at));
+    let scroll = if s.scroll_animated { scroll.animated_changes() } else { scroll };
     let scroll = if s.under {
         scroll.on_far_from_bottom_under(400.0, "pane", |s: &mut Chat, far| s.far.push(far))
     } else {
         scroll.on_far_from_bottom(400.0, |s: &mut Chat, far| s.far.push(far))
     };
-    let root = col().key("pane").w_full().h_full().child(scroll.child(stack))
+    // A banner above the list pushes only its top edge.
+    let pane = col().key("pane").w_full().h_full().offset(0.0, s.lift);
+    let pane = if s.root_instant { pane.instant_changes() } else { pane };
+    let pane = match s.banner { Some(h) => pane.child(el().key("banner").w_full().h(h)), None => pane };
+    let root = pane.child(scroll.child(stack))
         .child(el().key("jump").w_full().h(40.0).on_press_tx(|s: &mut Chat, tx| {
             if s.instant { tx.scroll_to_bottom_instant("stack") } else { tx.scroll_to_bottom("scroll") }
         }));
@@ -380,7 +390,7 @@ fn page_keys_from_a_short_composer_page_the_message_list_beside_it() {
 
 #[test]
 fn an_overflowing_composer_keeps_the_page_keys_even_at_its_edge() {
-    let mut rt = with_composer(&vec!["line"; 12].join("\n"));
+    let mut rt = with_composer(&["line"; 12].join("\n"));
     let list = max(&rt);
     let composer = scroll_state(&rt, "composer-scroll").max;
     assert!(composer > 0.0, "the draft overflows: {composer}");
@@ -457,7 +467,7 @@ fn growing(rt: &Runtime<Chat>) -> bool {
 }
 
 fn sending(lines: usize) -> Runtime<Chat> {
-    let mut edit = crate::TextEdit::new(&vec!["line"; lines].join("\n"));
+    let mut edit = crate::TextEdit::new(vec!["line"; lines].join("\n"));
     edit.focused = true;
     chat(Chat { rows: 40, composer: Some(edit), sends: true, ..Default::default() })
 }
@@ -560,24 +570,131 @@ fn follow_edge_carries_pinned_rows_with_a_dock() {
     assert!(held > 30.0, "without it the freed room waits as slack: {held}");
 }
 
-/// A hand on the list during the slack moves the rows from where they are drawn.
-#[test]
-fn scrolling_up_through_slack_does_not_jump() {
+/// A send's slack held under the last row, ready for a hand to scroll through.
+fn holding_slack() -> (Runtime<Chat>, f32) {
     let mut rt = sending(7);
     enter(&mut rt);
     while growing(&rt) || rt.state.rows < 41 { rt.frame(1.0 / 120.0); }
     rt.frame(1.0 / 120.0);
     let gap = slack_gap(&rt);
     assert!(gap > 10.0, "slack is held under the last row: {gap}");
+    (rt, gap)
+}
+
+/// A hand on the list during the slack moves the rows from where they are drawn, and once it
+/// has left the bottom the slack folds into its offset: nothing drifts under the reader.
+#[test]
+fn scrolling_up_through_slack_does_not_jump() {
+    let (mut rt, gap) = holding_slack();
+    let up = (gap + 30.0).round();
     let y = rects(&rt)["r30"][1];
-    rt.wheel(100.0, 100.0, 30.0);
+    rt.wheel(100.0, 100.0, up);
     rt.frame(1.0 / 120.0);
     let moved = rects(&rt)["r30"][1] - y;
-    assert!((moved - 30.0).abs() < 1.0, "the wheel moves the rows 30 pt from where they were: {moved}");
+    assert!((moved - up).abs() < 1.0, "the wheel moves the rows {up} pt from where they were: {moved}");
     assert_eq!(rt.scroll_at_bottom("scroll"), Some(false));
-    for _ in 0..240 { rt.frame(1.0 / 120.0); }
+    assert_eq!(scroll_state(&rt, "scroll").slack.height(), 0.0, "the slack folded into the offset");
+    let landed = rects(&rt)["r30"][1];
+    for _ in 0..240 {
+        rt.frame(1.0 / 120.0);
+        assert!((rects(&rt)["r30"][1] - landed).abs() < 0.01, "the rows drifted under the reader");
+    }
     assert!(!rt.animating);
-    assert!((slack_gap(&rt) + 30.0).abs() < 0.05, "the slack closed under the reader: {}", slack_gap(&rt));
+    assert!((slack_gap(&rt) + (up - gap)).abs() < 0.5, "the reader stays {} pt above the end: {}", up - gap, slack_gap(&rt));
+}
+
+/// A hand that scrolls less than the slack holds stays inside the empty room under the last
+/// row: still at the bottom, so it pins again and the rest closes the same way, never back.
+#[test]
+fn scrolling_up_within_slack_stays_on_the_bottom() {
+    let (mut rt, gap) = holding_slack();
+    let up = (gap * 0.5).round();
+    let y = rects(&rt)["r30"][1];
+    rt.wheel(100.0, 100.0, up);
+    rt.frame(1.0 / 120.0);
+    let moved = rects(&rt)["r30"][1] - y;
+    assert!((moved - up).abs() < 1.0, "the wheel moves the rows {up} pt from where they were: {moved}");
+    let mut ys = vec![rects(&rt)["r30"][1]];
+    for _ in 0..240 {
+        rt.frame(1.0 / 120.0);
+        ys.push(rects(&rt)["r30"][1]);
+    }
+    // Pinning again draws from the pinned end, a fraction of a device pixel off the offset.
+    assert!(ys.windows(2).all(|w| w[1] >= w[0] - 0.1), "the rows only went on down: {ys:?}");
+    assert!(!rt.animating);
+    assert!(scroll_state(&rt, "scroll").pinned(), "inside the slack it pins again");
+    assert!(slack_gap(&rt).abs() < 0.05, "{}", slack_gap(&rt));
+}
+
+/// A reader 500 pt up whose content shrinks past their offset lands on the new end but stays
+/// detached: rows arriving after don't carry them along.
+#[test]
+fn content_shrinking_under_a_reader_does_not_pin_them() {
+    let mut rt = chat(Chat { rows: 40, ..Default::default() });
+    for _ in 0..5 {
+        rt.wheel(100.0, 100.0, 100.0);
+        rt.frame(1.0 / 120.0);
+    }
+    for _ in 0..60 { rt.frame(1.0 / 120.0); }
+    assert!(!scroll_state(&rt, "scroll").pinned());
+    assert!((max(&rt) - scroll_state(&rt, "scroll").offset - 500.0).abs() < 1.0, "500 pt up");
+    // Rows 28..40 are 600 pt: the end moves above the reader.
+    rt.update(|s, tx| { tx.instant(); s.rows = 28; });
+    for _ in 0..30 { rt.frame(1.0 / 120.0); }
+    let st = scroll_state(&rt, "scroll");
+    assert!((st.offset - st.max).abs() < 1e-6, "clamped to the new end");
+    assert!(!st.pinned(), "the shrink doesn't pin a reader who scrolled away");
+    let at = st.offset;
+    rt.update(|s, tx| { tx.instant(); s.rows = 31; });
+    for _ in 0..30 { rt.frame(1.0 / 120.0); }
+    let st = scroll_state(&rt, "scroll");
+    assert!(!st.pinned() && (st.offset - at).abs() < 1e-6, "rows arriving after leave the reader where they were: {at} -> {}", st.offset);
+}
+
+/// A banner opening above a pinned list pushes only its top edge down: the list's bottom
+/// stays put, so it borrows no slack and the last row stays on the bottom.
+#[test]
+fn a_banner_above_the_list_borrows_no_slack() {
+    let mut rt = chat(Chat { rows: 40, banner: Some(0.0), ..Default::default() });
+    rt.update(|s, _| s.banner = Some(45.0));
+    for _ in 0..120 {
+        rt.frame(1.0 / 120.0);
+        let st = scroll_state(&rt, "scroll");
+        assert!(st.pinned());
+        assert_eq!(st.slack.height(), 0.0, "a top-only shrink adds no slack");
+        assert!(slack_gap(&rt).abs() < 0.05, "the last row stays on the bottom: {}", slack_gap(&rt));
+    }
+    assert!((rects(&rt)["scroll"][1] - 45.0).abs() < 0.05, "the banner opened");
+}
+
+/// `Tx::follow_edge` lasts only while the viewport's edges move: a reader who scrolls away
+/// drops it, and so does a frame that has come to rest off its layout (under a lifted pane), so
+/// a later change frees room as slack again.
+#[test]
+fn follow_edge_ends_when_the_edges_rest_or_the_reader_leaves() {
+    for lift in [0.0, 3.0] {
+        let mut rt = chat(Chat { rows: 40, dock: Some(160.0), lift, ..Default::default() });
+        rt.update(|s, tx| {
+            s.dock = Some(40.0);
+            tx.motion_curve(rune_motion::Curve::tween(0.3, rune_motion::Easing::EASE_OUT));
+            tx.follow_edge();
+        });
+        rt.frame(1.0 / 120.0);
+        assert!(scroll_state(&rt, "scroll").slack.follow, "lift {lift}: the edge is followed");
+        for _ in 0..90 { rt.frame(1.0 / 120.0); }
+        assert!(!scroll_state(&rt, "scroll").slack.follow, "lift {lift}: the edges came to rest");
+    }
+    let mut rt = chat(Chat { rows: 40, dock: Some(160.0), ..Default::default() });
+    rt.update(|s, tx| {
+        s.dock = Some(40.0);
+        tx.motion_curve(rune_motion::Curve::tween(0.3, rune_motion::Easing::EASE_OUT));
+        tx.follow_edge();
+    });
+    rt.frame(1.0 / 120.0);
+    rt.wheel(100.0, 100.0, 200.0);
+    rt.frame(1.0 / 120.0);
+    assert!(!scroll_state(&rt, "scroll").pinned());
+    assert!(!scroll_state(&rt, "scroll").slack.follow, "a reader who left drops the follow");
 }
 
 /// A window growing taller opens no slack: the rows stay on the bottom.
@@ -684,7 +801,7 @@ fn a_send_on_reflow_motion_never_dips() {
 /// the resting `on_drawn_layout` rect once slack reaches zero.
 #[test]
 fn split_frames_and_drawn_layout_follow_slack_to_rest() {
-    let mut edit = crate::TextEdit::new(&vec!["line"; 7].join("\n"));
+    let mut edit = crate::TextEdit::new(["line"; 7].join("\n"));
     edit.focused = true;
     let mut rt = chat(Chat { rows: 6, composer: Some(edit), sends: true, track_drawn: true, ..Default::default() });
     rt.state.drawn.clear();
@@ -711,7 +828,7 @@ fn split_frames_and_drawn_layout_follow_slack_to_rest() {
 #[test]
 fn top_aligned_rows_do_not_rise_above_the_top_when_the_composer_shrinks() {
     for rows in [2, 5] {
-        let mut edit = crate::TextEdit::new(&vec!["line"; 7].join("\n"));
+        let mut edit = crate::TextEdit::new(["line"; 7].join("\n"));
         edit.focused = true;
         let mut rt = chat(Chat { rows, composer: Some(edit), sends: true, ..Default::default() });
         let mut ys = vec![rects(&rt)["r0"][1]];
@@ -732,7 +849,7 @@ fn top_aligned_rows_do_not_rise_above_the_top_when_the_composer_shrinks() {
 #[test]
 fn rows_crossing_into_overflow_as_the_composer_shrinks_start_smoothly() {
     for lines in [2, 3] {
-        let mut edit = crate::TextEdit::new(&vec!["line"; lines].join("\n"));
+        let mut edit = crate::TextEdit::new(vec!["line"; lines].join("\n"));
         edit.focused = true;
         let mut rt = chat(Chat { rows: 5, composer: Some(edit), sends: true, ..Default::default() });
         let mut ys = vec![rects(&rt)["r0"][1]];
@@ -746,5 +863,124 @@ fn rows_crossing_into_overflow_as_the_composer_shrinks_start_smoothly() {
         for w in steps.windows(2) {
             assert!((w[1] - w[0]).abs() < 1.5, "lines={lines}: r0's speed kicks {} pt a frame: {ys:?}", w[1] - w[0]);
         }
+    }
+}
+
+/// Opening a 45 pt dock under a pinned growth stack borrows room into negative slack and glides
+/// settled rows smoothly upward on the growth spring with <= 2 pt excursion, zero 1-frame snap,
+/// and zero unpinning; a user wheel input immediately cancels negative slack without jumping.
+#[test]
+fn signed_negative_slack_absorbs_dock_open_smoothly_and_cancels_on_wheel() {
+    let mut rt = chat(Chat { rows: 40, dock: Some(0.0), ..Default::default() });
+    rt.motion.motion_needs_cause = true;
+    let y0 = rects(&rt)["r35"][1];
+    // Unprompted dock open (45 pt viewport shrink in one commit, e.g. permission dock / queue tray).
+    rt.state.dock = Some(45.0);
+    rt.invalidate();
+    let mut ys = vec![y0];
+    let mut saw_negative = false;
+    for _ in 0..180 {
+        rt.frame(1.0 / 120.0);
+        let st = scroll_state(&rt, "scroll");
+        if st.slack.height() < -0.5 {
+            saw_negative = true;
+        }
+        assert!(st.pinned(), "dock open must never unpin the viewport");
+        assert_eq!(rt.scroll_at_bottom("scroll"), Some(true));
+        ys.push(rects(&rt)["r35"][1]);
+    }
+    assert!(saw_negative, "negative slack should absorb the 45 pt viewport shrink");
+    let net = (*ys.last().unwrap() - ys[0]).abs();
+    assert!((net - 45.0).abs() < 0.25, "settled rows rose by 45 pt: {net}");
+    let tv: f32 = ys.windows(2).map(|w| (w[1] - w[0]).abs()).sum();
+    let excursion = tv - net;
+    assert!(excursion <= 2.0, "excursion must stay <= 2.0 pt (got {excursion}): {ys:?}");
+    let max_step = ys.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    assert!(max_step < 5.0, "must glide smoothly without a 1-frame snap (max step {max_step} pt)");
+    assert!(slack_gap(&rt).abs() < 0.05, "ends flush with new viewport bottom: {}", slack_gap(&rt));
+
+    // Mid-glide user wheel input immediately cancels negative slack without a visual jump.
+    let mut rt = chat(Chat { rows: 40, dock: Some(0.0), ..Default::default() });
+    rt.motion.motion_needs_cause = true;
+    rt.state.dock = Some(45.0);
+    rt.invalidate();
+    for _ in 0..3 { rt.frame(1.0 / 120.0); }
+    assert!(scroll_state(&rt, "scroll").slack.height() < -10.0, "negative slack active mid-glide");
+    let before_wheel = rects(&rt)["r35"][1];
+    rt.wheel(100.0, 100.0, 20.0);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(scroll_state(&rt, "scroll").slack.height(), 0.0, "wheel cancels negative slack immediately");
+    let moved = rects(&rt)["r35"][1] - before_wheel;
+    assert!((moved - 20.0).abs() < 1.5, "wheel moves smoothly from drawn position without jumping: {moved}");
+}
+
+/// Asking for the bottom while a dock opening on a curve has borrowed slack leaves the rows
+/// where they are drawn: the pinned list is already at its end, and the slack closes on its
+/// own. Folding the slack into the offset would start a glide that leaves the pinned path
+/// while the viewport's edge still lags, and the rows would leap by the dock's remaining travel.
+#[test]
+fn scroll_to_bottom_through_borrowed_slack_keeps_the_rows() {
+    let mut rt = chat(Chat { rows: 40, dock: Some(40.0), ..Default::default() });
+    rt.update(|s, tx| {
+        s.dock = Some(160.0);
+        tx.motion_curve(rune_motion::Curve::tween(0.3, rune_motion::Easing::EASE_OUT));
+    });
+    for _ in 0..4 { rt.frame(1.0 / 120.0); }
+    let borrowed = scroll_state(&rt, "scroll").slack.height();
+    assert!(borrowed < 0.0, "a growing dock borrows slack: {borrowed}");
+    let y = rects(&rt)["r39"][1];
+    press(&mut rt, "jump");
+    rt.frame(1.0 / 120.0);
+    let moved = rects(&rt)["r39"][1] - y;
+    assert!(moved.abs() < 2.0, "the rows go on from where they were drawn: {moved}");
+    for _ in 0..240 { rt.frame(1.0 / 120.0); }
+    assert!(slack_gap(&rt).abs() < 0.05, "and land on the bottom: {}", slack_gap(&rt));
+}
+
+/// Under `El::instant_changes` (on the root or the growth stack), a dock opening or closing
+/// lands a pinned virtual list straight on the bottom with zero slack; `El::animated_changes`
+/// on the viewport under an instant root keeps the glide.
+#[test]
+fn instant_changes_lands_pinned_slack_and_animated_changes_keeps_the_glide() {
+    for (label, root_instant, stack_instant, virtual_rows) in [
+        ("root+virtual_rows", true, false, true),
+        ("stack+virtualize", false, true, false),
+    ] {
+        let mut rt = chat(Chat { rows: 100, virtualized: !virtual_rows, virtual_rows, dock: Some(24.0), root_instant, stack_instant, ..Default::default() });
+        rt.motion.motion_needs_cause = true;
+        rt.update(|s, _| s.dock = Some(41.0));
+        rt.frame(1.0 / 120.0);
+        assert_eq!(rt.scroll_at_bottom("scroll"), Some(true), "{label}: stays at bottom");
+        assert_eq!(scroll_state(&rt, "scroll").slack.height(), 0.0, "{label}: dock open borrows no slack");
+        assert!(slack_gap(&rt).abs() <= 0.25, "{label}: last row lands flush on dock open: {}", slack_gap(&rt));
+        assert!(!rt.animating, "{label}: no slack glide left animating");
+        rt.update(|s, _| s.dock = Some(24.0));
+        rt.frame(1.0 / 120.0);
+        assert_eq!(scroll_state(&rt, "scroll").slack.height(), 0.0, "{label}: dock close holds no slack");
+        assert!(slack_gap(&rt).abs() <= 0.25, "{label}: last row lands flush on dock close: {}", slack_gap(&rt));
+    }
+    let mut rt = chat(Chat { rows: 100, virtual_rows: true, dock: Some(24.0), root_instant: true, scroll_animated: true, ..Default::default() });
+    rt.motion.motion_needs_cause = true;
+    rt.update(|s, _| s.dock = Some(41.0));
+    rt.frame(1.0 / 120.0);
+    assert!(scroll_state(&rt, "scroll").slack.height() < -10.0, "animated_changes keeps the glide: {}", scroll_state(&rt, "scroll").slack.height());
+    for _ in 0..180 { rt.frame(1.0 / 120.0); }
+    assert!(slack_gap(&rt).abs() < 0.05, "and glides flush to the bottom: {}", slack_gap(&rt));
+}
+
+/// Gaining `El::instant_changes` lands active slack at commit time, even on a zero-dt frame
+/// that never steps the slack.
+#[test]
+fn gaining_instant_changes_lands_slack_on_a_zero_dt_frame() {
+    for (label, on_stack) in [("viewport", false), ("stack", true)] {
+        let mut rt = chat(Chat { rows: 100, virtual_rows: true, dock: Some(24.0), ..Default::default() });
+        rt.motion.motion_needs_cause = true;
+        rt.update(|s, _| s.dock = Some(64.0));
+        rt.frame(1.0 / 120.0);
+        assert!(scroll_state(&rt, "scroll").slack.height() < -20.0, "{label}: slack active before instant commit");
+        rt.update(|s, _| if on_stack { s.stack_instant = true } else { s.root_instant = true });
+        rt.frame(0.0);
+        assert_eq!(scroll_state(&rt, "scroll").slack.height(), 0.0, "{label}: zero-dt commit lands slack");
+        assert!(slack_gap(&rt).abs() <= 0.25, "{label}: last row lands flush on zero-dt frame: {}", slack_gap(&rt));
     }
 }

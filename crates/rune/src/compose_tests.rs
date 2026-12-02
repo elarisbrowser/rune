@@ -15,6 +15,7 @@ struct ProbeResult {
     adapter_info: Option<wgpu::AdapterInfo>,
     device_adapter_info: Option<wgpu::AdapterInfo>,
     device_key: Option<DeviceKey>,
+    handle_key: Option<DeviceKey>,
     cloned_ok: bool,
 }
 
@@ -28,6 +29,7 @@ impl Compositor<()> for HostProbe {
         out.adapter_info = f.adapter().map(wgpu::Adapter::get_info);
         out.device_adapter_info = Some(f.device.adapter_info());
         out.device_key = Some(f.device_key());
+        out.handle_key = f.gpu_handle().map(|gpu| gpu.key());
         if let (Some(inst), Some(adap)) = (f.instance(), f.adapter()) {
             let inst_clone = inst.clone();
             let adap_clone = adap.clone();
@@ -63,6 +65,7 @@ fn headless_compositor_receives_instance_and_adapter_matching_device() {
         "headless Frame::adapter info must match Frame::device.adapter_info()",
     );
     assert!(out.cloned_ok, "cloned instance and adapter must stay valid and match the device");
+    assert_eq!(out.handle_key, out.device_key, "Frame::gpu_handle lends the frame's device");
 }
 
 #[test]
@@ -263,6 +266,7 @@ fn runtime_effect_slots_works_without_track_marks_and_excludes_backdrop_blur() {
     assert_eq!(first.instance.effect_mark(), Some(7));
     assert_eq!(first.rect, [20.0, 40.0, 80.0, 60.0]);
     assert_eq!(first.scale, 2.0);
+    assert_eq!(first.opacity, 1.0);
     assert_eq!(first.bleed, 8.0);
     assert!(first.backdrop);
     assert_eq!(first.data.map(f32::to_bits), [1.0, ID, NAN, -0.5].map(f32::to_bits));
@@ -271,6 +275,7 @@ fn runtime_effect_slots_works_without_track_marks_and_excludes_backdrop_blur() {
     assert_eq!(second.mark, 70_000);
     assert_eq!(second.instance.effect_mark(), Some(70_000));
     assert_eq!(second.scale, 3.0, "Env::scale (2.0) * El::scale (1.5)");
+    assert_eq!(second.opacity, 1.0, "faded ancestor isolates slot; slot opacity stays 1.0");
     assert!(!second.backdrop);
     assert_eq!(second.bleed, 0.0);
     assert!((second.rect[2] - 72.0).abs() <= 1.0, "scaled width in device px: {:?}", second.rect);
@@ -357,6 +362,7 @@ fn frame_effect_slots_before_prepare_match_draw_with_sites() {
     };
 
     // Inspect slots BEFORE calling f.ui.prepare or opening any passes.
+    #[allow(clippy::type_complexity)]
     let pre_slots: Vec<(u32, u32, [f32; 4], f32, [u32; 4])> = frame
         .effect_slots()
         .map(|s| (s.index, s.mark, s.rect, s.scale, s.data.map(f32::to_bits)))
@@ -391,6 +397,7 @@ fn frame_effect_slots_before_prepare_match_draw_with_sites() {
     // Prepare and draw Rune's pass, confirming every pre-pass slot matches EffectSite.
     let clear = frame.rt.clear_color();
     frame.ui.prepare(frame.device, frame.queue, &mut frame.rt.text.atlas, &frame.rt.instances, frame.size);
+    #[allow(clippy::type_complexity)]
     let mut draw_sites: Vec<(u32, u32, [f32; 4], f32, [u32; 4], bool)> = Vec::new();
     frame.ui.draw_with(frame.encoder, frame.target, clear, &mut |_pass, site| {
         draw_sites.push((
@@ -593,4 +600,197 @@ fn compositor_samples_native_surface_in_effect_slot_and_reuses_cache_across_adop
         &tex_before_adopt,
         "adopting SurfaceImporter into SurfaceRenderer must preserve cached textures",
     );
+}
+
+const DOUBLE: &str = r#"
+@group(0) @binding(0) var<storage, read_write> v: array<u32>;
+@compute @workgroup_size(4)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) { v[id.x] = v[id.x] * 2u + 1u; }
+"#;
+
+/// A worker uploads, compiles a compute pipeline (through a pipeline cache when the device has
+/// them) and submits on `gpu` through its handle while this thread submits on the same queue;
+/// returns what the worker's dispatch wrote and whether the cache had data to save.
+fn worker_builds_on(gpu: Gpu) -> (Vec<u32>, bool) {
+    use wgpu::BufferUsages as B;
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
+    let handle = renderer.gpu_handle().expect("an attached renderer lends its device");
+    assert_eq!(handle.key(), renderer.device_key());
+    let finished = Arc::new(AtomicBool::new(false));
+    let worker = std::thread::spawn({
+        let finished = Arc::clone(&finished);
+        move || handle.with(|device, queue| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("double"), source: wgpu::ShaderSource::Wgsl(DOUBLE.into()) });
+            // SAFETY: no data, so nothing for the backend to trust.
+            #[allow(unsafe_code)]
+            let cache = device.features().contains(wgpu::Features::PIPELINE_CACHE).then(|| unsafe {
+                device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: None, data: None, fallback: true })
+            });
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("double"), layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: cache.as_ref(),
+            });
+            let values = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: B::STORAGE | B::COPY_DST | B::COPY_SRC, mapped_at_creation: false });
+            queue.write_buffer(&values, 0, bytemuck::cast_slice(&[1u32, 2, 3, 4]));
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipeline.get_bind_group_layout(0),
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: values.as_entire_binding() }] });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            queue.submit([encoder.finish()]);
+            // The main thread's polls may run the callback: wait for it, not for the poll.
+            let (done, finished_work) = std::sync::mpsc::channel();
+            queue.on_submitted_work_done(move || { done.send(()).ok(); });
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            finished_work.recv_timeout(std::time::Duration::from_secs(30)).expect("the worker waits for its own work off the frame");
+            finished.store(true, Ordering::Release);
+            (values, cache.and_then(|cache| cache.get_data()).is_some())
+        })
+    });
+    let busy = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 256, usage: wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    while !finished.load(Ordering::Acquire) && !worker.is_finished() {
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        encoder.clear_buffer(&busy, 0, None);
+        gpu.queue.submit([encoder.finish()]);
+        gpu.device.poll(wgpu::PollType::Poll).ok();
+    }
+    let (values, cached) = worker.join().unwrap().expect("the device is live");
+    let out = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: B::COPY_DST | B::MAP_READ, mapped_at_creation: false });
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    encoder.copy_buffer_to_buffer(&values, 0, &out, 0, 16);
+    gpu.queue.submit([encoder.finish()]);
+    out.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    (bytemuck::cast_slice(&out.slice(..).get_mapped_range().unwrap()).to_vec(), cached)
+}
+
+#[test]
+fn gpu_handle_builds_and_uploads_from_a_worker_thread() {
+    for gpu in [Gpu::test_headless(), Gpu::test_headless_wgpu()].into_iter().flatten() {
+        let backend = gpu.device.adapter_info().driver;
+        #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+        let native = crate::gpu::metal::raw_device(&gpu.device).is_some();
+        #[cfg(not(all(target_vendor = "apple", feature = "metal-backend")))]
+        let native = false;
+        let (values, cached) = worker_builds_on(gpu);
+        assert_eq!(values, [3, 5, 7, 9], "on {backend:?}");
+        assert!(cached || !native, "Rune's native Metal device has pipeline caches, saved from the worker");
+    }
+}
+
+#[test]
+fn gpu_handle_lets_go_with_its_gpu() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&gpu);
+    let handle = renderer.gpu_handle().unwrap();
+    assert!(!handle.is_lost());
+    assert!(handle.with(|_, _| ()).is_some());
+    drop(gpu);
+    assert!(handle.is_lost(), "Rune dropped its GPU");
+    assert!(handle.with(|_, _| ()).is_none(), "a handle never brings the device back");
+    assert!(renderer.gpu_handle().unwrap().is_lost(), "and neither does the renderer's");
+}
+
+#[test]
+fn gpu_handle_reports_a_lost_device() {
+    for gpu in [Gpu::test_headless(), Gpu::test_headless_wgpu()].into_iter().flatten() {
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        renderer.attach_gpu(&gpu);
+        let handle = renderer.gpu_handle().unwrap();
+        gpu.device.destroy();
+        rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+        assert!(handle.is_lost(), "lost while Rune still holds the GPU");
+        assert!(handle.with(|_, _| ()).is_none());
+    }
+}
+
+#[test]
+fn reexported_wgpu_types_match_compose_api() {
+    struct ReexportCompositor;
+
+    impl Compositor<()> for ReexportCompositor {
+        fn features(&self) -> crate::wgpu::Features {
+            crate::wgpu::Features::empty()
+        }
+
+        fn render(&mut self, f: &mut Frame<'_, ()>) {
+            let _device: &crate::wgpu::Device = f.device;
+            let _queue: &crate::wgpu::Queue = f.queue;
+            let _encoder: &mut crate::wgpu::CommandEncoder = f.encoder;
+            let _target: &crate::wgpu::TextureView = f.target;
+            let _format: crate::wgpu::TextureFormat = f.format;
+            let _instance: Option<&crate::wgpu::Instance> = f.instance();
+            let _adapter: Option<&crate::wgpu::Adapter> = f.adapter();
+            if let Some(handle) = f.gpu_handle() {
+                handle.with(|device: &crate::wgpu::Device, queue: &crate::wgpu::Queue| {
+                    let _ = (device, queue);
+                });
+            }
+        }
+
+        fn summary(&mut self, _device: &crate::wgpu::Device) -> Option<String> {
+            None
+        }
+    }
+
+    let compositor = ReexportCompositor;
+    assert_eq!(compositor.features(), crate::wgpu::Features::empty());
+}
+
+#[test]
+fn frame_request_redraw_schedules_one_follow_up_frame_then_returns_to_idle() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, 32, 32);
+    let mut rt = Runtime::new((), |_, _| crate::el().size(32.0, 32.0), (32.0, 32.0), Env::default());
+    rt.frame(0.0);
+
+    struct OneShot { renders: usize }
+    impl Compositor<()> for OneShot {
+        fn render(&mut self, f: &mut Frame<'_, ()>) {
+            self.renders += 1;
+            if self.renders == 1 {
+                f.request_redraw();
+            }
+            f.draw_ui();
+        }
+        fn animating(&self) -> bool { false }
+    }
+
+    let mut comp = OneShot { renders: 0 };
+    let run_once = |comp: &mut OneShot, rt: &mut Runtime<()>, renderer: &mut Renderer| -> bool {
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let keep_going = crate::frame::compositor::render(
+            Some(comp),
+            rt,
+            crate::frame::compositor::CompositorArgs {
+                device: &gpu.device,
+                queue: &gpu.queue,
+                encoder: &mut encoder,
+                target: &target.view,
+                format: OFFSCREEN_FORMAT,
+                size: (32, 32),
+                dt: 0.0,
+                update_ms: 0.0,
+                ui: renderer,
+            },
+        );
+        let _ = renderer.submit(&gpu.queue, encoder);
+        keep_going
+    };
+
+    // Frame 1 requests a single follow-up redraw while `animating()` stays false.
+    assert!(run_once(&mut comp, &mut rt, &mut renderer), "request_redraw schedules one follow-up frame");
+    assert!(rt.core().frame.compositor_redraw_requested(), "pending until follow-up render begins");
+    assert!(!comp.animating());
+
+    // Frame 2 consumes the request and returns to idle automatically.
+    assert!(!run_once(&mut comp, &mut rt, &mut renderer), "follow-up frame returns to idle without request_redraw");
+    assert!(!rt.core().frame.compositor_redraw_requested());
+    assert_eq!(comp.renders, 2);
 }

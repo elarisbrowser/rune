@@ -2,12 +2,21 @@
 use crate::machine::{Attempt, Effects, Seq};
 use super::*;
 
+/// A placeholder stays clear this long after its input launches text (seconds)...
+const PLACEHOLDER_CLEAR: f32 = 0.08;
+/// ...and is whole again this long after it (seconds).
+const PLACEHOLDER_FADE: f32 = 0.20;
+
 /// `Tx::launch` and `El::matched` flights: each one from the frame it is asked for until it
 /// lands, and the launches still waiting for their destination to mount.
 #[derive(Default)]
 pub(in crate::runtime) struct Launches {
     seq: Seq,
     launches: Vec<Launch>,
+    /// The input nodes that launched text in the last `PLACEHOLDER_FADE` seconds and the scene
+    /// time of each takeoff, so their placeholders stay clear of the departing words and fade
+    /// back in smoothly.
+    recent_sources: Vec<(NodeId, f64)>,
 }
 
 /// One launch or matched flight, with the attempt that names it while it has no node to fly to
@@ -21,7 +30,7 @@ struct Launch {
 enum LaunchPhase {
     /// `Tx::launch`: its source's text was at `from` on screen, and it waits for the commit
     /// that mounts `target`. Its answer carries the attempt back.
-    Waiting { target: String, from: [f32; 2] },
+    Waiting { source: NodeId, target: String, from: [f32; 2] },
     /// In the air, at the node it flies to.
     Airborne(Airborne),
 }
@@ -37,7 +46,7 @@ enum Airborne {
 /// What moves a launch on, from being asked for to landing.
 enum LaunchEvent<'a> {
     /// `Tx::launch` asked for `target` this frame, whose source's text was at `from` on screen.
-    Ask { target: String, from: [f32; 2] },
+    Ask { source: NodeId, target: String, from: [f32; 2] },
     /// A commit builds: hand out the launches waiting for a destination to mount.
     Commit,
     /// The destination the launch `attempt` waited for mounted, and its flight starts there.
@@ -54,7 +63,7 @@ enum LaunchEvent<'a> {
 /// its path from `from`, then feed the flight back as `TakeOff`, or `Missed` when it didn't
 /// mount. A launch keeps its attempt while it waits, so a late answer changes nothing.
 enum LaunchEffect {
-    Mount { attempt: Attempt, target: String, from: [f32; 2] },
+    Mount { attempt: Attempt, source: NodeId, target: String, from: [f32; 2] },
 }
 
 impl Launch {
@@ -94,8 +103,8 @@ impl Launches {
     pub(in crate::runtime) fn pending(&self) -> bool { self.launches.iter().any(|l| matches!(l.phase, LaunchPhase::Waiting { .. })) }
 
     /// `Tx::launch` asked for `target` this frame, whose source's text was at `from` on screen.
-    pub(in crate::runtime) fn wait(&mut self, target: String, from: [f32; 2]) {
-        self.step(LaunchEvent::Ask { target, from });
+    pub(in crate::runtime) fn wait(&mut self, source: NodeId, target: String, from: [f32; 2]) {
+        self.step(LaunchEvent::Ask { source, target, from });
     }
 
     /// What this commit mounts, in the order they were asked for. Each launch waits for its
@@ -122,16 +131,16 @@ impl Launches {
     /// hands out. The caller finds the node and starts its path, then feeds the answer back.
     fn step(&mut self, event: LaunchEvent) -> Effects<LaunchEffect> {
         match event {
-            LaunchEvent::Ask { target, from } => {
+            LaunchEvent::Ask { source, target, from } => {
                 let attempt = self.seq.next();
-                self.launches.push(Launch { attempt, phase: LaunchPhase::Waiting { target, from } });
+                self.launches.push(Launch { attempt, phase: LaunchPhase::Waiting { source, target, from } });
                 Effects::none()
             }
             LaunchEvent::Commit => {
                 let mut mounts = Effects::none();
                 for launch in &self.launches {
-                    if let LaunchPhase::Waiting { target, from } = &launch.phase {
-                        mounts.push(LaunchEffect::Mount { attempt: launch.attempt, target: target.clone(), from: *from });
+                    if let LaunchPhase::Waiting { source, target, from } = &launch.phase {
+                        mounts.push(LaunchEffect::Mount { attempt: launch.attempt, source: *source, target: target.clone(), from: *from });
                     }
                 }
                 mounts
@@ -174,6 +183,31 @@ impl Launches {
     /// A launch in the air, which flies at its own size.
     pub(in crate::runtime) fn launched(&self, id: NodeId) -> bool { self.flight(id).is_some() }
 
+    /// Placeholder visibility multiplier for an input node that just launched text: stays clear
+    /// for 80 ms so departing glyphs never smear over the placeholder, then fades in over 120 ms.
+    pub(in crate::runtime) fn placeholder_alpha(&self, id: NodeId, now: f64, reduced_motion: bool) -> f32 {
+        if reduced_motion { return 1.0; }
+        let Some(&(_, at)) = self.recent_sources.iter().rev().find(|(src, _)| *src == id) else { return 1.0 };
+        let dt = (now - at) as f32;
+        if dt <= PLACEHOLDER_CLEAR { return 0.0; }
+        if dt >= PLACEHOLDER_FADE { return 1.0; }
+        let u = (dt - PLACEHOLDER_CLEAR) / (PLACEHOLDER_FADE - PLACEHOLDER_CLEAR);
+        u * u * (3.0 - 2.0 * u)
+    }
+
+    /// A placeholder is still clear or fading back in at `now`, so the frame clock must keep
+    /// running until it is whole again.
+    pub(in crate::runtime) fn placeholder_fading(&self, now: f64, reduced_motion: bool) -> bool {
+        !reduced_motion && self.recent_sources.iter().any(|&(_, at)| now - at < f64::from(PLACEHOLDER_FADE))
+    }
+
+    /// `source` launched text at `now`: its placeholder clears, and takeoffs whose fade is over
+    /// are forgotten.
+    fn launched_from(&mut self, source: NodeId, now: f64) {
+        self.recent_sources.retain(|&(src, at)| src != source && now - at < f64::from(PLACEHOLDER_FADE));
+        self.recent_sources.push((source, now));
+    }
+
     /// The launch in the air at `id`, whose own path is what makes it a launch.
     fn flight(&self, id: NodeId) -> Option<&Launched> {
         self.launches.iter().find_map(|l| match &l.phase {
@@ -198,7 +232,7 @@ impl Launches {
         let ([ox, oy], [vx, vy]) = l.blend(scene);
         if let Some(drawn) = l.drawn {
             let carried = l.carried(scene);
-            let travel = scene.get(id, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
+            let travel = scene.store().sample(id, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
             (l.folded, l.folded_at) = (carried, [1.0 - travel.x, 1.0 - travel.y]);
             l.shift = drawn.offset;
         }
@@ -242,7 +276,7 @@ impl Launches {
 
 impl Launched {
     fn carried(&self, scene: &Scene) -> [f32; 2] {
-        let travel = scene.get(self.id, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
+        let travel = scene.store().sample(self.id, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
         let (blend, _) = self.blend(scene);
         let left = [1.0 - travel.x, 1.0 - travel.y];
         [0, 1].map(|k| blend[k] + if self.folded_at[k] > 1e-4 { self.folded[k] * (left[k] / self.folded_at[k]).clamp(0.0, 1.0) } else { 0.0 })
@@ -253,7 +287,7 @@ impl Launched {
     /// offset's drift times travel plus `(offset - shift) * rate`.
     fn blend(&self, scene: &Scene) -> ([f32; 2], [f32; 2]) {
         let Some(Drawn { offset: last, .. }) = self.drawn else { return ([0.0; 2], [0.0; 2]) };
-        let travel = scene.get(self.id, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
+        let travel = scene.store().sample(self.id, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
         let rate = scene.store().sample_velocity(self.id, prop::TRAVEL).unwrap_or(rune_motion::Vec2::ZERO);
         let (t, r) = ([travel.x, travel.y], [rate.x, rate.y]);
         (
@@ -276,10 +310,10 @@ impl tracks::MotionState {
         t: f64,
         tx: &mut Tx,
     ) {
-        for (source, target) in std::mem::take(&mut tx.text_flights) {
+        for (source, target) in tx.take_cold(|cold| &mut cold.text_flights) {
             self.capture_text_flight(nodes, paint, text, scale, viewport, t, source, target);
         }
-        for (source, target) in std::mem::take(&mut tx.launches) {
+        for (source, target) in tx.take_cold(|cold| &mut cold.launches) {
             self.capture_launch(nodes, &paint.drawn, scale, source, target);
         }
     }
@@ -322,6 +356,7 @@ impl tracks::MotionState {
         tx: &Tx,
         instant: bool,
         reduced_motion: bool,
+        root_dy: f32,
     ) {
         let mut by_id: HashMap<Rc<str>, (usize, bool)> = HashMap::with_capacity_and_hasher(arrivals.len(), Default::default());
         for (key, i, arriving) in arrivals {
@@ -379,12 +414,11 @@ impl tracks::MotionState {
                 let from_own_sc = from_p.map_or(1.0, |p| p.transform.scale.x)
                     * if from_node.scale_track { scene.get(from, P_SCALE).unwrap_or(from_node.static_scale) } else { from_node.static_scale }
                     * if from_node.handlers.get().is_some_and(|h| h.press_scale.is_some()) { scene.get(from, P_PRESS_SCALE).unwrap_or(1.0) } else { 1.0 };
-                let delta = super::super::paint::build::pose::flight_rest_delta(scene, from_node, p_rect, from_own_sc, row_h, held, dxy, anc_off);
-                let travel = scene.get(from, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
-                let travel_vel = scene.store().sample_velocity(from, prop::TRAVEL).unwrap_or(rune_motion::Vec2::ZERO);
+                let delta = super::super::paint::build::pose::flight_rest_delta(scene, from_node, p_rect, from_own_sc, row_h, held, dxy, anc_off, root_dy);
+                let travel = scene.store().sample(from, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
                 let k_t = (0.5 * (travel.x + travel.y)).clamp(0.0, 1.0);
                 let radius_scale = 1.0 + (held.0 - 1.0) * k_t;
-                scene.match_geometry_from_flight(from, to, delta, travel, travel_vel, radius_scale, anim);
+                scene.match_geometry_from_flight(from, to, delta, radius_scale, anim);
             } else {
                 let (scale, anchor, anchor_to) = if self.launches.launched(from) {
                     from_parent_inh.map_or((1.0, [0.0; 2], [0.0; 2]), |h| paint.inh_cold_of(&h).still)
@@ -404,13 +438,13 @@ impl tracks::MotionState {
                         [h.dx, h.dy]
                     }
                 });
-                let offset = rune_motion::Vec2::new(source[0], source[1] + row);
+                let offset = rune_motion::Vec2::new(source[0], source[1] + row - root_dy);
                 scene.match_geometry_scaled(
                     from,
                     to,
                     scale,
-                    rune_motion::Vec2::new(anchor[0], anchor[1]),
-                    rune_motion::Vec2::new(anchor_to[0], anchor_to[1]),
+                    rune_motion::Vec2::new(anchor[0], anchor[1] - root_dy),
+                    rune_motion::Vec2::new(anchor_to[0], anchor_to[1] - root_dy),
                     offset,
                     anim,
                 );
@@ -443,7 +477,7 @@ impl tracks::MotionState {
             }
             self.flying.retain(|f| f.0 != to);
             self.flying.push((to, nodes[i].local));
-            self.launches.unclip(to, tx.unclipped_flights && !nodes[i].vis.flight_in_place);
+            self.launches.unclip(to, tx.cold().is_some_and(|cold| cold.unclipped_flights) && !nodes[i].vis.flight_in_place);
         }
     }
 
@@ -487,12 +521,25 @@ impl tracks::MotionState {
         self.flights.push(TextFlight::new(source, target, rect, clip, glyphs, scale, t));
     }
 
-    /// `Tx::launch`, before the commit: where the source's text starts on screen.
+    /// `Tx::launch`, before the commit: where the source's text starts on screen (on the source
+    /// itself, or on its first drawn text descendant when `source` is a container row).
     pub(in crate::runtime) fn capture_launch(&mut self, nodes: &[Node], drawn: &[[f32; 4]], scale: f32, source: String, target: String) {
         let Some((i, n)) = nodes.iter().enumerate().find(|(_, n)| crate::flight::selects(&source, &n.path, n.key.as_deref())) else { return };
-        let (Some(spec), Some(laid), Some(r)) = (&n.text, &n.text_layout, drawn.get(i)) else { return };
-        let (_, origin) = text_extent(n, spec, laid.view(), *r, scale);
-        self.launches.wait(target, origin);
+        let within = |mut j: usize| loop {
+            match nodes[j].parent {
+                Some(p) if p == i => break true,
+                Some(p) if p > i => j = p,
+                _ => break false,
+            }
+        };
+        let found = (i..nodes.len()).take_while(|&j| j == i || within(j)).find_map(|j| {
+            let (Some(spec), Some(laid), Some(r)) = (&nodes[j].text, &nodes[j].text_layout, drawn.get(j)) else { return None };
+            if r[2] <= 0.0 || r[3] <= 0.0 { return None; }
+            let (_, origin) = text_extent(&nodes[j], spec, laid.view(), *r, scale);
+            Some((nodes[j].id, origin))
+        });
+        let Some((src_id, origin)) = found else { return };
+        self.launches.wait(if n.text.is_some() { n.id } else { src_id }, target, origin);
     }
 
     /// `Tx::launch`, in the commit: each destination that just mounted starts with its first
@@ -506,6 +553,7 @@ impl tracks::MotionState {
         nodes: &[Node],
         tx: &Tx,
         instant: bool,
+        now: f64,
         scale: f32,
         reduced_motion: bool,
     ) {
@@ -517,7 +565,7 @@ impl tracks::MotionState {
         let index: HashMap<NodeId, usize> = tree.nodes.iter().enumerate().map(|(k, n)| (n.id, k)).collect();
         let built: HashMap<NodeId, usize> = tree.built_ids.iter().enumerate().map(|(k, &id)| (id, k)).collect();
         for mount in mounts {
-            let LaunchEffect::Mount { attempt, target, from } = mount;
+            let LaunchEffect::Mount { attempt, source, target, from } = mount;
             let Some(i) = nodes.iter().position(|n| crate::flight::selects(&target, &n.path, n.key.as_deref())) else {
                 self.launches.miss(attempt);
                 continue;
@@ -560,8 +608,15 @@ impl tracks::MotionState {
             let start = MRect::new(at(0), at(1), w, h);
             let spring = tx.motion.map_or(crate::tok::motion::REFLOW, MotionSource::spring);
             scene.launch(to, start, LayoutAnim::new(spring).screen());
+            // Its own fill fades in on the flight's spring: the words lead, the box follows.
+            let fill = nodes[i].vis.fill;
+            if fill.a > 0.0 {
+                scene.set(to, P_FILL, fill.alpha(0.0));
+                scene.animate(to, P_FILL, fill, spring);
+            }
             self.flying.retain(|f| f.0 != to);
             self.flying.push((to, nodes[i].local));
+            self.launches.launched_from(source, now);
             self.launches.take_off(attempt, Launched { id: to, shift, drawn: None, drift: [0.0; 2], folded: [0.0; 2], folded_at: [0.0; 2] });
         }
     }

@@ -6,12 +6,10 @@
 //! windows with async fallbacks enabled dispatch a background job and return immediately;
 //! headless runs, snapshots, and `measure` stay synchronous and deterministic.
 
-use parley::fontique::{FallbackKey, Script};
-
 use crate::TextSystem;
 use crate::fonts::fallback;
 
-use super::async_load::{PreloadedFont, register_system_cjk_preloaded};
+use super::async_load::PreloadedFont;
 #[cfg(not(target_arch = "wasm32"))]
 use super::async_load::FallbackJob;
 #[cfg(windows)]
@@ -107,23 +105,10 @@ impl TextSystem {
             Some(Vec::new())
         };
         if let (Some(entries), Some(mono_entries)) = (cached_script, cached_mono) {
-            let added = load_preloaded(&mut self.font_cx.collection, &mut self.font_files, entries);
-            if !added.is_empty() {
-                let fonts = &fallback::SCRIPT_FONTS[index];
-                if matches!(fonts.script, b"Arab" | b"Hebr") {
-                    self.font_cx.collection.append_fallbacks(
-                        FallbackKey::new(Script::from_bytes(*b"Latn"), None),
-                        added.iter().copied(),
-                    );
-                }
-                self.font_cx.collection.append_fallbacks(
-                    FallbackKey::new(Script::from_bytes(*fonts.script), None),
-                    added.into_iter(),
-                );
-            }
+            self.register_script_entries(index, entries);
             if needs_mono {
-                load_preloaded(&mut self.font_cx.collection, &mut self.font_files, mono_entries);
-                self.mono_scripts = Some(present_families(&mut self.font_cx.collection, fallback::MONO_SCRIPT_FAMILIES));
+                load_preloaded(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, mono_entries);
+                self.mono_scripts = Some(present_families(&mut self.font_cx.collection, &self.family_aliases, fallback::MONO_SCRIPT_FAMILIES));
                 self.fallbacks.async_load.mark_mono_scripts_loaded();
             }
             return;
@@ -141,6 +126,7 @@ impl TextSystem {
         }
         super::register_script_fallbacks(
             &mut self.font_cx.collection,
+            &mut self.family_aliases,
             &mut self.font_files,
             &fallback::SCRIPT_FONTS[index],
             ch,
@@ -149,8 +135,8 @@ impl TextSystem {
         if needs_mono {
             self.mono_scripts = Some(super::load_families(
                 &mut self.font_cx.collection,
+                &mut self.family_aliases,
                 &mut self.font_files,
-                fallback::MONO_SCRIPT_FILES,
                 fallback::MONO_SCRIPT_FAMILIES,
             ));
             self.fallbacks.async_load.mark_mono_scripts_loaded();
@@ -163,20 +149,7 @@ impl TextSystem {
             self.fallbacks.cjk.push(locale.map(str::to_owned));
         }
         if let Some(entries) = try_cached_fallback_entries(&cjk, locale, 16) {
-            let families = (self.families.0.clone(), self.families.1.clone());
-            let prev = self.fallbacks.cjk_families.len();
-            register_system_cjk_preloaded(
-                &mut self.font_cx.collection,
-                &mut self.font_files,
-                entries,
-                (&families.0, &families.1),
-                &mut self.fallbacks.cjk_families,
-            );
-            for &id in &self.fallbacks.cjk_families[prev..] {
-                if !self.fallbacks.system_cjk.contains(&id) {
-                    self.fallbacks.system_cjk.push(id);
-                }
-            }
+            self.register_cjk_entries(entries);
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -188,20 +161,13 @@ impl TextSystem {
             return;
         }
         let files = super::platform::fallback_family_files(&cjk, locale);
-        let families = (self.families.0.clone(), self.families.1.clone());
-        let prev = self.fallbacks.cjk_families.len();
-        super::register_system_cjk(
+        let added = super::load_files(
             &mut self.font_cx.collection,
+            &mut self.family_aliases,
             &mut self.font_files,
-            files,
-            (&families.0, &families.1),
-            &mut self.fallbacks.cjk_families,
+            files.into_iter().take(16),
         );
-        for &id in &self.fallbacks.cjk_families[prev..] {
-            if !self.fallbacks.system_cjk.contains(&id) {
-                self.fallbacks.system_cjk.push(id);
-            }
-        }
+        self.record_system_cjk_ids(added);
     }
 
     #[cfg(not(windows))]
@@ -233,14 +199,14 @@ impl TextSystem {
         if ready && let Some(entries) = cached_entries {
             self.fallbacks.symbols = true;
             self.fallbacks.async_load.mark_symbols_loaded();
-            load_preloaded(&mut self.font_cx.collection, &mut self.font_files, entries);
+            load_preloaded(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, entries);
             #[cfg(target_vendor = "apple")]
-            for name in present_families(&mut self.font_cx.collection, SYMBOL_FAMILIES) {
+            for name in present_families(&mut self.font_cx.collection, &self.family_aliases, SYMBOL_FAMILIES) {
                 self.push_symbol_family(name, false);
             }
             #[cfg(not(target_vendor = "apple"))]
             {
-                self.symbol_families = present_families(&mut self.font_cx.collection, SYMBOL_FAMILIES);
+                self.symbol_families = present_families(&mut self.font_cx.collection, &self.family_aliases, SYMBOL_FAMILIES);
                 self.emoji = self.symbol_families.iter().copied().find(|f| f.contains("Emoji"));
                 #[cfg(all(unix, not(target_vendor = "apple")))]
                 if self.emoji.is_none()
@@ -289,8 +255,8 @@ impl TextSystem {
                 self.fallbacks.async_load.mark_emoji_loaded();
                 #[cfg(target_vendor = "apple")]
                 {
-                    load_preloaded(&mut self.font_cx.collection, &mut self.font_files, entries);
-                    for name in present_families(&mut self.font_cx.collection, super::EMOJI_FAMILIES) {
+                    load_preloaded(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, entries);
+                    for name in present_families(&mut self.font_cx.collection, &self.family_aliases, super::EMOJI_FAMILIES) {
                         self.push_symbol_family(name, true);
                     }
                 }
@@ -322,8 +288,8 @@ impl TextSystem {
             return false;
         }
         if let Some(entries) = try_cached_family_entries(fallback::MATH_FAMILIES) {
-            load_preloaded(&mut self.font_cx.collection, &mut self.font_files, entries);
-            self.math = Some(present_families(&mut self.font_cx.collection, fallback::MATH_FAMILIES));
+            load_preloaded(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, entries);
+            self.math = Some(present_families(&mut self.font_cx.collection, &self.family_aliases, fallback::MATH_FAMILIES));
             self.fallbacks.async_load.mark_math_loaded();
             return true;
         }
@@ -336,8 +302,8 @@ impl TextSystem {
         }
         self.math = Some(super::load_families(
             &mut self.font_cx.collection,
+            &mut self.family_aliases,
             &mut self.font_files,
-            fallback::MATH_FONT_FILES,
             fallback::MATH_FAMILIES,
         ));
         self.fallbacks.async_load.mark_math_loaded();
@@ -412,9 +378,10 @@ impl TextSystem {
             return self.system_mono.as_deref().unwrap_or_default();
         }
         if let Some((preferred_family, entries)) = try_cached_system_mono() {
-            let added = load_preloaded(&mut self.font_cx.collection, &mut self.font_files, entries);
+            let added = load_preloaded(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, entries);
             let mut names = Vec::new();
             if let Some(family) = preferred_family {
+                self.family_aliases.record_requested(&mut self.font_cx.collection, &family, &added);
                 names.push(family);
             }
             #[cfg(target_os = "android")]
@@ -432,7 +399,7 @@ impl TextSystem {
                     names.push((*name).to_owned());
                 }
             }
-            names.retain(|name| self.font_cx.collection.family_id(name).is_some());
+            names.retain(|name| self.family_aliases.resolve_id(&mut self.font_cx.collection, name).is_some());
             self.system_mono = Some(names);
             self.fallbacks.async_load.mark_system_mono_loaded();
             return self.system_mono.as_deref().unwrap_or_default();
@@ -445,7 +412,7 @@ impl TextSystem {
             return &[];
         }
         let _fallback = crate::profile::TextStageScope::enter(crate::profile::TextStage::SystemFallback);
-        let names = super::load_system_mono(&mut self.font_cx.collection, &mut self.font_files);
+        let names = super::load_system_mono(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files);
         self.system_mono = Some(names);
         self.fallbacks.async_load.mark_system_mono_loaded();
         self.system_mono.as_deref().unwrap_or_default()
@@ -468,13 +435,19 @@ impl TextSystem {
             })
             .collect();
         for name in names {
-            if self.font_cx.collection.family_id(&name).is_some()
+            if self.family_aliases.resolve_id(&mut self.font_cx.collection, &name).is_some()
                 || !self.installed.insert(name.to_lowercase())
             {
                 continue;
             }
             if let Some(entries) = try_cached_family_entries(&[name.as_str()]) {
-                load_preloaded(&mut self.font_cx.collection, &mut self.font_files, entries);
+                let added = load_preloaded(
+                    &mut self.font_cx.collection,
+                    &mut self.family_aliases,
+                    &mut self.font_files,
+                    entries,
+                );
+                self.family_aliases.record_requested(&mut self.font_cx.collection, &name, &added);
                 continue;
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -482,11 +455,13 @@ impl TextSystem {
                 self.fallbacks.async_load.enqueue(FallbackJob::InstalledFamily { name });
                 continue;
             }
-            super::load_files(
+            let added = super::load_files(
                 &mut self.font_cx.collection,
+                &mut self.family_aliases,
                 &mut self.font_files,
                 super::installed_family_files(&name),
             );
+            self.family_aliases.record_requested(&mut self.font_cx.collection, &name, &added);
         }
     }
 }

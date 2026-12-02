@@ -57,7 +57,8 @@ watch mode the script writes `reload.js`, which polls `.stamp` in the same folde
 when a build changes it, and the generated page cache-busts `app.js` and `app_bg.wasm`. A
 failed build leaves the page as it was. Each build stages its files in `.next` and renames them
 into place, so a page loading mid-build gets one build's `app.js` and `app_bg.wasm`. Reloading
-resets the app's state.
+resets the app's state unless the app opts in with `App::dev_state(save, restore)`, which carries
+opaque bytes across `--dev --watch` reloads via `sessionStorage` (no-op in release builds).
 
 ## Your own page
 
@@ -139,6 +140,16 @@ let handle = app.handle();           // keep it with the route
 App::new(spec).canvas_id("route-canvas").full_viewport().try_run()?; // after handle.quit()
 ```
 
+### Multiple islands on one page
+
+A single Rune app can also draw into several `<canvas>` elements on the same DOM page, sharing
+one winit event loop and (on WebGPU) one GPU device, while keeping per-canvas listeners,
+`ResizeObserver`, focus/IME proxies, and `[data-rune-a11y]` mirrors isolated:
+
+- **Shared state (`S`):** call `app.web_island("board", board_view)` (or `app.web_island_with(WebIsland::new(...))`, or dynamically `handle.mount_web_island(...)`). Mutating `S` in any island—or via `AppHandle::update`—automatically invalidates and schedules redraws on sibling islands sharing `S`.
+- **Independent state:** pass `WindowSpec::new("board", board_spec).canvas_id("board")` to `app.window(...)`, call `rune::web::mount_island("board", App::new(board_spec))`, or start another inline `App::new(board_spec).canvas_id("board").try_run()?`.
+- **Clean unmount:** call `IslandHandle::unmount()` to release that island's DOM listeners, `ResizeObserver`, canvas surface, borrowed canvas attributes, and `[data-rune-a11y]` mirror without disturbing sibling islands.
+
 ## Two canvases while starting
 
 While a full-window page is on the CPU renderer it holds two `<canvas>` elements: the app's,
@@ -182,7 +193,7 @@ Above the canvas Rune keeps a DOM mirror of the scene: landmarks and semantic co
 `rowgroup`, `row`, `cell`, `gridcell`, `columnheader`, `rowheader`, `form`, `search`,
 `status`, `alert`, `log`), headings with their level, paragraphs, links, images, and controls
 (buttons, `checkbox`, `switch`, `radio`, `tab`, `option`, `menuitem`, `menuitemcheckbox`,
-`menuitemradio`, `treeitem`, `combobox`, `progressbar`, `slider`, `spinbutton`), each at
+`menuitemradio`, `treeitem`, `combobox`, `progressbar`, `slider`, `spinbutton`, `scrollbar`), each at
 its element's place. States and values project to WAI-ARIA attributes (`aria-disabled` without
 HTML `disabled` so disabled controls stay discoverable, `aria-busy`, `aria-expanded`,
 `aria-selected`, `aria-checked`, `aria-pressed`, `aria-level`, `aria-posinset`/`aria-setsize`,
@@ -225,7 +236,8 @@ fill to stand in for it.
 ## Images
 
 `ImageCache::url` fetches an image and lets the browser decode it with its own codecs
-(`createImageBitmap`, off the main thread), so WebP, AVIF and anything else the browser reads
+(off the main thread, using WebCodecs `ImageDecoder` for animated GIF, WebP and APNG where
+available and `createImageBitmap` otherwise), so WebP, AVIF and anything else Chrome reads
 work, turned upright by EXIF orientation. The pixels land through the same mip path as
 `ImageCache::rgba` and the cache's waker draws the frame. `ImageCache::file` does the same on
 web with its path as a URL relative to the page, so one call loads a bundled asset in both
@@ -236,16 +248,25 @@ let logo = cache.file("assets/logo.webp", 48.0, env.scale); // disk on native, f
 let avatar = cache.url(&user.avatar_url, 32.0, env.scale);  // size and scale matter for SVG only
 ```
 
+Animated GIF, animated WebP and browser-decoded APNG (`ImageCache::load`, `load_with_limits`,
+`load_mime`, `url` and `file`) decode every frame via WebCodecs `ImageDecoder` in browsers that
+implement it (Chrome, Edge and Firefox), sharing the native animation player's timing, loop
+counts and 256 MiB / `ImageLimits` eager frame budget; animations over that budget fall back to
+their first frame still. Where `ImageDecoder` is unavailable (such as Safari), GIF, animated
+WebP and `url`/`file` APNG fall back to their first frame via `createImageBitmap` (with the
+default `png` feature enabled, `ImageCache::load` still decodes APNG in Rust everywhere).
+Animated AVIF (`avis`) and animated JPEG XL show their first frame on the web.
+
 SVG (by `Content-Type` or a `.svg`/`.svgz` path) rasterizes with Rune's renderer at the size
 asked for while preserving the document's CSS-pixel dimensions on `Image::intrinsic_size`.
 PNG, APNG, and PNG-backed ICNS bytes decoded in Rust convert embedded RGB ICC profiles to sRGB
 before downsampling and mip generation, matching the browser's colour management for formats
-decoded via `createImageBitmap`.
+decoded via `ImageDecoder` and `createImageBitmap`.
 `ImageCache::load_scaled(bytes, size_pt, scale)` downsamples decoded rasters to fit `size_pt × scale`
-pixels (without upscaling, first frame only) before building mips in main-thread slices, and
-rasterizes SVGs directly at that size. Images over 8192 pixels a side are refused before their
-pixels are read, and a failed request or a cross-origin image without CORS headers resolves to
-`Image::error`.
+pixels (without upscaling, first frame only unless `ImageLimits::with_stream_animations_over` is
+set) before building mips in main-thread slices, and rasterizes SVGs directly at that size.
+Images over 8192 pixels a side are refused before their pixels are read, and a failed request or
+a cross-origin image without CORS headers resolves to `Image::error`.
 
 For cross-origin raster URLs served without `Access-Control-Allow-Origin`, use opt-in
 `El::web_image(url)` or `El::web_image_fit(url, fit)`. On web, Rune synchronizes visible
@@ -259,7 +280,7 @@ layering).
 
 System `Cursor` variants map to their CSS `cursor` keywords (including `ew-resize`,
 `ns-resize`, `nwse-resize`, `nesw-resize`, `n-resize`, `e-resize`, `s-resize`,
-`w-resize`, `alias`, and `copy`). `Cursor::Image` sets the canvas's CSS
+`w-resize`, `alias`, `copy`, `wait`, and `all-scroll`). `Cursor::Image` sets the canvas's CSS
 `cursor` to the PNG at 2x (`image-set(url(blob:…) 2x)`), so the browser decodes it and draws
 it at its size in points on any display.
 
@@ -333,7 +354,19 @@ browser cannot promise native clipboard-history exclusion or conditional timed c
 `rune::clipboard::revision()` returns `None` on the web because browsers expose no clipboard
 change counter.
 
-Files pasted into, or dropped on the canvas while, a Rune text field has the keyboard reach that
+For cross-target drop zones on both desktop and web, attach `El::on_drop_file_handles` (with
+`El::accepts_extensions`, `El::on_drop_hover`, `El::on_drop_move`, `El::on_drop_rejected_file_handles`,
+`El::drop_feedback`, and `Tx::drop_point`). On the web, canvas `dragenter`/`dragover`/`dragleave`/`drop`
+events hit-test `on_drop_file_handles` targets whether or not a text field is focused, delivering
+`FileHandle` values with `name()`, `extension()`, `mime()`, `size()`, async `read()`, and `js_file()`.
+Because browsers hide dropped file names until `drop`, targets with `accepts_extensions`
+optimistically accept during `dragover` and filter by file name when the drop lands; hit-tested
+drop targets take precedence over focused text-field file paste, falling back to paste only when
+no drop target claims the drop. (`El::on_drop_files` stays desktop-only because browsers expose no
+filesystem paths.)
+
+Files pasted into a focused Rune text field — or dropped on the canvas while a Rune text field has
+the keyboard and no `on_drop_file_handles` target claims the drop — reach that
 field's `on_input_paste` (or a root `on_paste_content`) as `ClipboardContent::web_files`: up to
 `rune::clipboard::MAX_WEB_FILES` browser `File` handles with a name, type and size, no path,
 and no bytes read. `WebFile::read(max)` reads the ones the app takes, and `WebFile::js_file`
@@ -428,13 +461,25 @@ work runs on main-thread 8 ms timer slices instead of fibers) or outside task wo
 all browsers should skip `#[wasm_bindgen(jspi)]` and `start_runners()` and use the `spawn_local` +
 `AppHandle::update` pattern above instead.
 
+## Media playback
+
+The default `web-video` feature enables `Player::url`, `Player::request`, and `Player::audio`.
+`El::video` draws decoded video on WebGPU or WebGL2. Audio playback does not need a view or
+a GPU. Browsers can require a click or key press to start audible playback.
+
+Use a same-origin URL or a host that allows anonymous CORS. HTML media elements cannot send
+custom HTTP headers. If you use `MediaRequest::header`, the player reports `PlayerState::Failed`.
+
+To omit the browser media backend and the video shader, set `default-features = false` without
+adding `web-video`.
+
 ## Scope and verification
 
 By default this target needs WebGPU; enable the opt-in `webgl` feature to fall back to WebGL2
 when WebGPU is unavailable (a page made with `--html` stays readable without either). It has no
 overlays,
-extra windows, native menus, drag-out, native audio/video, built-in HTTP client (see
-[HTTP requests (fetch)](#http-requests-fetch)) or hot patching.
+extra windows, native menus, drag-out, low-level `AudioOutput`, `Recorder`, `Thumbnails`,
+built-in HTTP client (see [HTTP requests (fetch)](#http-requests-fetch)) or hot patching.
 Native configuration types remain source-compatible, but their desktop host paths are not
 used on wasm. Unsupported window requests warn in the console; Show/Open are ignored.
 Full-window apps start on the CPU 2D canvas and hand over to WebGPU/WebGL2 by default (`CpuFirst::Auto`); `App::cpu_first(CpuFirst::Only)` keeps a full-window page on the CPU canvas without requesting WebGPU or WebGL2, `App::cpu_first(CpuFirst::Off)` starts directly on the GPU, and `globalThis.RUNE_CPU_FIRST` (`"0"`/`"off"`, `"only"`, `"auto"`) overrides `App::cpu_first` without a rebuild (`App::web_document` and inline `App::canvas_id` pages always start on the GPU; see [Two canvases while starting](#two-canvases-while-starting) for the page's DOM meanwhile).
@@ -464,6 +509,34 @@ same-field focus stability, continuous-input coalescing and visibility regressio
 Its mobile DPR check exercises the Safari-style CSS-size fallback because Chromium device
 emulation does not scale `devicePixelContentBoxSize`. This is not a real iPhone keyboard,
 dictation, autocorrect or Safari WebGPU test; those still need device verification.
+
+### Driving the mirror from Playwright
+
+In app mode the `[data-rune-a11y]` mirror is click-through (`pointer-events: none`) by default so
+`canvas[data-rune-canvas]` stays the single owner of pointer input, cursors, drags, selection and
+context menus. To run an existing Playwright suite with standard `click()`, `dblclick()`,
+`click({ button: 'right' })`, `hover()`, `check()`, `fill()`, `inputValue()` and `toHaveValue()`
+actionability checks unchanged, opt in before the wasm loads (without rebuilding the app) or via
+`App::web_automation(true)`:
+
+```js
+await page.addInitScript(() => {
+  globalThis.RUNE_AUTOMATION = true;
+});
+```
+
+When `RUNE_AUTOMATION` is enabled (any truthy value other than `"0"`, `"false"` or `"off"`),
+mirrored controls expose `pointer-events: auto` over their layout rectangles, forward pointer and
+secondary-button events to `canvas[data-rune-canvas]` without double-firing `a11y_press`, and
+render mirrored text fields as `<input>` / `<textarea>` elements with synced values (secure
+password fields keep their DOM value empty) and a direct value-replacement path so `fill()`,
+`inputValue()` and `toHaveValue()` work even on unfocused fields.
+
+When running without `RUNE_AUTOMATION`, read assertions against the mirror (`toBeVisible()`,
+`toHaveText()`, `getByRole()`, accessible names, `aria-*` states and `getByTestId()`) work
+directly, while interactions bypass the canvas hit-test with `click({ force: true })` or
+`dispatchEvent('click')` and enter text by focusing the control first and typing with
+`page.keyboard.type(...)`.
 
 The shell follows PLAN's winit-first approach, retaining winit 0.30's rAF and ResizeObserver
 implementation. Unlike research/11's proposed custom shell, it adds a document-aware

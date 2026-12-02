@@ -12,6 +12,19 @@ fn state_with_seat(seat: u32) -> State {
     s
 }
 
+/// Takes the selection and hands over its text before anyone asks, so it's served at once.
+fn write(s: &mut State, text: String, serial: Option<(u32, u32)>) -> Vec<Effect> {
+    let effects = step(s, Event::RequestClaim { serial });
+    if let Some(&Effect::SetSelection { source_id, .. }) = effects.first() {
+        assert!(step(s, Event::Provide { source_id, text: Some(text) }).is_empty());
+    }
+    effects
+}
+
+fn send(s: &mut State, source_id: u64, fd_id: u64) -> Vec<Effect> {
+    step(s, Event::SourceSend { source_id, mime_type: "text/plain;charset=utf-8".into(), fd_id })
+}
+
 #[test]
 fn idle_invariant_plain_window_and_incoming_offers_never_request_wake_on_read() {
     let mut s = state_with_seat(1);
@@ -24,7 +37,7 @@ fn idle_invariant_plain_window_and_incoming_offers_never_request_wake_on_read() 
     assert!(!s.needs_wake_on_read(), "observing external offers must not toggle wake_on_read");
 
     // Acquiring ownership enables wake_on_read so Send/Cancelled wake an idle unfocused app.
-    let effects = step(&mut s, Event::RequestWrite { text: "owned".into(), serial: Some((1, 42)) });
+    let effects = write(&mut s, "owned".into(), Some((1, 42)));
     assert_eq!(effects, vec![Effect::SetSelection { seat: 1, source_id: 1, serial: 42 }]);
     assert!(s.needs_wake_on_read());
 
@@ -87,7 +100,7 @@ fn mutter_none_then_some_replacement_and_hyprland_pointer_enter_delivery() {
 #[test]
 fn self_paste_fast_path_delivers_owned_text_without_pipe_even_with_no_compositor_offer() {
     let mut s = state_with_seat(1);
-    step(&mut s, Event::RequestWrite { text: "self text".into(), serial: Some((1, 7)) });
+    write(&mut s, "self text".into(), Some((1, 7)));
 
     // No DataOffer/Selection has arrived (e.g. Hyprland without pointer leave/re-enter).
     let effects = step(&mut s, Event::RequestRead { target: "box".into(), preferred_seat: Some(1) });
@@ -104,14 +117,14 @@ fn source_replacement_ignores_stale_cancelled_and_serves_retired_source_until_ca
 
     // First write -> source 1.
     assert_eq!(
-        step(&mut s, Event::RequestWrite { text: "first".into(), serial: Some((1, 10)) }),
+        write(&mut s, "first".into(), Some((1, 10))),
         vec![Effect::SetSelection { seat: 1, source_id: 1, serial: 10 }]
     );
     assert_eq!(s.active_source_id(), Some(1));
 
     // Second write -> source 2; source 1 stays retired until compositor sends Cancelled(1).
     assert_eq!(
-        step(&mut s, Event::RequestWrite { text: "second".into(), serial: Some((1, 11)) }),
+        write(&mut s, "second".into(), Some((1, 11))),
         vec![Effect::SetSelection { seat: 1, source_id: 2, serial: 11 }]
     );
     assert_eq!(s.active_source_id(), Some(2));
@@ -151,21 +164,75 @@ fn source_replacement_ignores_stale_cancelled_and_serves_retired_source_until_ca
 }
 
 #[test]
-fn missing_serial_unknown_seat_empty_and_oversized_writes_are_skipped_safely() {
+fn missing_serial_unknown_seat_empty_and_oversized_texts_are_skipped_safely() {
     let mut s = state_with_seat(1);
 
-    // Missing serial: never fabricate serial 0.
-    assert!(step(&mut s, Event::RequestWrite { text: "hello".into(), serial: None }).is_empty());
+    // Missing serial: never fabricate serial 0. Unknown seat: no claim either.
+    assert!(step(&mut s, Event::RequestClaim { serial: None }).is_empty());
+    assert!(step(&mut s, Event::RequestClaim { serial: Some((99, 5)) }).is_empty());
     assert!(!s.needs_wake_on_read());
 
-    // Unknown seat.
-    assert!(step(&mut s, Event::RequestWrite { text: "hello".into(), serial: Some((99, 5)) }).is_empty());
-    // Empty text.
-    assert!(step(&mut s, Event::RequestWrite { text: String::new(), serial: Some((1, 5)) }).is_empty());
-    // Over MAX_PRIMARY_BYTES.
-    let huge = "a".repeat(MAX_PRIMARY_BYTES + 1);
-    assert!(step(&mut s, Event::RequestWrite { text: huge, serial: Some((1, 5)) }).is_empty());
-    assert!(!s.needs_wake_on_read());
+    // Empty text and text over MAX_PRIMARY_BYTES give the waiting peer end of file, and the
+    // next request asks again.
+    assert_eq!(step(&mut s, Event::RequestClaim { serial: Some((1, 5)) }), vec![Effect::SetSelection { seat: 1, source_id: 1, serial: 5 }]);
+    for (fd_id, text) in [(1, String::new()), (2, "a".repeat(MAX_PRIMARY_BYTES + 1))] {
+        assert_eq!(send(&mut s, 1, fd_id), vec![Effect::WantText { source_id: 1 }]);
+        assert_eq!(step(&mut s, Event::Provide { source_id: 1, text: Some(text) }), vec![Effect::CloseFd { fd_id }]);
+    }
+    assert_eq!(send(&mut s, 1, 3), vec![Effect::WantText { source_id: 1 }]);
+    assert_eq!(step(&mut s, Event::Provide { source_id: 1, text: None }), vec![Effect::CloseFd { fd_id: 3 }]);
+}
+
+#[test]
+fn a_claimed_selection_asks_for_its_text_once_and_serves_every_waiting_peer() {
+    let mut s = state_with_seat(1);
+    assert_eq!(step(&mut s, Event::RequestClaim { serial: Some((1, 9)) }), vec![Effect::SetSelection { seat: 1, source_id: 1, serial: 9 }]);
+    assert!(s.needs_wake_on_read());
+
+    // Two peers ask before the text is built: one request for it, both wait.
+    assert_eq!(send(&mut s, 1, 10), vec![Effect::WantText { source_id: 1 }]);
+    assert!(send(&mut s, 1, 11).is_empty());
+    let bytes: Arc<[u8]> = Arc::from(&b"long selection"[..]);
+    assert_eq!(
+        step(&mut s, Event::Provide { source_id: 1, text: Some("long selection".into()) }),
+        vec![Effect::SpawnWriter { fd_id: 10, bytes: Arc::clone(&bytes) }, Effect::SpawnWriter { fd_id: 11, bytes: Arc::clone(&bytes) }]
+    );
+    // Built once: later peers are served from it.
+    assert_eq!(send(&mut s, 1, 12), vec![Effect::SpawnWriter { fd_id: 12, bytes }]);
+    // A text for a source that isn't ours (or isn't waiting) changes nothing.
+    assert!(step(&mut s, Event::Provide { source_id: 7, text: Some("stale".into()) }).is_empty());
+}
+
+#[test]
+fn a_paste_of_our_own_claimed_selection_waits_for_its_text() {
+    let mut s = state_with_seat(1);
+    step(&mut s, Event::RequestClaim { serial: Some((1, 9)) });
+    assert_eq!(step(&mut s, Event::RequestRead { target: "box".into(), preferred_seat: Some(1) }), vec![Effect::WantText { source_id: 1 }]);
+    assert!(s.has_parked_read());
+    assert_eq!(
+        step(&mut s, Event::Provide { source_id: 1, text: Some("mine".into()) }),
+        vec![Effect::DeliverText { attempt: None, target: "box".into(), text: Arc::from("mine") }]
+    );
+    assert!(!s.has_parked_read());
+}
+
+#[test]
+fn a_new_claim_closes_the_old_claims_waiting_peers_and_its_late_sends() {
+    let mut s = state_with_seat(1);
+    step(&mut s, Event::RequestClaim { serial: Some((1, 9)) });
+    assert_eq!(send(&mut s, 1, 20), vec![Effect::WantText { source_id: 1 }]);
+    // The selection changed before the text was built: what it stood for is gone.
+    assert_eq!(
+        step(&mut s, Event::RequestClaim { serial: Some((1, 10)) }),
+        vec![Effect::CloseFd { fd_id: 20 }, Effect::SetSelection { seat: 1, source_id: 2, serial: 10 }]
+    );
+    assert_eq!(send(&mut s, 1, 21), vec![Effect::CloseFd { fd_id: 21 }]);
+    // Losing the new claim closes its waiting peers too.
+    assert_eq!(send(&mut s, 2, 22), vec![Effect::WantText { source_id: 2 }]);
+    assert_eq!(
+        step(&mut s, Event::SourceCancelled { source_id: 2 }),
+        vec![Effect::CloseFd { fd_id: 22 }, Effect::DestroySource { source_id: 2 }, Effect::SelectionLost]
+    );
 }
 
 #[test]
@@ -275,7 +342,7 @@ fn pending_offer_eviction_and_read_outcomes_and_latest_wins_cancellation() {
 #[test]
 fn writer_cap_unknown_mime_and_lifecycle_teardown() {
     let mut s = state_with_seat(1);
-    step(&mut s, Event::RequestWrite { text: "payload".into(), serial: Some((1, 50)) });
+    write(&mut s, "payload".into(), Some((1, 50)));
 
     // Unknown MIME closes fd immediately without consuming a writer slot.
     assert_eq!(
@@ -335,7 +402,7 @@ fn writer_cap_unknown_mime_and_lifecycle_teardown() {
     step(&mut s, Event::Selection { seat: 2, offer_id: Some(40) });
     let r = step(&mut s, Event::RequestRead { target: "x".into(), preferred_seat: Some(2) });
     let Effect::StartRead { attempt, .. } = r[0] else { panic!("expected StartRead") };
-    step(&mut s, Event::RequestWrite { text: "bye".into(), serial: Some((2, 60)) });
+    write(&mut s, "bye".into(), Some((2, 60)));
 
     let sd = step(&mut s, Event::Shutdown);
     assert_eq!(s.availability(), Availability::Dead);
@@ -347,7 +414,7 @@ fn writer_cap_unknown_mime_and_lifecycle_teardown() {
 
     // DisplayLost tears down identically and marks Dead.
     let mut s2 = state_with_seat(3);
-    step(&mut s2, Event::RequestWrite { text: "lost".into(), serial: Some((3, 7)) });
+    write(&mut s2, "lost".into(), Some((3, 7)));
     let dl = step(&mut s2, Event::DisplayLost);
     assert_eq!(s2.availability(), Availability::Dead);
     assert!(!s2.needs_wake_on_read());
@@ -355,6 +422,87 @@ fn writer_cap_unknown_mime_and_lifecycle_teardown() {
     assert!(dl.contains(&Effect::DestroySource { source_id: 1 }));
     assert_eq!(super::OFFERED_MIMES, ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"]);
     assert_eq!(super::PRIMARY_READ_TIMEOUT, std::time::Duration::from_millis(2_000));
+}
+
+#[test]
+fn a_peer_offering_endless_text_mimes_stays_at_the_cap_and_keeps_priority_zero() {
+    use super::MAX_OFFER_MIMES;
+
+    // The MIME list an offer kept, which select_best_mime reads.
+    fn mimes(s: &State, seat: super::SeatId) -> Vec<String> {
+        s.seats.get(&seat).and_then(|info| info.selection.as_ref()).map(|offer| offer.mimes.clone()).unwrap_or_default()
+    }
+
+    // 500 distinct RFC 2045 text MIMEs, every one priority 0 and spelled differently.
+    let mut s = state_with_seat(1);
+    step(&mut s, Event::DataOffer { seat: 1, offer_id: 70 });
+    step(&mut s, Event::Selection { seat: 1, offer_id: Some(70) });
+    let busy = |i: usize| format!("text/plain;;;padding-{i};charset=utf-8");
+    for i in 0..500 {
+        step(&mut s, Event::OfferMime { offer_id: 70, mime_type: busy(i) });
+    }
+    let kept = mimes(&s, 1);
+    assert!(kept.len() <= MAX_OFFER_MIMES, "500 offers must not grow the list past the cap: {}", kept.len());
+    assert_eq!(kept.len(), MAX_OFFER_MIMES, "the first offers fill it");
+    assert_eq!(
+        select_best_mime(&kept).map(|(mime, encoding)| (mime_priority(mime), encoding)),
+        Some((Some((0, TextEncoding::Utf8)), TextEncoding::Utf8)),
+        "the best MIME an offer started with stays selectable"
+    );
+    let effects = step(&mut s, Event::RequestRead { target: "t".into(), preferred_seat: Some(1) });
+    let Effect::StartRead { mime, .. } = &effects[0] else { panic!("expected StartRead") };
+    assert_eq!(mime_priority(mime), Some((0, TextEncoding::Utf8)));
+
+    // Non-text types fill the list and never grow it; a text MIME then takes one's place.
+    let mut s = state_with_seat(1);
+    step(&mut s, Event::DataOffer { seat: 1, offer_id: 71 });
+    step(&mut s, Event::Selection { seat: 1, offer_id: Some(71) });
+    for i in 0..(MAX_OFFER_MIMES + 40) {
+        step(&mut s, Event::OfferMime { offer_id: 71, mime_type: format!("application/x-filler-{i}") });
+    }
+    assert_eq!(mimes(&s, 1).len(), MAX_OFFER_MIMES);
+    assert_eq!(select_best_mime(&mimes(&s, 1)), None, "non-text types are no text MIME");
+    step(&mut s, Event::OfferMime { offer_id: 71, mime_type: "UTF8_STRING".into() });
+    let kept = mimes(&s, 1);
+    assert_eq!(kept.len(), MAX_OFFER_MIMES, "a text MIME replaces a non-text entry, not the cap");
+    assert_eq!(select_best_mime(&kept), Some(("UTF8_STRING", TextEncoding::Utf8)));
+
+    // Case is the only spelling variation an RFC 2045 match allows, so 64 distinct spellings of
+    // the worst text MIME fill the list; a better MIME still replaces the worst one, and a
+    // same-or-worse type never displaces a better one.
+    let variant = |bits: usize| {
+        "STRING"
+            .char_indices()
+            .map(|(pos, ch)| if (bits >> pos) & 1 == 1 { ch } else { ch.to_ascii_lowercase() })
+            .collect::<String>()
+    };
+    let mut s = state_with_seat(1);
+    step(&mut s, Event::DataOffer { seat: 1, offer_id: 72 });
+    step(&mut s, Event::Selection { seat: 1, offer_id: Some(72) });
+    for bits in 0..MAX_OFFER_MIMES {
+        step(&mut s, Event::OfferMime { offer_id: 72, mime_type: variant(bits) });
+    }
+    assert_eq!(mimes(&s, 1).len(), MAX_OFFER_MIMES);
+    step(&mut s, Event::OfferMime { offer_id: 72, mime_type: "text/plain".into() });
+    let kept = mimes(&s, 1);
+    assert_eq!(kept.len(), MAX_OFFER_MIMES);
+    assert_eq!(select_best_mime(&kept), Some(("text/plain", TextEncoding::Utf8)), "the better MIME replaces the worst kept one");
+
+    // A priority-2 type already kept is not displaced by a priority-4 spelling it hasn't seen.
+    let mut s = state_with_seat(1);
+    step(&mut s, Event::DataOffer { seat: 1, offer_id: 73 });
+    step(&mut s, Event::Selection { seat: 1, offer_id: Some(73) });
+    step(&mut s, Event::OfferMime { offer_id: 73, mime_type: "text/plain".into() });
+    for bits in 0..(MAX_OFFER_MIMES - 1) {
+        step(&mut s, Event::OfferMime { offer_id: 73, mime_type: variant(bits) });
+    }
+    assert_eq!(mimes(&s, 1).len(), MAX_OFFER_MIMES);
+    // TEXT (priority 3) is worse than the text/plain already kept (2), so it takes a STRING's
+    // place instead of the better entry's.
+    step(&mut s, Event::OfferMime { offer_id: 73, mime_type: "TEXT".into() });
+    let kept = mimes(&s, 1);
+    assert_eq!(kept.len(), MAX_OFFER_MIMES);
+    assert_eq!(select_best_mime(&kept), Some(("text/plain", TextEncoding::Utf8)));
 }
 
 #[cfg(unix)]
@@ -413,7 +561,7 @@ mod unix_pipe_integration_tests {
         let (read_fd, _held_write_fd) = make_pipe().expect("make_pipe");
         let r_cancel = Arc::new(CancelToken::new().expect("CancelToken"));
         let rc = Arc::clone(&r_cancel);
-        let t0 = std::time::Instant::now();
+        let t0 = crate::time::now();
         let canceller = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(25));
             rc.cancel();

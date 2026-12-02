@@ -115,7 +115,7 @@ pub(super) struct Blurred {
 
 /// Blurs the window's pixels under `rec`: `window(x, y)` reads pixel `(x, y)` as the target
 /// holds it, R, G, B, A in 0..=1.
-pub(super) fn blur(rec: &Record, viewport: (u32, u32), half: super::HalfRounding, exec: &dyn Exec, window: impl Fn(u32, u32) -> [f32; 4] + Sync) -> Blurred {
+pub(super) fn blur(rec: &Record, viewport: (u32, u32), exec: &dyn Exec, window: impl Fn(u32, u32) -> [f32; 4] + Sync) -> Blurred {
     let [pw, ph] = rec.size;
     let extent = [pw as f32 * 2.0, ph as f32 * 2.0];
     let v = [viewport.0 as f32, viewport.1 as f32];
@@ -159,7 +159,7 @@ pub(super) fn blur(rec: &Record, viewport: (u32, u32), half: super::HalfRounding
             rows(exec, &mut out, sy0, sy1, &|ty, row| {
                 let ay = &ys[(ty - sy0) as usize];
                 for (tx, ax) in (sx0..sx1).zip(&xs) {
-                    row[tx as usize] = down13(|o| tap(&ax[(o[0] + 2.0) as usize], &ay[(o[1] + 2.0) as usize], &window)).map(|v| f16(v, half));
+                    row[tx as usize] = down13(|o| tap(&ax[(o[0] + 2.0) as usize], &ay[(o[1] + 2.0) as usize], window)).map(f16);
                 }
             });
         } else {
@@ -178,7 +178,7 @@ pub(super) fn blur(rec: &Record, viewport: (u32, u32), half: super::HalfRounding
             rows(exec, &mut out, sy0, sy1, &|ty, row| {
                 let ay = &ys[(ty - sy0) as usize];
                 for (tx, ax) in (sx0..sx1).zip(&xs) {
-                    row[tx as usize] = down13(|o| tap(&ax[(o[0] + 2.0) as usize], &ay[(o[1] + 2.0) as usize], &texel)).map(|v| f16(v, half));
+                    row[tx as usize] = down13(|o| tap(&ax[(o[0] + 2.0) as usize], &ay[(o[1] + 2.0) as usize], texel)).map(f16);
                 }
             });
         }
@@ -209,7 +209,7 @@ pub(super) fn blur(rec: &Record, viewport: (u32, u32), half: super::HalfRounding
             let ay = &ys[(ty - sy0) as usize];
             for (tx, ax) in (sx0..sx1).zip(&xs) {
                 // `s(dx, dy)`: the coarse level at offset (dx, dy) texels, each −1, 0 or 1.
-                let s = |dx: usize, dy: usize| tap(&ax.0[dx], &ay.0[dy], &coarse_texel);
+                let s = |dx: usize, dy: usize| tap(&ax.0[dx], &ay.0[dy], coarse_texel);
                 let add = |a: [f32; 4], b: [f32; 4]| -> [f32; 4] { std::array::from_fn(|c| a[c] + b[c]) };
                 let scale = |a: [f32; 4], k: f32| a.map(|v| v * k);
                 // `fs_up`'s sums, in its order.
@@ -217,8 +217,8 @@ pub(super) fn blur(rec: &Record, viewport: (u32, u32), half: super::HalfRounding
                 c = add(c, scale(add(add(add(s(2, 1), s(0, 1)), s(1, 2)), s(1, 0)), shader_consts::BACKDROP_UP_AXIAL_WEIGHT));
                 c = add(c, add(add(add(s(2, 2), s(0, 0)), s(2, 0)), s(0, 2)));
                 let c = c.map(|v| v / shader_consts::BACKDROP_UP_DIVISOR);
-                let f = tap(&ax.1, &ay.1, &fine_texel);
-                row[tx as usize] = std::array::from_fn(|ch| f16(f[ch] * (1.0 - weight) + c[ch] * weight, half));
+                let f = tap(&ax.1, &ay.1, fine_texel);
+                row[tx as usize] = std::array::from_fn(|ch| f16(f[ch] * (1.0 - weight) + c[ch] * weight));
             }
         });
         coarse = Some(out);

@@ -216,7 +216,7 @@ fn copy_image_writes_a_decoded_image_as_png_and_a_failed_one_leaves_the_clipboar
 /// On Windows and Linux, a corrupt PNG in `ClipboardContent` must return an error without
 /// falling through to `set_text("")` and wiping the clipboard, and `Tx::copy_image` must reuse
 /// its pre-encoded RGBA buffer without decoding the freshly encoded PNG back to pixels.
-#[cfg(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
+#[cfg(any(target_os = "windows", x11))]
 #[test]
 fn write_one_form_never_clobbers_clipboard_with_empty_text_on_bad_png_and_borrows_preencoded_rgba() {
     // Valid 24-byte PNG signature + IHDR header (2x1), but no IDAT: `from_png` accepts header, decode fails.
@@ -473,7 +473,18 @@ fn memory_clipboard_revision_tracks_writes_clears_and_failures() {
 fn system_clipboard_revision_matches_platform_support() {
     let first = revision();
     let second = revision();
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        // Without a window server session (ssh to a Mac no one is logged in to) there is no
+        // pasteboard, and so no counter.
+        if native::general_pasteboard().is_some() {
+            assert!(first.is_some() && second.is_some());
+        } else {
+            assert_eq!((first, second), (None, None));
+        }
+        assert!(!native::worker_started(), "reading the change counter must not start the clipboard worker");
+    }
+    #[cfg(target_os = "windows")]
     {
         assert!(first.is_some() && second.is_some());
         assert!(!native::worker_started(), "reading the change counter must not start the clipboard worker");

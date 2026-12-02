@@ -1,9 +1,9 @@
 use super::*;
 use std::time::Duration;
 
-const FRAME: Duration = Duration::from_micros(16_667);
+pub(super) const FRAME: Duration = Duration::from_micros(16_667);
 
-fn width_overlay(name: &'static str) -> Overlay<f32> {
+pub(super) fn width_overlay(name: &'static str) -> Overlay<f32> {
     fn view(width: &f32, _: &mut Cx<f32>) -> El {
         crate::el().child(crate::el().key("box").size(*width, 8.0))
     }
@@ -15,7 +15,7 @@ fn width_overlay(name: &'static str) -> Overlay<f32> {
 
 /// One `draw_frame` without a surface, paced by a display link: the frame step, then the
 /// idle bookkeeping after present.
-fn present<T: 'static>(overlay: &mut Overlay<T>, at: Instant) {
+pub(super) fn present<T: 'static>(overlay: &mut Overlay<T>, at: Instant) {
     present_paced(overlay, at, true);
 }
 
@@ -494,7 +494,7 @@ fn overlay_hidden_poll_can_show_and_animate_from_the_cached_pose() {
             // An app's original kick: a no-op update invalidates the prepared frame
             // before the hidden poll commits B and requests show.
             handle.update(|_, _| {});
-            let updates = std::mem::take(&mut *handle.shared.updates.lock().unwrap());
+            let updates = handle.shared.updates.lock().unwrap().take();
             overlay.apply_wake(false, updates);
             assert!(overlay.dirty);
         } else {
@@ -771,6 +771,7 @@ fn missed_frame_in_turn_prevents_second_step_in_same_turn() {
         idle: false,
         retry: None,
         missed_this_turn: overlay.core.turn_frame.missed(),
+        held: false,
     }, || now);
     assert_eq!(decided, Turn::BackedOff);
 
@@ -784,6 +785,7 @@ fn missed_frame_in_turn_prevents_second_step_in_same_turn() {
         idle: false,
         retry: None,
         missed_this_turn: overlay.core.turn_frame.missed(),
+        held: false,
     }, || now);
     assert_eq!(next, Turn::Draw);
 }
@@ -875,8 +877,8 @@ fn clipboard_receive_marks_shown_overlay_dirty_without_advancing_and_advances_fr
         State::default(),
         &app_spec,
     );
-    let Overlay { mut core, rt, compositor, setup, on_availability, shared, after_hidden_slot } = overlay;
-    let mut app = app::TypedOverlayApp { rt, compositor, setup, on_availability, shared, after_hidden_slot };
+    let Overlay { mut core, rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot } = overlay;
+    let mut app = app::TypedOverlayApp { rt, compositor, setup, on_availability, on_outside_press, shared, after_hidden_slot };
     let clipboard = crate::clipboard::memory();
     app.rt.use_clipboard(&clipboard);
     app.rt.wall_start = None;
@@ -958,4 +960,12 @@ fn overlay_rescale_clamps_to_max_texture_dimension() {
     assert_eq!(surface::overlay_rescale_size((0.0, -5.0), 2.0, 2048), (1, 1));
 }
 
-include!("more_tests.rs");
+#[test]
+fn overlay_initial_surface_size_clamps_to_max_texture_dimension() {
+    // A new surface takes the device's limit as a rescale does: an overlay laid out past it (a
+    // huge content size on a 2x display) makes a surface the driver accepts.
+    assert_eq!(surface::overlay_surface_size((400.0, 300.0), 2.0, 2048), (800, 600));
+    assert_eq!(surface::overlay_surface_size((2000.0, 3000.0), 2.0, 2048), (2048, 2048));
+    assert_eq!(surface::overlay_surface_size((0.0, 0.0), 2.0, 2048), (1, 1));
+    assert_eq!(surface::overlay_surface_size((300.5, 10.25), 1.0, 0), (1, 1), "a zero limit still yields 1x1");
+}

@@ -89,9 +89,9 @@ impl HookTracker {
 }
 
 fn resolve_pointer(tracker: &Mutex<HookTracker>, read_cursor: impl FnOnce() -> Option<(i32, i32)>, now: Instant) -> Option<(i32, i32)> {
-    let snap_gen = tracker.lock().unwrap().generation();
+    let snap_gen = crate::sync::lock_unpoisoned(tracker).generation();
     let cursor = read_cursor();
-    tracker.lock().unwrap().finish_resolve(snap_gen, cursor, now)
+    crate::sync::lock_unpoisoned(tracker).finish_resolve(snap_gen, cursor, now)
 }
 
 type Observers = Arc<Mutex<Vec<Arc<Observer>>>>;
@@ -108,16 +108,24 @@ thread_local! { static HOOK_CONTEXT: std::cell::RefCell<Option<(Observers, Track
 
 unsafe extern "system" fn hook(code: i32, kind: WPARAM, data: LPARAM) -> LRESULT {
     if code >= 0 && kind as u32 == WM_MOUSEMOVE {
-        // SAFETY: for `WH_MOUSE_LL` with `code >= 0`, Windows passes a valid `MSLLHOOKSTRUCT` pointer in `data`.
-        let point = unsafe { (*(data as *const MSLLHOOKSTRUCT)).pt };
-        let cursor_before = super::pointer_position();
-        let observers = HOOK_CONTEXT.with(|s| {
-            let borrow = s.borrow();
-            let (observers, tracker) = borrow.as_ref()?;
-            tracker.lock().unwrap().record((point.x, point.y), cursor_before, crate::time::now());
-            Some(observers.lock().unwrap().clone())
-        }).unwrap_or_default();
-        for observer in observers { observer.observe((point.x, point.y)); }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: for `WH_MOUSE_LL` with `code >= 0`, Windows passes a valid `MSLLHOOKSTRUCT` pointer in `data`.
+            let point = unsafe { (*(data as *const MSLLHOOKSTRUCT)).pt };
+            let cursor_before = super::pointer_position();
+            let observers = HOOK_CONTEXT.with(|s| {
+                let borrow = s.borrow();
+                let (observers, tracker) = borrow.as_ref()?;
+                crate::sync::lock_unpoisoned(tracker).record((point.x, point.y), cursor_before, crate::time::now());
+                Some(crate::sync::lock_unpoisoned(observers).clone())
+            }).unwrap_or_default();
+            for observer in observers {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    observer.observe((point.x, point.y));
+                }))
+                .ok();
+            }
+        }))
+        .ok();
     }
     // SAFETY: forwards the hook parameters unchanged to the next hook in the `WH_MOUSE_LL` chain.
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, kind, data) }
@@ -127,9 +135,13 @@ pub(crate) struct MouseWatch { observer: Arc<Observer>, tracker: Tracker, runnin
 impl MouseWatch {
     pub fn new(wake: Option<crate::Waker>) -> Self {
         let observer = Arc::new(Observer::new(wake));
-        let mut s = service().lock().unwrap();
-        s.observers.lock().unwrap().push(observer.clone());
+        let mut s = crate::sync::lock_unpoisoned(service());
+        crate::sync::lock_unpoisoned(&s.observers).push(observer.clone());
         if s.thread.is_none() {
+            // Each hook thread gets its own flag and tracker: one still exiting after the last
+            // watch dropped would otherwise clear the next thread's `running` and samples.
+            s.running = Arc::default();
+            s.tracker = Tracker::default();
             let (observers, tracker, running) = (s.observers.clone(), s.tracker.clone(), s.running.clone());
             let (ready, started) = std::sync::mpsc::sync_channel(1);
             // SAFETY: initializes this thread's message queue, installs a `WH_MOUSE_LL` hook with
@@ -150,7 +162,7 @@ impl MouseWatch {
                     UnhookWindowsHookEx(hook);
                 }
                 running.store(false, Ordering::Release);
-                tracker.lock().unwrap().reset();
+                crate::sync::lock_unpoisoned(&tracker).reset();
                 HOOK_CONTEXT.with(|s| s.borrow_mut().take());
             });
             s.thread = Some((started.recv().unwrap_or(0), thread));
@@ -191,9 +203,12 @@ impl MouseWatch {
 impl Drop for MouseWatch {
     fn drop(&mut self) {
         let thread = {
-            let mut s = service().lock().unwrap();
-            s.observers.lock().unwrap().retain(|o| !Arc::ptr_eq(o, &self.observer));
-            if s.observers.lock().unwrap().is_empty() { s.thread.take() } else { None }
+            let mut s = crate::sync::lock_unpoisoned(service());
+            let mut observers = crate::sync::lock_unpoisoned(&s.observers);
+            observers.retain(|o| !Arc::ptr_eq(o, &self.observer));
+            let empty = observers.is_empty();
+            drop(observers);
+            if empty { s.thread.take() } else { None }
         };
         if let Some((id, thread)) = thread {
             // SAFETY: `id` is the non-zero Win32 thread ID of the still-unjoined hook thread whose message queue was created before `id` was sent.

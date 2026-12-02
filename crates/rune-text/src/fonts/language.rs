@@ -31,13 +31,13 @@ pub fn set_language(tag: Option<&str>) {
 }
 
 /// The interface language's tag (`set_language`), if one is set.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos", target_os = "ios")), allow(dead_code))]
 pub(super) fn chosen_tag() -> Option<String> {
     CHOSEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|l| l.to_string())
 }
 
 /// Changes with every new interface language.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos", target_os = "ios")), allow(dead_code))]
 pub(super) fn epoch() -> u64 {
     EPOCH.load(Ordering::Relaxed)
 }
@@ -183,6 +183,7 @@ pub(super) fn register(collection: &mut Collection, fallbacks: &[FamilyId]) {
     };
     // `zh-CN` is Han's default key, the one text with no language uses.
     add(b"Hani", None, &SIMPLIFIED);
+    add(b"Hani", Some("zh-SG"), &SIMPLIFIED);
     add(b"Hani", Some("ja"), &JAPANESE);
     add(b"Hani", Some("ko"), &KOREAN);
     add(b"Hani", Some("zh-TW"), &TRADITIONAL);

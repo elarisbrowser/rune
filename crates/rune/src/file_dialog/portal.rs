@@ -14,10 +14,12 @@ const INTERFACE: &str = "org.freedesktop.portal.FileChooser";
 /// has no timeout.
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The focused X11 window, the dialog's parent. 0 is none, and Wayland windows stay 0.
+/// The focused X11 window, the dialog's parent. 0 is none; a Wayland window's parent is its
+/// xdg-foreign export (`platform/wayland/foreign`).
 static PARENT: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn window_focus(window: &winit::window::Window, focused: bool) {
+    crate::platform::wayland::foreign::wire::window_focus(window, focused);
     let Ok(handle) = window.window_handle() else { return };
     let id = match handle.as_raw() {
         RawWindowHandle::Xlib(w) => u32::try_from(w.window).unwrap_or(0),
@@ -27,6 +29,11 @@ pub(crate) fn window_focus(window: &winit::window::Window, focused: bool) {
     if id == 0 { return; }
     if focused { PARENT.store(id, Ordering::Relaxed); }
     else { PARENT.compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed).ok(); }
+}
+
+/// The window is hiding or closing: a Wayland window's export goes with it.
+pub(crate) fn window_hidden(window: &winit::window::Window) {
+    crate::platform::wayland::foreign::wire::window_hidden(window);
 }
 
 fn unavailable() -> FileDialogError { FileDialogError("no XDG desktop portal FileChooser is available".into()) }
@@ -66,7 +73,8 @@ pub(super) async fn show_files(options: FileDialogOptions) -> FileDialogFilesRes
 
 pub(super) async fn show_outcome(kind: FileDialogKind, multiple: bool, options: FileDialogOptions) -> DialogOutcome {
     let (reply, result) = async_channel::bounded(1);
-    let parent = parent_window(PARENT.load(Ordering::Relaxed));
+    let wayland = crate::platform::wayland::foreign::wire::parent();
+    let parent = parent_window(PARENT.load(Ordering::Relaxed), wayland.as_deref());
     portal::spawn(move || run(kind, multiple, options, parent, reply)).map_err(FileDialogError)?;
     result.recv().await.unwrap_or_else(|_| Err(FileDialogError("file dialog worker stopped".into())))
 }
@@ -150,7 +158,7 @@ mod tests {
     #[test]
     fn options_carry_token_filters_folder_multiple_and_save_name() {
         let options = FileDialogOptions { title: "Import".into(), directory: Some("/home/a/Downloads".into()),
-            file_name: Some("export.csv".into()), filters: vec![] }.filter("Exports", &["csv"]);
+            file_name: Some("export.csv".into()), ..Default::default() }.filter("Exports", &["csv"]);
         let open = request_options(FileDialogKind::Open, false, &options, "t1");
         assert_eq!(open.get("handle_token"), Some(&Value::from("t1")));
         assert_eq!(open.get("filters"), Some(&Value::from(vec![("Exports".to_string(), vec![(0u32, "*.csv".to_string())])])));

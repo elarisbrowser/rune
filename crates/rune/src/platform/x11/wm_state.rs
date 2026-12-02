@@ -112,9 +112,9 @@ pub(crate) fn decode_frame_extents(
     }
     match extents {
         Some([left, right, top, bottom]) => {
-            if (*left | *right | *top | *bottom) != 0 {
-                DecorationMode::Server
-            } else if requested_decorations && has_wm_frame && previous_mode == DecorationMode::Server {
+            if (*left | *right | *top | *bottom) != 0
+                || (requested_decorations && has_wm_frame && previous_mode == DecorationMode::Server)
+            {
                 DecorationMode::Server
             } else {
                 DecorationMode::Client
@@ -321,28 +321,13 @@ pub(crate) fn decode_wm_state(raw: RawX11WmState<'_>) -> WindowManagerState {
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(x11)]
 mod native {
     use super::{ActionAtoms, PixelRect, RawX11WmState, decode_wm_state, resolve_work_area};
+    use crate::platform::x11::window_ids;
     use crate::window::wm_state::{DecorationMode, WindowManagerState};
     use x11rb::errors::ReplyError;
     use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, GetPropertyReply};
-
-    /// The X11 window ID and screen behind `window`, or `None` off X11 (e.g. Wayland).
-    fn handle(window: &winit::window::Window) -> Option<(u32, Option<usize>)> {
-        use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
-        let xwindow = match window.window_handle().ok()?.as_raw() {
-            RawWindowHandle::Xlib(w) => u32::try_from(w.window).ok()?,
-            RawWindowHandle::Xcb(w) => w.window.get(),
-            _ => return None,
-        };
-        let screen = match window.display_handle().ok().map(|h| h.as_raw()) {
-            Some(RawDisplayHandle::Xlib(d)) => usize::try_from(d.screen).ok(),
-            Some(RawDisplayHandle::Xcb(d)) => usize::try_from(d.screen).ok(),
-            _ => None,
-        };
-        Some((xwindow, screen))
-    }
 
     fn property_u32s(reply: &GetPropertyReply, expected_type: AtomEnum, reject_truncated: bool) -> Option<Vec<u32>> {
         if reply.type_ != u32::from(expected_type) || reply.format != 32 {
@@ -505,7 +490,7 @@ mod native {
     /// Reads X11 window-manager state for `window` on the shared X11 connection.
     /// Returns `WindowManagerState::default()` off X11 or when the X server cannot be queried.
     pub(crate) fn read(window: &winit::window::Window, previous_decoration_mode: DecorationMode) -> WindowManagerState {
-        let Some((xwindow, screen)) = handle(window) else {
+        let Some((xwindow, screen)) = window_ids(window) else {
             return WindowManagerState::default();
         };
         let requested_decorations = window.is_decorated();
@@ -531,10 +516,50 @@ mod native {
         })
         .unwrap_or_default()
     }
+
+    /// Queries root `_NET_WORKAREA` and `_NET_CURRENT_DESKTOP` on the shared X11 connection and
+    /// intersects with `(position, size)` so multi-monitor setups return that display's usable area.
+    pub(crate) fn work_area(
+        position: (i32, i32),
+        size: (u32, u32),
+    ) -> Option<((i32, i32), (u32, u32))> {
+        let monitor = PixelRect::new(position.0, position.1, size.0, size.1);
+        super::super::query::with_connection(|q| {
+            let res = (|| -> Result<Option<PixelRect>, ReplyError> {
+                let c_workarea = q.connection.intern_atom(true, b"_NET_WORKAREA")?;
+                let c_desktop = q.connection.intern_atom(true, b"_NET_CURRENT_DESKTOP")?;
+                let a_workarea = c_workarea.reply()?.atom;
+                let a_desktop = c_desktop.reply()?.atom;
+                if a_workarea == 0 {
+                    return Ok(None);
+                }
+                let p_workarea = q.connection.get_property(
+                    false,
+                    q.root,
+                    a_workarea,
+                    AtomEnum::CARDINAL,
+                    0,
+                    256,
+                )?;
+                let p_desktop = (a_desktop != 0)
+                    .then(|| q.connection.get_property(false, q.root, a_desktop, AtomEnum::CARDINAL, 0, 4))
+                    .transpose()?;
+                let net_workarea = property_u32s(&p_workarea.reply()?, AtomEnum::CARDINAL, false);
+                let current_desktop = match p_desktop {
+                    Some(c) => property_u32s(&c.reply()?, AtomEnum::CARDINAL, true)
+                        .and_then(|v| (v.len() == 1).then_some(v[0])),
+                    None => None,
+                };
+                Ok(resolve_work_area(net_workarea.as_deref(), current_desktop, Some(monitor)))
+            })();
+            super::super::query::classify_reply(res)
+        })
+        .map(|r| ((r.x, r.y), (r.width, r.height)))
+    }
 }
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-pub(crate) use native::read;
+#[cfg(x11)]
+pub(crate) use native::{read, work_area};
 
 #[cfg(test)]
 #[path = "wm_state_tests.rs"]

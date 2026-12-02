@@ -24,9 +24,10 @@
 ///
 /// - **Launch and non-drag cost**: zero. When disabled (the default today) or before the first
 ///   drag, no D3D11 device, shared texture, or second swap chain is created.
-/// - **Drag and post-drag memory**: the capacited 2-slot shared texture ring and copy-model swap
-///   chain are freed immediately when the drag ends; the lazily created D3D11 device (~15–40 MiB)
-///   stays cached on that window for subsequent drags until device loss or window destruction.
+/// - **Drag and post-drag memory**: the lazily created D3D11 device, shared fences, capacited
+///   2-slot shared texture ring, and copy-model swap chain live only for the active drag and are
+///   trimmed and released as soon as the drag finishes and steady-state DirectComposition
+///   presentation resumes, so idle windows retain zero drag GPU memory.
 /// - **Hybrid GPU laptops**: per Microsoft Learn (*For best performance, use DXGI flip model*),
 ///   bitblt (`DXGI_SWAP_EFFECT_DISCARD`) presents can incur an extra cross-adapter copy on hybrid
 ///   laptops.
@@ -134,8 +135,8 @@ impl<S: 'static> crate::App<S> {
     /// windows in a later release once more GPU and OS configurations have been verified.
     /// [`ResizeSync::On`] opts eligible opaque hardware D3D12 windows into the drag-only
     /// copy-model path between `WM_ENTERSIZEMOVE` and `WM_EXITSIZEMOVE` (with an accepted ~5%
-    /// occasional late step on very fast high-refresh drags, ~15–40 MiB lazily cached D3D11
-    /// device after the first drag, and extra cross-adapter copy work on hybrid GPU laptops per
+    /// occasional late step on very fast high-refresh drags, a transient D3D11 device released
+    /// when the drag ends, and extra cross-adapter copy work on hybrid GPU laptops per
     /// Microsoft Learn *For best performance, use DXGI flip model*). [`ResizeSync::Off`] stays
     /// on normal DirectComposition flip-model presentation.
     ///
@@ -154,6 +155,73 @@ impl<S: 'static> crate::App<S> {
     pub fn resize_sync(mut self, mode: ResizeSync) -> Self {
         self.resize_sync = mode;
         self
+    }
+}
+
+/// Outcome of a single `WaitForSingleObject` call on a D3D11 fence's auto-reset Win32 event.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FenceWaitOutcome {
+    Signaled,
+    TimedOut,
+    Failed(u32),
+}
+
+/// Waits on an auto-reset Win32 event until `completed()` reaches `target`, clearing any stale
+/// signal via `reset_event()` before calling `arm_event(target)` and looping on `completed()`
+/// after every wakeup so a late completion from an earlier timed-out wait can never prematurely
+/// satisfy a later drag's wait.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn wait_for_fence_value(
+    target: u64,
+    timeout_ms: u32,
+    mut completed: impl FnMut() -> u64,
+    mut reset_event: impl FnMut(),
+    mut arm_event: impl FnMut(u64) -> Result<(), String>,
+    mut wait_event: impl FnMut(u32) -> FenceWaitOutcome,
+    mut elapsed_ms: impl FnMut() -> u32,
+) -> Result<(), String> {
+    const WAIT_TIMEOUT_CODE: u32 = 0x102;
+    if target == 0 {
+        return Ok(());
+    }
+    let check = |value: u64| -> Option<Result<(), String>> {
+        if value == u64::MAX {
+            Some(Err("D3D11 release fence reported device removal".into()))
+        } else if value >= target {
+            Some(Ok(()))
+        } else {
+            None
+        }
+    };
+    if let Some(done) = check(completed()) {
+        return done;
+    }
+    reset_event();
+    arm_event(target)?;
+    loop {
+        if let Some(done) = check(completed()) {
+            return done;
+        }
+        let remaining = timeout_ms.saturating_sub(elapsed_ms());
+        if remaining == 0 {
+            return Err(format!("D3D11 present fence wait timed out or failed ({WAIT_TIMEOUT_CODE:#x})"));
+        }
+        match wait_event(remaining) {
+            FenceWaitOutcome::Signaled => {
+                // Re-check `completed()` at the top of the loop: a stale auto-reset signal from
+                // an earlier timed-out `SetEventOnCompletion` must not wake this wait early.
+            }
+            FenceWaitOutcome::TimedOut => {
+                if let Some(done) = check(completed()) {
+                    return done;
+                }
+                return Err(format!("D3D11 present fence wait timed out or failed ({WAIT_TIMEOUT_CODE:#x})"));
+            }
+            FenceWaitOutcome::Failed(code) => {
+                return Err(format!("D3D11 present fence wait timed out or failed ({code:#x})"));
+            }
+        }
     }
 }
 

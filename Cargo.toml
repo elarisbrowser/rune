@@ -32,6 +32,7 @@ members = [
     "examples/android-hello",
     "examples/hello",
     "examples/hello-floor",
+    "examples/ios-hello",
     "examples/launch-floor",
     "examples/web-hello",
     "examples/web-showcase",
@@ -52,6 +53,7 @@ members = [
     "examples/video-player",
     "examples/video-tiles",
     "examples/cursed-settings",
+    "examples/gpu-compute",
     "examples/drag-out",
     "examples/sketch",
     "examples/drop-files",
@@ -96,7 +98,7 @@ default-members = [
     "crates/rune-taffy",
     "themes/opencode",
 ]
-exclude = ["tools/rune-dev-guard", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/accesskit_atspi_common", "vendor/accesskit_macos", "vendor/accesskit_windows", "vendor/naga", "vendor/parley_engine", "vendor/sctk-adwaita", "vendor/tiny-skia-path", "vendor/wgpu-hal", "vendor/winit"]
+exclude = ["tools/rune-dev-guard", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack", "vendor/accesskit_atspi_common", "vendor/accesskit_macos", "vendor/accesskit_unix", "vendor/accesskit_windows", "vendor/naga", "vendor/parley_engine", "vendor/sctk-adwaita", "vendor/tiny-skia-path", "vendor/wgpu-hal", "vendor/winit"]
 
 # wgpu-hal as published plus `vendor/wgpu-hal.patch`: `dx12::Instance::expose_adapter` (a `wgpu::Adapter` for the
 # one adapter Rune picks through DXGI, with no device made on the others, `crates/rune-gpu/src/pick.rs`), FXC loaded on
@@ -109,7 +111,7 @@ exclude = ["tools/rune-dev-guard", "tools/ratex-math-wasm", "tools/ratex-math-wa
 # adapters (`DXGI_ADAPTER_FLAG_SOFTWARE`, WARP) so releasing a removed WARP device or unconfiguring
 # its surface waits until queued command lists finish executing instead of freeing resources under
 # its worker threads (`DrainTracker`; hardware adapters pay zero marker cost, while skipping
-# `ExecuteCommandLists` and `allocator.Reset()` once removed on every adapter), Linux `vulkan::Instance::with_direct_drivers` (`VK_LUNARG_direct_driver_loading` exclusive mode), and GLES lazy shader compile-status checks (querying `COMPILE_STATUS`/logs only on link failure) plus opt-in `KHR_parallel_shader_compile` deferred program linking (`gles::Device::{supports_parallel_shader_compile,set_defer_program_links,pending_deferred_links,poll_deferred_links}`). Re-made by
+# `ExecuteCommandLists` and `allocator.Reset()` once removed on every adapter), Linux `vulkan::Instance::with_direct_drivers` (`VK_LUNARG_direct_driver_loading` exclusive mode), optional Vulkan 1.1+ `VK_EXT_queue_family_foreign` device extension for dmabuf ownership transfers, Vulkan command pool trimming in `CommandEncoder::reset_all` (freeing unused and discarded command buffers, calling `vkTrimCommandPool` via `VK_KHR_maintenance1` or core Vulkan 1.1, and allocating one command buffer at a time, gfx-rs/wgpu#10880), and GLES lazy shader compile-status checks (querying `COMPILE_STATUS`/logs only on link failure) plus opt-in `KHR_parallel_shader_compile` deferred program linking (`gles::Device::{supports_parallel_shader_compile,set_defer_program_links,pending_deferred_links,poll_deferred_links}`). Re-made by
 # `scripts/vendor-wgpu-hal.sh <version>` when wgpu is bumped. An app that builds Rune patches it too:
 # a dependency's `[patch]` doesn't apply to the workspace that depends on it.
 [patch.crates-io]
@@ -155,20 +157,31 @@ parley_engine = { path = "vendor/parley_engine" }
 # accesskit_windows as published plus `vendor/accesskit_windows.patch`: headings and landmarks reach
 # UI Automation (HeadingLevel, LandmarkType, LocalizedLandmarkType), which Narrator's and NVDA's
 # heading and landmark navigation read; a field past Rune's 64 KiB text-run limit keeps its text
-# pattern, its lines answered from its value when a reader asks (`src/long_text.rs`); and item roles
+# pattern, its lines answered from its value when a reader asks (`src/long_text.rs`); item roles
 # read their own `size_of_set` before falling back to `size_of_set_from_container`, so levelled
 # items in a flat tree report their own level's set size without leaking container sizes onto
-# containers. Re-made by `scripts/vendor-accesskit-windows.sh <version>` when AccessKit is bumped;
-# apps that build Rune patch it too.
+# containers; `State::Placeholder` caches its `unspecified_root` COM provider in `Context`, and
+# `Adapter::drop` detaches the HWND (`UiaReturnRawElementProvider(hwnd, 0, 0, None)`) and
+# disconnects all cached UIA COM providers on window teardown; and table cells and tables have
+# UIA's GridItem and Grid patterns (a merged cell's span). Re-made by
+# `scripts/vendor-accesskit-windows.sh <version>` when AccessKit is bumped; apps that build Rune
+# patch it too.
 accesskit_windows = { path = "vendor/accesskit_windows" }
 # accesskit_atspi_common as published plus `vendor/accesskit_atspi_common.patch`: item roles read
 # their own `size_of_set` before falling back to `size_of_set_from_container`, so levelled items in
 # a flat tree report their own level's `setsize` to AT-SPI without leaking container sizes onto
 # containers; `aria_current` maps to the AT-SPI2 `current` object attribute (W3C Core-AAM 1.2);
 # and custom accessibility actions (`Action::CustomAction`) are exposed on AT-SPI's `Action`
-# interface. Re-made by `scripts/vendor-accesskit-atspi-common.sh <version>` when AccessKit is
+# interface; and a table cell with its row and column has the TableCell interface's place, span
+# and table (`accesskit_unix` serves it). Re-made by `scripts/vendor-accesskit-atspi-common.sh <version>` when AccessKit is
 # bumped; apps that build Rune patch it too.
 accesskit_atspi_common = { path = "vendor/accesskit_atspi_common" }
+# accesskit_unix as published plus `vendor/accesskit_unix.patch`: a table cell with its row and column
+# reaches AT-SPI as a TableCell (its place, span and table), which Orca reads with a merged cell; the
+# published adapter registers none. Re-made by `scripts/vendor-accesskit-unix.sh <version>` when
+# AccessKit is bumped; apps that build Rune patch it with accesskit_atspi_common (that one lists the
+# TableCell interface this one serves: without it, Linux readers are told of an interface nobody answers).
+accesskit_unix = { path = "vendor/accesskit_unix" }
 # accesskit_macos as published plus `vendor/accesskit_macos.patch`: headings reach NSAccessibility as
 # AppKit's `AXHeading` with their level as the value (the published role, `Heading`, is none VoiceOver
 # knows), so VoiceOver's rotor and VO-Command-H find them and say their level; scroll views reach
@@ -183,7 +196,9 @@ accesskit_atspi_common = { path = "vendor/accesskit_atspi_common" }
 # `accessibilityHitTest:` to visible native subviews before AccessKit, and forwarding
 # `accessibilityFocusedUIElement` to a focused descendant native `NSView`) so embedded native
 # views such as `WKWebView` remain reachable by VoiceOver; and a field past Rune's 64 KiB text-run
-# limit keeps its line, string and selection ranges, answered from its value when a reader asks. Re-made by
+# limit keeps its line, string and selection ranges, answered from its value when a reader asks;
+# and a table cell's rows and columns reach AppKit (`AXRowIndexRange`, `AXColumnIndexRange`) for
+# a merged cell. Re-made by
 # `scripts/vendor-accesskit-macos.sh <version>` when AccessKit is bumped; apps that build Rune patch it too.
 accesskit_macos = { path = "vendor/accesskit_macos" }
 
@@ -242,7 +257,6 @@ rustc-hash = "2"
 serde = "1"
 serde_json = "1"
 skrifa = "0.44"
-swash = "0.2.10"
 taffy = { version = "0.15", default-features = false }
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 unicode-segmentation = "1.13"
@@ -256,6 +270,7 @@ windows = "0.62"
 windows-core = "0.62"
 windows-sys = "0.61"
 winit = { version = "0.30.13", default-features = false }
+zeno = "0.3.3"
 zeroize = "1.8"
 
 # Full debug info for the workspace crates made a single `rune` test build use 18-23 GB of RAM;
@@ -265,6 +280,16 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Tests inherit dev (line tables, debug assertions, overflow checks) but compile optimised,
+# dependencies included: exhaustive walks and layout-heavy suites ran 10-20x slower unoptimised.
+# opt-level 2, not 1: rustc 1.99.1 on aarch64 miscompiles a safe `#[derive(PartialEq)]` comparison
+# at opt-level 1 (rune-media's `video::phases::tests` fail on identical values; 0 and 2 pass).
+[profile.test]
+opt-level = 2
+
+[profile.test.package."*"]
+opt-level = 2
 
 [profile.release]
 codegen-units = 16

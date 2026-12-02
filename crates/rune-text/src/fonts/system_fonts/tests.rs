@@ -7,32 +7,35 @@ fn bundled_font(name: &str) -> PathBuf {
 }
 
 /// A font file already loaded through `load_files` for another purpose still registers its
-/// cached `FamilyId`s as CJK fallbacks without reloading the file, while excluding primary
-/// families and deduplicating repeated calls.
+/// cached `FamilyId`s as CJK fallbacks without reloading the file, excluding only families shared
+/// by both sans and mono slots and deduplicating repeated calls.
 #[test]
 fn register_system_cjk_registers_already_loaded_files() {
     let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
+    let mut aliases = crate::fonts::aliases::FamilyAliases::default();
     let mut loaded = LoadedFiles::new();
     let mono_path = bundled_font("IBMPlexMono-Regular.ttf");
     let primary_path = bundled_font("Inter-Regular.ttf");
 
-    let primary_ids = load_files(&mut collection, &mut loaded, [primary_path.clone()]);
-    let mono_ids = load_files(&mut collection, &mut loaded, [mono_path.clone()]);
+    let primary_ids = load_files(&mut collection, &mut aliases, &mut loaded, [primary_path.clone()]);
+    let mono_ids = load_files(&mut collection, &mut aliases, &mut loaded, [mono_path.clone()]);
     assert_eq!(primary_ids.len(), 1);
     assert_eq!(mono_ids.len(), 1);
+    let primary_id = primary_ids[0];
     let mono_id = mono_ids[0];
     let faces_before = collection.family(mono_id).expect("loaded family").fonts().len();
 
     let mut all = Vec::new();
     register_system_cjk(
         &mut collection,
+        &mut aliases,
         &mut loaded,
         vec![primary_path.clone(), mono_path.clone()],
-        ("Inter", "OtherMono"),
+        ("Inter", "Inter"),
         &mut all,
     );
 
-    assert_eq!(all, vec![mono_id], "cached non-primary family should be added to CJK fallbacks");
+    assert_eq!(all, vec![mono_id], "cached non-primary family should be added to CJK fallbacks while shared sans+mono primary is excluded");
     assert_eq!(collection.family(mono_id).expect("loaded family").fonts().len(), faces_before, "already-loaded file must not be reloaded");
     for script in [b"Hani", b"Hira", b"Kana", b"Hang", b"Bopo"] {
         let registered: Vec<FamilyId> = collection.fallback_families(FallbackKey::new(Script::from_bytes(*script), None)).collect();
@@ -40,8 +43,13 @@ fn register_system_cjk_registers_already_loaded_files() {
     }
 
     // Calling again with the same already-loaded files keeps `all` deduplicated.
-    register_system_cjk(&mut collection, &mut loaded, vec![primary_path, mono_path], ("Inter", "OtherMono"), &mut all);
+    register_system_cjk(&mut collection, &mut aliases, &mut loaded, vec![primary_path.clone(), mono_path.clone()], ("Inter", "Inter"), &mut all);
     assert_eq!(all, vec![mono_id]);
+
+    // A family present in `sans` alone (not `mono`) stays eligible so mono runs can fall back to it.
+    let mut sans_only = Vec::new();
+    register_system_cjk(&mut collection, &mut aliases, &mut loaded, vec![primary_path, mono_path], ("Inter", "OtherMono"), &mut sans_only);
+    assert_eq!(sans_only, vec![primary_id, mono_id], "sans-only family must remain eligible for CJK fallbacks");
 }
 
 /// After `apply_families` switches to missing families on a host with no system fonts, both
@@ -363,11 +371,12 @@ pub(super) fn glyph_signature(ts: &mut TextSystem, text: &str, spans: &[Span], s
         for item in line.items() {
             let PositionedLayoutItem::GlyphRun(run) = item else { continue };
             let font = run.run().font();
-            let family = FontRef::from_index(font.data.as_ref(), font.index as usize)
+            let family = FontRef::from_index(font.data.as_ref(), font.index)
+                .ok()
                 .and_then(|f| {
-                    let s = f.localized_strings();
-                    s.find_by_id(swash::StringId::Family, Some("en"))
-                        .or_else(|| s.find_by_id(swash::StringId::Family, None))
+                    use skrifa::MetadataProvider;
+                    f.localized_strings(skrifa::string::StringId::FAMILY_NAME)
+                        .english_or_first()
                         .map(|n| n.to_string())
                 })
                 .unwrap_or_default();
@@ -411,6 +420,23 @@ fn covered_punctuation_skips_fallback_and_math_for_bundled_and_collection_fonts(
     assert!(col_ts.fallbacks.asked.is_empty(), "covered punctuation must not enter asked: {:?}", col_ts.fallbacks.asked);
     assert!(col_ts.math.is_none(), "covered '≥' must not load math fallback: {:?}", col_ts.math);
     assert!(col_ts.emoji.is_none(), "covered punctuation must not load emoji fallback: {:?}", col_ts.emoji);
+}
+
+/// Once the system's CJK fonts are loaded, a character they cover is drawn in them without asking
+/// the platform again; one they lack still is asked for, once.
+#[test]
+fn cjk_covered_by_a_loaded_system_font_is_not_looked_up_again() {
+    let mut ts = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
+    let id = register_test_font(&mut ts, make_test_font("Loaded CJK", &['日', '本', '語'], false));
+    let text = "日本語の中";
+    ts.fallbacks.system_cjk.push(id);
+    // The text's language (Japanese, by its kana) has had its CJK fonts loaded.
+    ts.fallbacks.cjk.push(crate::fonts::language::of_text(text, ts.language).map(|l| l.to_string()));
+    glyph_signature(&mut ts, text, &[], TextStyle::new(16.0, 400.0));
+    for ch in ['日', '本', '語'] {
+        assert!(!ts.fallbacks.asked.contains(&ch), "{ch} is in a loaded CJK font: {:?}", ts.fallbacks.asked);
+    }
+    assert!(ts.fallbacks.asked.contains(&'中'), "中 isn't: {:?}", ts.fallbacks.asked);
 }
 
 /// On macOS, an unresolved font slot loads only the system UI text family at startup (deferring
@@ -520,6 +546,7 @@ fn lazy_fallback_matches_eager_fallback_glyphs_and_fonts() {
 fn mono_span_checks_mono_font_coverage_not_sans() {
     const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
     const PLEX: &[u8] = include_bytes!("../../../../rune/assets/IBMPlexMono-Regular.ttf");
+    use skrifa::MetadataProvider;
     let inter = FontRef::from_index(INTER, 0).expect("Inter");
     let plex = FontRef::from_index(PLEX, 0).expect("IBM Plex Mono");
     // Find a non-ASCII, non-emoji, non-CJK char covered by Inter but missing in IBM Plex Mono.
@@ -531,8 +558,8 @@ fn mono_span_checks_mono_font_coverage_not_sans() {
                 && !fallback::SCRIPT_FONTS.iter().any(|s| s.covers(c))
                 && !fallback::is_emoji(c.encode_utf8(&mut [0; 4]))
                 && !fallback::is_math_alphanumeric(c)
-                && inter.charmap().map(c) != 0
-                && plex.charmap().map(c) == 0
+                && inter.charmap().map(c).is_some_and(|g| g.to_u32() != 0)
+                && plex.charmap().map(c).is_none_or(|g| g.to_u32() == 0)
         })
         .expect("Inter should cover at least one symbol IBM Plex Mono lacks");
 
@@ -557,11 +584,11 @@ fn mono_span_checks_mono_font_coverage_not_sans() {
 /// Builds a minimal valid SFNT font based on bundled IBM Plex Mono with a custom family `name`,
 /// a Format 12 `cmap` mapping `codepoints` to nonzero glyph IDs `1..=N`, and an optional `COLR`
 /// table record so colour-font detection recognises it.
-pub(super) fn make_test_font(family: &str, codepoints: &[char], is_color: bool) -> Vec<u8> {
+pub(crate) fn make_test_font(family: &str, codepoints: &[char], is_color: bool) -> Vec<u8> {
     const BASE: &[u8] = include_bytes!("../../../../rune/assets/IBMPlexMono-Regular.ttf");
     let num = u16::from_be_bytes([BASE[4], BASE[5]]) as usize;
     let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(num + 1);
-    for rec in BASE[12..12 + num * 16].chunks_exact(16) {
+    for rec in BASE[12..12 + num * 16].as_chunks::<16>().0 {
         let tag: [u8; 4] = rec[0..4].try_into().unwrap();
         let off = u32::from_be_bytes(rec[8..12].try_into().unwrap()) as usize;
         let len = u32::from_be_bytes(rec[12..16].try_into().unwrap()) as usize;
@@ -665,11 +692,11 @@ pub(super) fn make_test_font(family: &str, codepoints: &[char], is_color: bool) 
 }
 
 /// Registers synthetic font bytes into `ts.font_cx.collection`, returning its `FamilyId`.
-pub(super) fn register_test_font(ts: &mut TextSystem, bytes: Vec<u8>) -> FamilyId {
+pub(crate) fn register_test_font(ts: &mut TextSystem, bytes: Vec<u8>) -> FamilyId {
     let blob = parley::fontique::Blob::new(std::sync::Arc::new(bytes));
-    let added = ts.font_cx.collection.register_fonts(blob, None);
+    let added = super::register_blob(&mut ts.font_cx.collection, &mut ts.family_aliases, blob);
     assert_eq!(added.len(), 1, "synthetic font must register one family");
-    added[0].0
+    added[0]
 }
 
 /// Colour emoji fonts explicitly selected by name in `families` or `Family::Named` must precede

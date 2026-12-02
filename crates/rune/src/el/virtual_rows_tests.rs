@@ -106,6 +106,7 @@ fn visible<S: 'static>(rt: &Runtime<S>) -> Vec<(String, [f32; 4])> {
 
 /// Rows `r{i}` of height `s[i]`, estimated at 50 points, in a 500-point viewport that starts
 /// at the top.
+#[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
 fn fixed_view(s: &Vec<u32>, _: &mut Cx<Vec<u32>>) -> El {
     col().w_full().h_full().child(
         col().key("scroll").w_full().grow(1.0).scroll(ScrollSpec { stick_bottom: false }).child(
@@ -273,7 +274,7 @@ fn scroll_into_view_reaches_a_row_never_built() {
     assert!(shown.iter().any(|(k, _)| *k == rt.state.keys[10]), "{:?}", shown.iter().map(|(k, _)| k).collect::<Vec<_>>());
     // The update's own commit, before the reveal, builds the tail it was at.
     let now = built();
-    assert!(now.iter().all(|&i| i < 60 || i >= 4900), "only rows near it build: {now:?}");
+    assert!(now.iter().all(|&i| !(60..4900).contains(&i)), "only rows near it build: {now:?}");
 }
 
 #[test]
@@ -577,6 +578,7 @@ fn heights_persist_for_rows_scrolled_away() {
 #[test]
 fn a_focused_field_in_a_row_scrolled_out_keeps_typing() {
     use crate::{Key, KeyEvent, TextEdit, TextStyle, text_input};
+    #[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
     fn view(s: &Vec<TextEdit>, _: &mut Cx<Vec<TextEdit>>) -> El {
         col().key("viewport").size(200.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).clip_soft(0.0)
             .child(col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(s.len(), 40.0,
@@ -971,4 +973,28 @@ fn virtual_rows_time() {
         println!("{name} scroll 400 frames: p50 {:.0} µs, p90 {:.0} µs, max {:.0} µs; {} over 1 ms:", times[200], times[360], times[399], slow.len());
         for s in slow.iter().take(6) { println!("  {s}"); }
     }
+}
+
+#[test]
+fn unkeyed_virtualize_warns_without_panicking() {
+    fn view(_: &usize, _: &mut Cx<usize>) -> El {
+        let rows = col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(32.0)
+            .children([el().h(40.0), el().key("__unkeyed_0").h(20.0), el().h(30.0)]);
+        col().key("scroll").size(200.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).child(rows)
+    }
+    let mut rt = Runtime::new(0usize, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.commit.enable_key_warnings();
+    rt.frame(0.0);
+    rt.frame(0.016);
+    assert!(rt.commit.key_warnings().unwrap().iter().any(|w| w.contains("unkeyed")), "{:?}", rt.commit.key_warnings());
+}
+
+#[test]
+fn virtual_list_prefix_and_row_end_clamp_out_of_bounds() {
+    let mut v = crate::el::virtual_list::VirtualList::default();
+    v.set_estimate(20.0);
+    v.set_gap(7.0);
+    assert_eq!((v.prefix(999), v.row_end(999)), (0.0, 0.0));
+    v.set_keys(vec!["a".into(), "b".into(), "c".into()], 0, None);
+    assert_eq!((v.prefix(999), v.row_end(999)), (v.prefix(3), v.row_end(3)));
 }

@@ -82,15 +82,21 @@ mod layout_seed;
 pub use layout_seed::LayoutSeed;
 mod motion;
 mod node_index;
+mod node_lists;
 use node_index::NodeIndex;
 mod paint;
+pub(crate) use paint::SubtreeCapture;
 mod paint_probe;
+pub(crate) mod panic_recovery;
 mod pick;
 mod playground;
 mod rest;
 pub use rest::register_thread_rest_hook;
 mod scroll;
 pub(crate) mod selection;
+pub(crate) mod shared_state;
+pub(crate) use shared_state::{HostRuntime, SharedState, SharedWindowDefaults, shared_runtime_for_spec};
+pub(crate) mod subtree_capture;
 mod system_settings;
 mod text_fill;
 mod turn;
@@ -121,9 +127,11 @@ pub(crate) use input::field_menu;
 pub use input::help_look::HelpLook;
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(unused_imports))]
 pub(crate) use input::physical::Unhandled;
+#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) use input::pointer_lock::LockEffect;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use input::pointer_lock::LockPolicy;
+pub(crate) use input::pointer_lock::RawPointerInput;
 pub(crate) use input::titlebar::WindowMenu;
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) use input::titlebar::WindowMenuTrigger;
@@ -135,7 +143,7 @@ pub(crate) use input::touch::{TouchHoldCommand, TouchHoldPolicy};
 #[cfg(any(target_os = "linux", test))]
 use input::primary_selection;
 use input::{
-    app_ime, autoscroll, capture, drop as drop_dispatch, focus, focus_machine,
+    app_drag, app_ime, autoscroll, capture, drop as drop_dispatch, focus, focus_machine,
     gesture as gesture_dispatch, help, hit, hover, hover_delay, key_releases, modal_focus,
     modifier_keys, physical as physical_dispatch, popup as popup_dispatch, popup_fallback, press_repeat, press_run,
     titlebar, touch as touch_input,
@@ -152,7 +160,7 @@ use motion::props::*;
 use motion::reveal_phase::{Arrival, RevealChain, RevealEffect, RevealEvent, RevealPhase};
 use motion::tracks::{SCROLL_DECAY, mark_ancestors, scroll_offsets};
 
-pub(crate) use paint::blend::{apron_key, glyph, icon_inst, premul};
+pub(crate) use paint::blend::{apron_key, glyph, icon_inst, icon_inst_filtered, premul};
 use paint::{
     border as border_paint, content as paint_content, exit_mask, keep as paint_keep, pixel_snap,
     raster_check, shadow as shadow_paint, slots as paint_slots, state as paint_state,
@@ -164,6 +172,7 @@ use paint::shape::push_shape;
 use paint::soft_edges::{in_fade, inherit_fade};
 
 pub(crate) use scroll::offset::{ScrollAnchor, ScrollRequest};
+pub use scroll::wheel::WheelCurve;
 pub(crate) use scroll::reveal::ScrollReveal;
 #[doc(hidden)]
 pub use commit::path::{child_path, path_segment};
@@ -171,13 +180,16 @@ pub use commit::path::{child_path, path_segment};
 pub use scroll::watch::scroll_watch_state;
 #[cfg(not(target_os = "windows"))]
 pub(crate) use scroll::x::LINE_POINTS;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use scroll::trackpad::NATIVE_DEFAULT as NATIVE_TRACKPAD_MOMENTUM;
 pub(crate) use scroll::x::{SHIFT_TURNS_WHEEL, wheel_delta};
 use scroll::{
     bottom as scroll_bottom, edge as scroll_edge, mode as scroll_mode, nudge as scroll_nudge,
-    offset as scroll_offset, requests, sticky, touch as scroll_touch, watch as scroll_watch,
+    offset as scroll_offset, requests, sticky, touch as scroll_touch,
+    trackpad as scroll_trackpad, watch as scroll_watch,
     wheel as scroll_wheel, x as scroll_x,
 };
-use scroll::drawn::PixelHold;
+use scroll::drawn::{PixelHold, SnapEvent, SnapPhase};
 use scroll::mode::ScrollMode;
 
 #[cfg(test)]
@@ -197,14 +209,17 @@ pub(crate) use web::{a11y as web_a11y, export as web_export, page as web_page};
 pub(crate) use web::runtime as web_runtime;
 
 pub(crate) use anchor::anchor_position;
-use anchor::{anchor_ancestors, anchor_index, anchor_index_live, step_up};
+use anchor::{anchor_ancestors, anchor_index, anchor_index_live, anchor_index_live_in, step_up};
 pub use cx::{Cx, Env, Waker, commit_generation};
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) use cx::CxCore;
 pub(crate) use cx::caret_of;
 use cx::COMMITS;
 pub use elements::{ElementInfo, MatchedHandover, Pose, ResolvedTextStyle};
+pub use panic_recovery::{PanicPhase, PanicReport};
 pub use pick::{Pick, Picked};
 #[cfg(debug_assertions)]
-pub(crate) use layout_read::{anchor_read_key, window_read_key};
+pub(crate) use layout_read::{anchor_read_key, split_scoped_key, window_read_key};
 pub(crate) use turn::intersect;
 use turn::{Turn, compose_turn, open_turned_layer, screen_clip_of};
 pub(crate) use types::{AnimSource, Node};
@@ -216,11 +231,15 @@ pub(crate) use window_requests::HostState;
 #[cfg(test)]
 mod hidden_wake_tests;
 #[cfg(test)]
+mod observer_reports_tests;
+#[cfg(test)]
 mod poll_after_handlers_tests;
 #[cfg(test)]
 mod timer_wake_tests;
 #[cfg(test)]
 mod grid_tests;
+#[cfg(test)]
+mod grid_tracks_tests;
 #[cfg(test)]
 mod truncate_tests;
 #[cfg(test)]
@@ -236,6 +255,8 @@ mod anchor_fit_tests;
 #[cfg(test)]
 mod drop_feedback_tests;
 #[cfg(test)]
+mod drop_handles_tests;
+#[cfg(test)]
 mod drop_tests;
 #[cfg(test)]
 mod elements_tests;
@@ -243,6 +264,8 @@ mod elements_tests;
 mod data_tests;
 #[cfg(test)]
 mod any_handlers_tests;
+#[cfg(test)]
+mod key_capture_tests;
 #[cfg(test)]
 mod on_key_tests;
 #[cfg(test)]
@@ -263,6 +286,8 @@ mod anchored_grow_tests;
 mod languages_tests;
 #[cfg(test)]
 mod layout_seed_tests;
+#[cfg(test)]
+mod panic_recovery_tests;
 #[cfg(test)]
 mod pixel_snap_tests;
 #[cfg(test)]
@@ -327,8 +352,17 @@ macro_rules! runtime_core_fields {
             /// fields. Generated from the shared field list as an exhaustive struct literal so
             /// adding any field without initializing it is a compile error.
             pub(crate) fn from_core(core: RuntimeCore, state: S, view: fn(&S, &mut Cx<S>) -> El) -> Self {
+                Self::from_parts(core, state, None, None, RuntimeHooks::new(view))
+            }
+
+            pub(crate) fn from_parts(
+                core: RuntimeCore,
+                state: S,
+                poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
+                on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
+                hooks: RuntimeHooks<S>,
+            ) -> Self {
                 assert_prefix_layout::<S>();
-                let hooks = RuntimeHooks::new(view);
                 Self {
                     $(
                         $(#[cfg($($cfg)*)])*
@@ -336,10 +370,30 @@ macro_rules! runtime_core_fields {
                     )*
                     _core_end: core._core_end,
                     state,
-                    poll: None,
-                    on_key: None,
+                    poll,
+                    on_key,
                     hooks,
                 }
+            }
+
+            #[allow(clippy::type_complexity)]
+            pub(crate) fn into_parts(
+                self,
+            ) -> (
+                RuntimeCore,
+                S,
+                Option<fn(&mut S, f64, &mut Tx) -> bool>,
+                Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
+                RuntimeHooks<S>,
+            ) {
+                let core = RuntimeCore {
+                    $(
+                        $(#[cfg($($cfg)*)])*
+                        $name: self.$name,
+                    )*
+                    _core_end: self._core_end,
+                };
+                (core, self.state, self.poll, self.on_key, self.hooks)
             }
         }
 
@@ -555,7 +609,7 @@ impl<S: 'static> Runtime<S> {
             let state = &mut *std::ptr::addr_of_mut!((*ptr).state);
             let hooks = &mut *std::ptr::addr_of_mut!((*ptr).hooks);
             let core = &mut *ptr.cast::<RuntimeCore>();
-            (core, AppRefMut { state, poll, on_key, hooks })
+            (core, AppRefMut { state, poll, on_key, hooks, state_mutated: None })
         }
     }
 

@@ -74,6 +74,10 @@ pub struct Effect {
     /// ([`Transition::draw`]). Under Reduce Motion it is drawn whole.
     #[cfg_attr(feature = "serde", serde(default = "drawn_whole"))]
     pub draw: f32,
+    /// Presence range `(start, end)` over which opacity smoothly transitions between absent
+    /// (`opacity`) and present (`1.0`). Defaults to `(0.0, 1.0)` (linear with presence).
+    #[cfg_attr(feature = "serde", serde(default = "full_window"))]
+    pub opacity_window: (f32, f32),
 }
 
 #[cfg(feature = "serde")]
@@ -81,9 +85,18 @@ fn drawn_whole() -> f32 {
     1.0
 }
 
+#[cfg(feature = "serde")]
+fn full_window() -> (f32, f32) {
+    (0.0, 1.0)
+}
+
 /// The smallest scale a transition with [`Transition::allow_small_scale`] starts or ends at.
 /// Below it a glyph reads as appearing from a point, which the scale rule exists to avoid.
 pub const SMALL_SCALE_FLOOR: f32 = 0.5;
+
+/// Minimum non-degenerate width for [`Effect::opacity_window`], shared by [`Transition::fade_last`],
+/// [`Effect::kit_rules`], and the scene's opacity window sampler.
+pub(crate) const MIN_OPACITY_WINDOW: f32 = 1e-3;
 
 impl Default for Effect {
     fn default() -> Self {
@@ -102,6 +115,7 @@ impl Effect {
         reveal: None,
         small_scale: false,
         draw: 1.0,
+        opacity_window: (0.0, 1.0),
     };
 
     pub fn opacity(opacity: f32) -> Effect {
@@ -115,6 +129,7 @@ impl Effect {
     }
 
     /// Both effects at once: opacities and scales multiply, offsets add, blur takes the max.
+    /// The first non-default `opacity_window` wins (`self`'s when both set one).
     pub fn combined(self, o: Effect) -> Effect {
         Effect {
             opacity: self.opacity * o.opacity,
@@ -129,6 +144,7 @@ impl Effect {
             reveal: self.reveal.or(o.reveal),
             small_scale: self.small_scale || o.small_scale,
             draw: self.draw * o.draw,
+            opacity_window: if self.opacity_window != (0.0, 1.0) { self.opacity_window } else { o.opacity_window },
         }
     }
 
@@ -136,21 +152,30 @@ impl Effect {
         self.offset != Vec2::ZERO || self.offset_fraction != Vec2::ZERO
     }
 
-    /// Kit's rules, enforced: scale in [0.9, 1.1] (never to or from 0; down to
-    /// [`SMALL_SCALE_FLOOR`] with `small_scale`), blur sigma ≤ 4 pt, no blur on anything that
-    /// travels (sliding content stays sharp), and nothing leaves at full opacity.
     /// Whether the node looks the same absent as present: no fade, scale, offset, blur, reveal
     /// or drawing (the anchor alone moves nothing).
     pub fn shows_nothing(&self) -> bool {
-        Effect { anchor: Effect::IDENTITY.anchor, small_scale: false, ..*self } == Effect::IDENTITY
+        // A fade window changes nothing when there is no fade.
+        let opacity_window = if self.opacity == 1.0 { (0.0, 1.0) } else { self.opacity_window };
+        Effect { anchor: Effect::IDENTITY.anchor, small_scale: false, opacity_window, ..*self } == Effect::IDENTITY
     }
 
+    /// Kit's rules, enforced: scale in [0.9, 1.1] (never to or from 0; down to
+    /// [`SMALL_SCALE_FLOOR`] with `small_scale`), blur sigma ≤ 4 pt, no blur on anything that
+    /// travels (sliding content stays sharp), and nothing leaves at full opacity (removals force
+    /// `opacity = 0.0`, following `opacity_window`; use [`Transition::fade_last`] to hold a
+    /// travelling exit's fade until the end of its travel).
     pub fn kit_rules(mut self, removal: bool) -> Effect {
         let floor = if self.small_scale { SMALL_SCALE_FLOOR } else { 0.9 };
         self.scale = self.scale.clamp(floor, 1.1);
         self.blur = if self.travels() { 0.0 } else { self.blur.clamp(0.0, 4.0) };
         self.opacity = self.opacity.clamp(0.0, 1.0);
         self.draw = self.draw.clamp(0.0, 1.0);
+        let (lo, hi) = self.opacity_window;
+        let (lo, hi) = if lo.is_finite() && hi.is_finite() { (lo, hi) } else { (0.0, 1.0) };
+        let lo = lo.clamp(0.0, 1.0);
+        let hi = hi.clamp(lo, 1.0);
+        self.opacity_window = if hi - lo < MIN_OPACITY_WINDOW { (0.0, 1.0) } else { (lo, hi) };
         if removal {
             self.opacity = 0.0;
         }
@@ -206,11 +231,20 @@ impl Transition {
     pub fn scale_anchor(scale: f32, anchor: Vec2) -> Transition {
         Transition::symmetric(Effect { scale, anchor, opacity: 0.0, ..Effect::IDENTITY })
     }
-    /// `.offset(x:y:)`.
+    /// `.offset(x:y:)`: enters from `(x, y)` at full opacity and exits back to `(x, y)`.
+    ///
+    /// The exit also fades linearly to `0.0` while it travels, as every removal does (see
+    /// [`Effect::kit_rules`]). Chain [`.fade_last(0.01)`](Self::fade_last) to keep a travelling
+    /// exit opaque until it is nearly out of view.
     pub fn offset(x: f32, y: f32) -> Transition {
         Transition::symmetric(Effect { offset: Vec2::new(x, y), ..Effect::IDENTITY })
     }
     /// `.move(edge:)`: in from and out to `edge`, by the node's full size.
+    ///
+    /// The entrance travels at full opacity, while the exit also fades linearly to `0.0` as it
+    /// travels (every removal fades under [`Effect::kit_rules`]). Chain
+    /// [`.fade_last(0.01)`](Self::fade_last) to keep the exiting node fully opaque while it leaves
+    /// its footprint and fade only over the final sliver.
     pub fn move_edge(edge: Edge) -> Transition {
         Transition::symmetric(Effect { offset_fraction: edge.direction(), ..Effect::IDENTITY })
     }
@@ -219,7 +253,20 @@ impl Transition {
         let e = |d: Edge| Effect { offset_fraction: d.direction(), opacity: 0.0, ..Effect::IDENTITY };
         Transition { insertion: e(edge), removal: e(edge.opposite()), ..Transition::symmetric(Effect::IDENTITY) }
     }
+    /// Vertical/horizontal counter roll: like [`Self::push`], but the outgoing element dissolves
+    /// over the first part of its exit (`p: 1.0 → 0.30`) while the incoming element stays hidden
+    /// until `p = 0.45`, so old and new glyphs never read on top of each other.
+    pub fn roll(edge: Edge) -> Transition {
+        let insertion = Effect { offset_fraction: edge.direction(), opacity: 0.0, opacity_window: (0.45, 1.0), ..Effect::IDENTITY };
+        let removal = Effect { offset_fraction: edge.opposite().direction(), opacity: 0.0, opacity_window: (0.30, 1.0), ..Effect::IDENTITY };
+        Transition { insertion, removal, ..Transition::symmetric(Effect::IDENTITY) }
+    }
     /// `.slide`: in from the leading edge, out through the trailing edge.
+    ///
+    /// The entrance travels at full opacity, while the exit also fades linearly to `0.0` as it
+    /// travels (every removal fades under [`Effect::kit_rules`]). Chain
+    /// [`.fade_last(0.01)`](Self::fade_last) to keep the exiting node opaque until it is nearly
+    /// out of view.
     pub fn slide() -> Transition {
         let e = |d: Edge| Effect { offset_fraction: d.direction(), ..Effect::IDENTITY };
         Transition { insertion: e(Edge::Leading), removal: e(Edge::Trailing), ..Transition::symmetric(Effect::IDENTITY) }
@@ -279,4 +326,21 @@ impl Transition {
         self.pop_layout = false;
         self
     }
+    /// Hold the removal's exit fade until the final `fraction` of presence (`0.001..=1.0`).
+    ///
+    /// Sets `removal.opacity_window` to `(0.0, hi)`, clamping `fraction` to `[0.001, 1.0]`
+    /// (`NaN` falls back to `1.0`). Because [`Effect::kit_rules`] forces every removal to fade to
+    /// `0.0`, travelling presets like [`Self::move_edge`], [`Self::slide`] and [`Self::offset`]
+    /// fade linearly across their exit by default. Calling `.fade_last(0.01)` keeps opacity at
+    /// `1.0` while `presence >= 0.01` and fades smoothly to `0.0` over the final sliver as the
+    /// node leaves view. Under Reduce Motion, the exit still crossfades linearly in place.
+    pub fn fade_last(mut self, fraction: f32) -> Transition {
+        let hi = if fraction.is_nan() { 1.0 } else { fraction.clamp(MIN_OPACITY_WINDOW, 1.0) };
+        self.removal.opacity_window = (0.0, hi);
+        self
+    }
 }
+
+#[cfg(test)]
+#[path = "transition_tests.rs"]
+mod tests;

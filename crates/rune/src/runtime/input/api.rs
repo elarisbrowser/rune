@@ -6,7 +6,6 @@ use std::path::PathBuf;
 
 use super::*;
 #[cfg(test)]
-#[cfg(test)]
 use crate::file_dialog::DialogOutcome;
 use crate::file_dialog::{FileDialogError, FileDialogKind, FileDialogOptions, FileHandle};
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -128,6 +127,27 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn pointer_motion(&mut self, dx: f32, dy: f32) { self.core_mut().pointer_motion(dx, dy); }
 
+    /// The programmatic pointer mode currently applied by this runtime
+    /// ([`PointerMode`](crate::PointerMode), requested via
+    /// [`Tx::set_pointer_mode`](crate::Tx::set_pointer_mode)).
+    ///
+    /// Always [`PointerMode::FREE`](crate::PointerMode::FREE) in a headless `Runtime`, while
+    /// unfocused, or on platforms without programmatic pointer grabs.
+    #[inline(always)]
+    pub fn pointer_mode(&self) -> crate::PointerMode { self.core().pointer_mode() }
+
+    /// Drains the summed raw relative mouse motion `[dx, dy]` in logical points accumulated while
+    /// programmatic pointer mode was grabbed or hidden.
+    #[inline(always)]
+    pub fn take_raw_pointer_motion(&mut self) -> [f32; 2] { self.core_mut().take_raw_pointer_motion() }
+
+    /// Drains all raw mouse button press and release events accumulated while programmatic pointer
+    /// mode was grabbed or hidden, in arrival order.
+    #[inline(always)]
+    pub fn take_raw_pointer_buttons(&mut self) -> Vec<crate::PointerButtonEvent> {
+        self.core_mut().take_raw_pointer_buttons()
+    }
+
     #[inline(always)]
     pub(crate) fn set_pointer_lock_supported(&mut self, supported: bool) { self.core_mut().set_pointer_lock_supported(supported); }
     #[inline(always)]
@@ -144,6 +164,23 @@ impl<S: 'static> Runtime<S> {
     /// Turns mouse-wheel notch easing on or off for this runtime (default `true`).
     #[inline(always)]
     pub fn set_wheel_glide(&mut self, on: bool) { self.core_mut().set_wheel_glide(on); }
+    /// Whether phased trackpad scroll gestures synthesize elastic edge rubber-band and release
+    /// momentum coasting (enabled automatically on native Linux/BSD windows and overlays;
+    /// defaults to `false` on macOS, Windows, web, and headless runtimes).
+    #[inline(always)]
+    pub fn trackpad_momentum(&self) -> bool { self.core().trackpad_momentum() }
+    /// Turns synthesized trackpad rubber-band and release momentum on or off for this runtime.
+    #[inline(always)]
+    pub fn set_trackpad_momentum(&mut self, on: bool) { self.core_mut().set_trackpad_momentum(on); }
+    /// Easing curve used for whole mouse-wheel notches when wheel glide is enabled
+    /// (default [`WheelCurve::Chromium`], configured by
+    /// [`App::wheel_curve`](crate::App::wheel_curve) or
+    /// [`ConfiguredOverlay::wheel_curve`](crate::ConfiguredOverlay::wheel_curve)).
+    #[inline(always)]
+    pub fn wheel_curve(&self) -> crate::WheelCurve { self.core().wheel_curve() }
+    /// Sets the easing curve used for whole mouse-wheel notches on this runtime.
+    #[inline(always)]
+    pub fn set_wheel_curve(&mut self, curve: crate::WheelCurve) { self.core_mut().set_wheel_curve(curve); }
     /// Configured window points per mouse-wheel line/notch, or `None` when using the platform
     /// default (Windows `SPI_GETWHEELSCROLLLINES`, 120 pt on Linux, 40 pt on macOS and web).
     #[inline(always)]
@@ -286,6 +323,12 @@ impl<S: 'static> Runtime<S> {
     pub fn set_modifier_keys(&mut self, enabled: bool) { self.core_mut().set_modifier_keys(enabled); }
     #[inline(always)]
     pub fn modifier_keys(&self) -> bool { self.core().modifier_keys() }
+    /// Set the extended modifier and lock state reported by [`Tx::key_modifier_state`](crate::Tx::key_modifier_state).
+    #[inline(always)]
+    pub fn set_key_modifier_state(&mut self, state: crate::KeyModifierState) { self.core_mut().set_key_modifier_state(state); }
+    /// Current extended modifier and lock state reported by [`Tx::key_modifier_state`](crate::Tx::key_modifier_state).
+    #[inline(always)]
+    pub fn key_modifier_state(&self) -> crate::KeyModifierState { self.core().key_modifier_state() }
 
     /// Opt into hardware media transport keys ([`Key::Media`](crate::Key::Media)), matching
     /// [`App::media_keys`](crate::App::media_keys). Off by default so apps without it receive
@@ -412,10 +455,24 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn drag_files_leave(&mut self) { self.core_mut().drag_files_leave(); }
     #[inline(always)]
+    pub fn drag_file_handles(&mut self, at: Option<(f32, f32)>) { self.core_mut().drag_file_handles(at); }
+    #[inline(always)]
+    pub fn drag_file_handles_with(&mut self, at: Option<(f32, f32)>, mods: crate::Mods, allowed: crate::DragOperations) {
+        self.core_mut().drag_file_handles_with(at, mods, allowed);
+    }
+    #[inline(always)]
     pub fn drop_files(&mut self, paths: Vec<PathBuf>, at: Option<(f32, f32)>) { self.core_mut().drop_files(paths, at); }
     #[inline(always)]
     pub fn drop_files_with(&mut self, paths: Vec<PathBuf>, at: Option<(f32, f32)>, mods: crate::Mods, allowed: crate::DragOperations, operation: Option<crate::DragOperation>) {
         self.core_mut().drop_files_with(paths, at, mods, allowed, operation);
+    }
+    #[inline(always)]
+    pub fn drop_file_handles(&mut self, handles: Vec<crate::FileHandle>, at: Option<(f32, f32)>) {
+        self.core_mut().drop_file_handles(handles, at);
+    }
+    #[inline(always)]
+    pub fn drop_file_handles_with(&mut self, handles: Vec<crate::FileHandle>, at: Option<(f32, f32)>, mods: crate::Mods, allowed: crate::DragOperations, operation: Option<crate::DragOperation>) {
+        self.core_mut().drop_file_handles_with(handles, at, mods, allowed, operation);
     }
     #[inline(always)]
     pub fn dragging_files(&self) -> bool { self.core().dragging_files() }
@@ -425,6 +482,15 @@ impl<S: 'static> Runtime<S> {
     pub fn drop_rejected_hovered(&self) -> Option<String> { self.core().drop_rejected_hovered() }
     #[inline(always)]
     pub fn drop_feedback(&self) -> Option<&crate::DropFeedback> { self.core().drop_feedback() }
+    /// Whether an in-app typed payload drag session is currently active in this process.
+    #[inline(always)]
+    pub fn is_app_dragging(&self) -> bool { self.core().is_app_dragging() }
+    /// Snapshot of the active in-app typed payload drag session, if any.
+    #[inline(always)]
+    pub fn active_app_drag(&self) -> Option<crate::ActiveAppDragInfo> { self.core().active_app_drag() }
+    /// Key (or path when unkeyed) of the currently hovered in-app drop target in this window.
+    #[inline(always)]
+    pub fn app_drag_hovered(&self) -> Option<String> { self.core().app_drag_hovered() }
 
     #[inline(always)]
     pub(crate) fn take_drag_out(&mut self) -> Option<crate::drag_out::DragOutStart> { self.core_mut().take_drag_out() }
@@ -464,6 +530,27 @@ impl<S: 'static> Runtime<S> {
     pub fn set_chrome_insets(&mut self, insets: crate::ChromeInsets) { self.core_mut().set_chrome_insets(insets); }
     #[inline(always)]
     pub fn chrome_insets(&self) -> crate::ChromeInsets { self.core().chrome_insets() }
+    /// Sets the revealed macOS full-screen menu bar and titlebar height in window points reported
+    /// by [`Cx::full_screen_top_inset`](crate::Cx::full_screen_top_inset) and
+    /// `Cx::chrome_insets().top`. Negative and non-finite values clamp to `0.0`. A change
+    /// re-runs the view and its memos.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     el().pt(cx.full_screen_top_inset())
+    /// }
+    /// let mut rt = Runtime::new((), view, (400.0, 200.0), Env::default());
+    /// rt.set_full_screen(true);
+    /// rt.set_full_screen_top_inset(52.0);
+    /// rt.frame(0.0);
+    /// ```
+    #[inline(always)]
+    pub fn set_full_screen_top_inset(&mut self, points: f32) { self.core_mut().set_full_screen_top_inset(points); }
+    /// Returns the full-screen top inset in window points last set via
+    /// [`Self::set_full_screen_top_inset`] or [`Self::set_chrome_insets`].
+    #[inline(always)]
+    pub fn full_screen_top_inset(&self) -> f32 { self.core().full_screen_top_inset() }
     /// Sets the safe-area insets `[top, right, bottom, left]` in logical points reported by
     /// [`Cx::safe_area`](crate::Cx::safe_area) and added to [`El::on_edge_drag`](crate::El::on_edge_drag)
     /// bands (for example, forwarding `UIView.safeAreaInsets` from an embedded iOS `LayerHost`
@@ -499,6 +586,8 @@ impl<S: 'static> Runtime<S> {
     #[cfg(test)]
     #[inline(always)]
     pub(crate) fn set_caption(&mut self, caption: Option<crate::titlebar::Caption>) { self.core_mut().set_caption(caption); }
+    #[cfg(test)]
+    pub(crate) fn set_server_resize_edges(&mut self, edges: Option<crate::titlebar::linux::Sides>) { self.core_mut().set_server_resize_edges(edges); }
     #[cfg(test)]
     #[inline(always)]
     pub(crate) fn set_window_menu_trigger(&mut self, trigger: WindowMenuTrigger) { self.core_mut().set_window_menu_trigger(trigger); }
@@ -626,5 +715,11 @@ impl<S: 'static> Runtime<S> {
     pub(crate) fn copy_text(&self) -> Option<String> {
         let (core, app) = self.split();
         core.copy_text(&app)
+    }
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn copy_content(&self) -> Option<(String, Option<String>)> {
+        let (core, app) = self.split();
+        core.copy_content(&app)
     }
 }

@@ -14,12 +14,13 @@ fn make_app<S: 'static>(
 ) -> (TypedHeadlessApp<S>, crate::AppHandle<S>, crate::native_menu::MenuGuard) {
     let app = App::new(spec);
     let handle = app.handle();
-    let (on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_open_url, on_open_files) = (
+    let (on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_power, on_open_url, on_open_files) = (
         app.on_close_request,
         app.on_quit_request,
         app.on_close,
         app.on_quit,
         app.on_reopen,
+        app.on_power,
         app.on_open_url,
         app.on_open_files,
     );
@@ -30,14 +31,17 @@ fn make_app<S: 'static>(
     rt.poll = spec.poll;
     rt.set_live_waker(wake.waker());
     let typed = TypedHeadlessApp {
-        rt,
+        rt: rt.into(),
         shared: Arc::clone(&shared),
+        shared_waker: Arc::new(|| {}),
+        shared_defaults: None,
         comp: None,
         on_close_request,
         on_quit_request,
         on_close,
         on_quit,
         on_reopen,
+        on_power,
         on_open_url,
         on_open_files,
         settle_ready: None,
@@ -202,7 +206,7 @@ fn await_key_stops_for_scrolled_out_element_so_script_point_reports_visibility_e
         kind: crate::tooling::Kind::Move,
         pos: crate::tooling::Pos::Key("row-15".into()),
     };
-    let err = crate::tooling::script_point(app.rt(), &ev, (0.0, 0.0)).expect_err("scrolled out");
+    let err = crate::tooling::script_point(app.rt(), &ev, (0.0, 0.0), &mut None).expect_err("scrolled out");
     assert!(err.contains("is not shown"), "{err}");
 }
 

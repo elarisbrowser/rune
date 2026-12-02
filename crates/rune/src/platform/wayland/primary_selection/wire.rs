@@ -16,7 +16,7 @@ use wayland_backend::client::Backend;
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
-use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1;
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::{
     self, ZwpPrimarySelectionDeviceV1,
@@ -34,7 +34,8 @@ use super::machine::{
 };
 use crate::Waker;
 use crate::machine::Attempt;
-use crate::platform::wayland::drop::watch::destroy_globals;
+use crate::platform::wayland::drain_queue;
+use crate::platform::wayland::drop::watch::{destroy_globals, seat_globals};
 use crate::platform::wayland::pipe::ReadOutcome;
 use crate::platform::wayland::pipe::unix::{
     CancelToken, DoneFlag, SignalOnDrop, THREAD_JOIN_BOUND, join_bounded, make_pipe, read_fd_bounded,
@@ -43,15 +44,14 @@ use crate::platform::wayland::pipe_write::PIPE_WRITE_TIMEOUT;
 use crate::platform::wayland::pipe_write::unix::{WriteCancel, write_fd_bounded};
 use crate::platform::wayland::serial::wire::{SerialGuard, attach as attach_serial, latest_input};
 
+mod lazy;
+pub(crate) use lazy::{ClaimDispatch, provide, take_wanted, try_claim};
+
 thread_local! {
     /// One per-`wl_display` primary-selection slot on the UI thread, torn down before `wl_display` closes.
     static CONTROLLERS: RefCell<HashMap<usize, DisplaySlot>> = RefCell::new(HashMap::new());
 }
 
-/// Result of attempting a primary-selection write through `zwp_primary_selection_v1`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WriteDispatch { Handled, Fallback }
 
 /// Result of attempting a primary-selection read through `zwp_primary_selection_v1`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -115,6 +115,10 @@ struct QueueState {
     read_done_tx: mpsc::Sender<(Attempt, ReadOutcome)>,
     read_done_rx: mpsc::Receiver<(Attempt, ReadOutcome)>,
     pending_deliveries: HashMap<Attempt, DeliverFn>,
+    /// Our own middle-click paste waiting for the lazy source's text.
+    parked_delivery: Option<DeliverFn>,
+    /// The lazy source whose text a peer (or our paste) asked for since the last `take_wanted`.
+    wanted: Option<SourceId>,
     selection_lost: bool,
     needs_flush: bool,
     tearing_down: bool,
@@ -142,6 +146,8 @@ impl QueueState {
             read_done_tx,
             read_done_rx,
             pending_deliveries: HashMap::new(),
+            parked_delivery: None,
+            wanted: None,
             selection_lost: false,
             needs_flush: false,
             tearing_down: false,
@@ -211,7 +217,7 @@ impl QueueState {
         let spawned = std::thread::Builder::new().name("rune-primary-write".into()).spawn(move || {
             let _signal = SignalOnDrop(done_signal);
             let _ = write_fd_bounded(fd, &bytes, &worker_cancel, MAX_PRIMARY_BYTES, PIPE_WRITE_TIMEOUT);
-            let _ = done_tx.send(());
+            done_tx.send(()).ok();
         });
         match spawned {
             Ok(thread) => self.writers.push(ActiveWriter { cancel, done: done_wait, thread: Some(thread) }),
@@ -323,12 +329,17 @@ impl QueueState {
                 }
                 Effect::DeliverText { attempt, target, text } => {
                     let deliver = match attempt {
-                        None => immediate_deliver.take(),
+                        None => immediate_deliver.take().or_else(|| self.parked_delivery.take()),
                         Some(att) => self.pending_deliveries.remove(&att),
                     };
                     if let Some(deliver) = deliver { deliver(target, text.to_string(), wake_needed); }
                 }
+                Effect::WantText { source_id } => { self.wanted = Some(source_id); }
             }
+        }
+        // A paste of our own lazy source waits for its text.
+        if let Some(deliver) = immediate_deliver && self.machine.has_parked_read() {
+            self.parked_delivery = Some(deliver);
         }
     }
 }
@@ -465,16 +476,6 @@ impl Dispatch<ZwpPrimarySelectionSourceV1, SourceId> for QueueState {
     }
 }
 
-fn drain_queue(queue: &mut EventQueue<QueueState>, state: &mut QueueState) -> bool {
-    loop {
-        match queue.dispatch_pending(state) {
-            Ok(0) => return true,
-            Ok(_) | Err(DispatchError::BadMessage { .. }) => {}
-            Err(_) => return false,
-        }
-    }
-}
-
 struct Controller {
     display_ptr: usize,
     conn: Connection,
@@ -501,25 +502,18 @@ impl Controller {
         });
         let Some(manager_name) = manager_global else {
             destroy_globals(&conn, globals);
-            let _ = queue.flush();
+            queue.flush().ok();
             return Some(DisplaySlot::Unavailable);
         };
         let Ok(manager) = globals.bind::<ZwpPrimarySelectionDeviceManagerV1, _, _>(&qh, 1..=1, ()) else {
             destroy_globals(&conn, globals);
-            let _ = queue.flush();
+            queue.flush().ok();
             return Some(DisplaySlot::Unavailable);
         };
 
         let serial_guard = attach_serial(display_ptr);
         let mut state = QueueState::new(manager, manager_name);
-        let initial_seats: Vec<(u32, u32)> = globals
-            .contents()
-            .clone_list()
-            .into_iter()
-            .filter(|g| g.interface == WlSeat::interface().name)
-            .map(|g| (g.name, g.version))
-            .collect();
-        for (name, version) in initial_seats {
+        for (name, version) in seat_globals(&globals) {
             state.bind_seat(globals.registry(), &qh, name, version);
         }
         if queue.roundtrip(&mut state).is_err() {
@@ -527,7 +521,7 @@ impl Controller {
             state.apply_effects(effects, &qh, None, None, true);
         }
         state.needs_flush = false;
-        let _ = queue.flush();
+        queue.flush().ok();
         Some(DisplaySlot::Live(Box::new(Self {
             display_ptr,
             conn,
@@ -569,6 +563,7 @@ impl Drop for Controller {
     fn drop(&mut self) {
         self.state.tearing_down = true;
         self.state.pending_deliveries.clear();
+        self.state.parked_delivery = None;
         self.state.pending_fds.clear();
         if let Some(reader) = self.state.reader.take() { reader.cancel_and_join(); }
         for reader in self.state.cancelled_readers.drain(..) { reader.cancel_and_join(); }
@@ -584,7 +579,7 @@ impl Drop for Controller {
         }
         if let Some(globals) = self.globals.take() { destroy_globals(&self.conn, globals); }
         let _ = drain_queue(&mut self.queue, &mut self.state);
-        let _ = self.queue.flush();
+        self.queue.flush().ok();
     }
 }
 
@@ -610,59 +605,40 @@ pub(crate) fn ensure_for_display(display: RawDisplayHandle) {
     });
 }
 
-/// Publishes `text` via `zwp_primary_selection_v1`, or returns `Fallback` off Wayland / when absent.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn try_write(text: &str) -> WriteDispatch {
-    CONTROLLERS.try_with(|map| {
-        let mut map = map.borrow_mut();
-        let Some(DisplaySlot::Live(controller)) = map.values_mut().next() else {
-            return WriteDispatch::Fallback;
-        };
-        controller.dispatch_pending();
-        if controller.state.machine.availability() == Availability::Dead { return WriteDispatch::Handled; }
-        let serial = latest_input(controller.display_ptr).map(|c| (c.seat, c.serial));
-        let qh = controller.queue.handle();
-        let effects = machine::step(&mut controller.state.machine, Event::RequestWrite {
-            text: text.to_owned(),
-            serial,
-        });
-        let set_new = effects.iter().any(|e| matches!(e, Effect::SetSelection { .. }));
-        controller.state.apply_effects(effects, &qh, None, None, true);
-        if set_new { controller.state.selection_lost = false; }
-        if controller.state.needs_flush {
-            controller.state.needs_flush = false;
-            let _ = controller.queue.flush();
-        }
-        WriteDispatch::Handled
-    }).unwrap_or(WriteDispatch::Fallback)
-}
-
 /// Reads the Wayland primary selection via `zwp_primary_selection_v1`, or returns `Fallback`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn try_read(target: String, wake: Waker, deliver: DeliverFn) -> ReadDispatch {
-    let mut target = Some(target);
-    let mut deliver = Some(deliver);
-    let mut wake = Some(wake);
-    CONTROLLERS.try_with(|map| {
+    let mut args = Some((target, wake, deliver));
+    let outcome = CONTROLLERS.try_with(|map| {
         let mut map = map.borrow_mut();
         let Some(DisplaySlot::Live(controller)) = map.values_mut().next() else {
-            return ReadDispatch::Fallback(target.take().unwrap());
+            return None;
         };
+        let (target, wake, deliver) = args.take()?;
         controller.dispatch_pending();
-        if controller.state.machine.availability() == Availability::Dead { return ReadDispatch::Handled; }
+        if controller.state.machine.availability() == Availability::Dead {
+            return Some(ReadDispatch::Handled);
+        }
         let preferred_seat = latest_input(controller.display_ptr).map(|c| c.seat);
         let qh = controller.queue.handle();
         let effects = machine::step(&mut controller.state.machine, Event::RequestRead {
-            target: target.take().unwrap(),
+            target,
             preferred_seat,
         });
-        controller.state.apply_effects(effects, &qh, deliver.take(), wake.take(), true);
+        controller.state.apply_effects(effects, &qh, Some(deliver), Some(wake), true);
         if controller.state.needs_flush {
             controller.state.needs_flush = false;
-            let _ = controller.queue.flush();
+            controller.queue.flush().ok();
         }
-        ReadDispatch::Handled
-    }).unwrap_or_else(|_| ReadDispatch::Fallback(target.take().unwrap()))
+        Some(ReadDispatch::Handled)
+    });
+    match outcome {
+        Ok(Some(dispatched)) => dispatched,
+        Ok(None) | Err(_) => match args {
+            Some((target, _, _)) => ReadDispatch::Fallback(target),
+            None => ReadDispatch::Handled,
+        },
+    }
 }
 
 /// Drains completed off-thread pipe reads into `Client` reply channels on the UI thread.

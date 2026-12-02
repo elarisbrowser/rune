@@ -328,6 +328,7 @@ impl RuntimeCore {
 
     /// Like [`Self::touch`], tagging the native pointer class (`Touch` for fingers, `Hover` for
     /// Windows `WM_POINTER*` pens that winit also forwards as `WindowEvent::Touch`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn touch_with_pointer(
         &mut self,
         app: &mut dyn AppDriver,
@@ -445,6 +446,12 @@ impl RuntimeCore {
                     self.pointer.note_button_up(crate::PointerButton::Primary);
                     self.pointer_leave();
                 }
+                TouchEffect::ClaimDrag { node, horizontal } => {
+                    if self.claim_press_drag(node, horizontal) && let Some((x, y)) = self.pointer.pos {
+                        self.refresh_hover(x, y);
+                    }
+                }
+                TouchEffect::CancelDrag => { let _ = self.cancel_drag(); }
                 TouchEffect::CancelPointer => self.cancel_pointer(),
                 TouchEffect::EdgeDrag { node, edge, phase, origin, pos, cancelled } => {
                     self.queue_edge_drag(node, edge, phase, origin, pos, cancelled);
@@ -512,13 +519,14 @@ impl RuntimeCore {
                     (Mode::WindowDragging, false)
                 }
                 // `El::touch_drags_at_once`: a drag from the first move, and no long press to cut
-                // it, unless an edge swipe may still take the touch.
-                None if !has_edge && self.press_drags_at_once() => {
+                // it, unless an edge swipe or axis constraint needs to read the slop first.
+                None if !has_edge && self.press_drags_at_once() && self.press_drag_axis().is_none() => {
                     self.touch_scroll_end(scroll, 0.0);
                     (Mode::Drag, false)
                 }
-                // An at-once drag in an edge zone waits for the slop, but still has no long press.
-                None => (Mode::Pending { scroll, edge, tap_focus }, !(has_edge && self.press_drags_at_once())),
+                // `on_drag` without its own `on_secondary_press` (or any `touch_drags_at_once`)
+                // suppresses long-press context menus so apps can time long-press pickup themselves.
+                None => (Mode::Pending { scroll, edge, tap_focus }, !self.press_suppresses_hold()),
             }
         };
         let hold_event = if start_hold {
@@ -534,10 +542,15 @@ impl RuntimeCore {
     }
 
     fn touch_move(&mut self, app: &dyn ViewDriver, id: u64, x: f32, y: f32, time: f64) {
-        let slop = self.pointer.touch.state.single_slop_query(id, (x, y)).map(|(origin, horizontal_bias, _)| {
+        let slop = self.pointer.touch.state.single_slop_query(id, (x, y)).map(|(origin, horizontal_bias, scroll)| {
+            let press_drags = self.press_drags();
+            let across = horizontal_bias.then(|| self.scroll_at_axis(origin.0, origin.1, true)).flatten();
+            let same_axis_scroll = if horizontal_bias { across } else { scroll };
             SlopResolution {
-                press_drags: self.press_drags(),
-                across: horizontal_bias.then(|| self.scroll_at_axis(origin.0, origin.1, true)).flatten(),
+                press_drags,
+                drag_axis: self.press_drag_axis(),
+                across,
+                claim: (!press_drags).then(|| self.touch_drag_claim(horizontal_bias, same_axis_scroll)).flatten(),
             }
         });
         let effects = step_touch(&mut self.pointer.touch.state, TouchInput::Move { id, pos: (x, y), time, slop });
@@ -591,7 +604,7 @@ impl RuntimeCore {
     /// fallback timer/confirmation, and ignores duplicate or post-lift events.
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn host_touch_hold(&mut self, app: &dyn ViewDriver, id: u64) -> bool {
-        if !self.pointer.touch.state.single().is_some_and(|f| f.id == id && f.mode.hold_eligible()) || self.press_drags_at_once() {
+        if !self.pointer.touch.state.single().is_some_and(|f| f.id == id && f.mode.hold_eligible()) || self.press_suppresses_hold() {
             return false;
         }
         let effects = step_hold(&mut self.pointer.touch.hold_seq, &mut self.pointer.touch.hold, HoldEvent::HostHold);
@@ -623,7 +636,7 @@ impl RuntimeCore {
         let target = self.primary_target(x, y);
         if target.and_then(|t| self.textbox_input(t)).is_some() {
             if let Some(held) = self.pointer.press.held_mut() {
-                held.hit = capture::Hit::Cancelled;
+                held.hit = held.hit.step(capture::HitEvent::Cancel);
             }
             return;
         }
@@ -647,7 +660,7 @@ impl RuntimeCore {
             self.edit.clear_input_click();
         }
         self.press_selection(target, x, y);
-        if target.is_some_and(|t| self.tree.nodes[t].handlers.on_drag.is_some() || self.tree.nodes[t].handlers.drag_out.is_some()) {
+        if target.is_some_and(|t| self.tree.nodes[t].handlers.on_drag.is_some() || self.tree.nodes[t].handlers.drag_out.is_some() || self.tree.nodes[t].handlers.app_drag.is_some()) {
             self.select_step(selectable::phase::Event::Release);
         }
         let Some(ti) = target else {
@@ -662,6 +675,28 @@ impl RuntimeCore {
         }
         let on_link = self.link_at(ti, x, y).filter(|_| !self.edit.selectable.phase.dragging()).is_some();
         self.apply_press_focus(ti, x, y, on_link);
+    }
+
+    /// Whether the held press suppresses touch long-press context menus: `El::touch_drags_at_once`,
+    /// or any `El::on_drag` element without an `on_secondary_press` of its own.
+    fn press_suppresses_hold(&self) -> bool {
+        let Some(path) = self.pointer.press.path() else { return false };
+        self.live_index(path).is_some_and(|i| {
+            let h = &self.tree.nodes[i].handlers;
+            h.on_drag.is_some()
+                && !self.drags_out(&self.tree.nodes[i])
+                && (h.touch_at_once || h.on_secondary_press.is_none())
+        })
+    }
+
+    /// Touch drag axis constraint (`El::touch_drag_axis`) on the held `on_drag` element, if any.
+    fn press_drag_axis(&self) -> Option<bool> {
+        let path = self.pointer.press.path()?;
+        let i = self.live_index(path)?;
+        let h = &self.tree.nodes[i].handlers;
+        (h.on_drag.is_some() && !self.drags_out(&self.tree.nodes[i]))
+            .then_some(h.touch_drag_axis)
+            .flatten()
     }
 
     /// Whether the held press is on an element that drags, so a finger drags it, not the page.
@@ -686,3 +721,7 @@ mod multi_tests;
 #[cfg(test)]
 #[path = "touch_controls_tests.rs"]
 mod controls_tests;
+
+#[cfg(test)]
+#[path = "touch_drag_axis_tests.rs"]
+mod drag_axis_tests;

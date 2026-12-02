@@ -11,7 +11,8 @@ use crate::layout::draw::{ClusterSpec, Dir, DrawNode, Edge, Head, Line, NodeShap
 use crate::error::{ParseFail, SourceLine};
 use crate::layout::layered::Spacing;
 use crate::{
-    DiagramStyle, EdgeStyle, Hover, MAX_DEPTH, NodeStyle, StyleSheet, clean_quoted, statements,
+    DiagramStyle, EdgeStyle, Hover, MAX_DEPTH, NodeStyle, StyleSheet, clean_quoted, keyword,
+    parse_title_rest, statements,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,11 +183,10 @@ impl Parser {
         if s == "--" {
             return self.divide();
         }
-        let word = s.split(|c: char| c.is_whitespace() || c == ':').next().unwrap_or("");
+        let word = keyword(s);
         match word {
             "title" => {
-                let t = clean_quoted(s["title".len()..].trim());
-                if !t.is_empty() {
+                if let Some(t) = parse_title_rest(s) {
                     self.d.title = Some(t);
                 }
             }
@@ -325,7 +325,7 @@ impl Parser {
         let scopes = if regions.is_empty() { vec![cid] } else { regions };
         let pick = |scope: usize| {
             let mut members = (0..self.d.states.len()).filter(|&i| self.d.states[i].kind != StateKind::Note && self.within(self.d.states[i].cluster, scope));
-            if leaving { members.filter(|&i| self.d.states[i].kind != StateKind::Start).last() } else { members.next() }
+            if leaving { members.rfind(|&i| self.d.states[i].kind != StateKind::Start) } else { members.next() }
         };
         scopes.into_iter().filter_map(pick).collect()
     }
@@ -461,10 +461,9 @@ impl Parser {
         let lower = place.to_ascii_lowercase();
         let (side, target) = if let Some(t) = lower.strip_prefix("right of ") {
             (Side::Right, &place[place.len() - t.len()..])
-        } else if let Some(t) = lower.strip_prefix("left of ") {
-            (Side::Left, &place[place.len() - t.len()..])
         } else {
-            return None;
+            let t = lower.strip_prefix("left of ")?;
+            (Side::Left, &place[place.len() - t.len()..])
         };
         let target = target.trim();
         if !valid_state_id(target) {

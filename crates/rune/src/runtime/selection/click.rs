@@ -22,6 +22,7 @@ pub(in crate::runtime) struct Hit {
     /// The side of `caret` the press was on, where two runs of different direction meet.
     pub(in crate::runtime) side: parley::Affinity,
     cluster: usize,
+    display_cluster: usize,
 }
 
 /// Whether the runtime's held press belongs to a text field.
@@ -102,9 +103,10 @@ pub(in crate::runtime) fn hit(e: &crate::edit::TextEdit, l: TextFlow<'_>, x: f32
     let h = (l.height() - 1e-3).max(0.0);
     let ys = if single || x < 0.0 { (y * s).clamp(0.0, h) } else { (y * s).max(0.0) };
     let at = l.hit(x * s, ys);
-    let caret = e.model_index(at.index);
-    let cluster = at.before.map_or(caret, |b| e.model_index(b));
-    Hit { caret, side: at.side, cluster }
+    let caret = e.model_index_nearest(at.index);
+    let display_cluster = at.before.unwrap_or(at.index);
+    let cluster = at.before.map_or(caret, |b| e.model_index_nearest(b));
+    Hit { caret, side: at.side, cluster, display_cluster }
 }
 
 pub(in crate::runtime) fn unit_at(e: &crate::edit::TextEdit, h: Hit, unit: Unit) -> (usize, usize) {
@@ -124,7 +126,19 @@ pub(in crate::runtime) fn unit_at(e: &crate::edit::TextEdit, h: Hit, unit: Unit)
     {
         return p;
     }
-    let (mut a, mut b) = super::selectable::unit_at(&e.text, h.cluster, unit);
+    if unit == Unit::Word
+        && let Some(rep) = e.replacement_at_display(h.display_cluster)
+    {
+        return (rep.start, rep.end);
+    }
+    let (mut a, mut b) = if e.has_display_transforms() {
+        let disp = e.display_plain();
+        let (da, db) = super::selectable::unit_at(&disp, h.display_cluster.min(disp.len()), unit);
+        let (ma, mb) = (e.model_index_start(da), e.model_index(db));
+        if ma < mb { (ma, mb) } else { (e.model_index(da), e.model_index_start(db)) }
+    } else {
+        super::selectable::unit_at(&e.text, h.cluster, unit)
+    };
     if let Some((ps, pe)) = pill {
         (a, b) = (a.min(ps), b.max(pe));
     }
@@ -229,35 +243,19 @@ impl RuntimeCore {
         };
         let check_pill = direct && !shift;
         self.edit.input_click.capture = Capture::Held { dragging: Some(path.clone()) };
+        self.edit.caret_blink.activity();
         self.edit.input_click.steps.push_back((path.clone(), Step::Down { clicks, shift, check_pill, touch }));
         self.frame.queue.push(Action::Focus(path, x, y));
         clicks
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn hold_input_press(&mut self, ji: usize, (x, y): (f32, f32), down_at: f64, second: bool, link: Option<usize>, clicks: u32, touch: bool) {
-        // Its text drew scaled or rotated with its box: map the press back to the rest layout.
-        let [lx, ly] = self.to_local(ji, x, y);
+        // Its text drew scaled or rotated with its box: `down_drag` maps the press back to the
+        // rest layout.
         let jn = &self.tree.nodes[ji];
         let path = jn.path.clone();
-        let r = jn.target;
-        let d = Drag {
-            phase: Phase::Down,
-            x: lx,
-            y: ly,
-            w: r[2] - r[0],
-            h: r[3] - r[1],
-            start_x: lx,
-            start_y: ly,
-            dx: 0.0,
-            dy: 0.0,
-            data: 0.0,
-            clicks,
-            cancelled: false,
-            rtl: jn.flow == crate::el::Flow::Rtl,
-            window: [x, y],
-            screen: self.screen_at(x, y),
-            edge: None,
-        };
+        let d = self.down_drag(ji, x, y, clicks);
         let mut held = capture::Held::new(path, d, crate::PointerButton::Primary, (x, y), down_at, second, None).on_link(link);
         held.touch = touch;
         self.pointer.hold_press(held);
@@ -281,7 +279,7 @@ impl RuntimeCore {
         if self.pointer.press_held().is_some_and(|h| !press_run::within_slop(h.at, (x, y))) {
             self.edit.input_click.presses.clear();
         }
-        if !self.tree.nodes.iter().enumerate().any(|(i, n)| n.path == path && !self.subtree_exiting(i) && n.input.is_some()) {
+        if self.tree.find_path(&path, |i| !self.subtree_exiting(i) && self.tree.nodes[i].input.is_some()).is_none() {
             self.edit.drop_input_drag();
             return;
         }
@@ -298,10 +296,7 @@ impl RuntimeCore {
         if matches!(step, Step::Cancelled) {
             return false;
         }
-        let Some(i) = self.tree.nodes.iter().enumerate()
-            .find(|&(i, n)| n.path == path && !self.subtree_exiting(i) && !self.subtree_unmounted(i))
-            .map(|(i, _)| i)
-        else {
+        let Some(i) = self.node_index(&path) else {
             self.edit.drop_input_drag();
             return false;
         };
@@ -331,6 +326,8 @@ impl RuntimeCore {
             return false;
         };
         let single = self.tree.nodes[i].input.as_ref().is_some_and(|inp| inp.single_line);
+        let concealed_override = self.tree.nodes[i].input.as_ref().and_then(|inp| inp.concealed_override.clone());
+        let replacements_override = self.tree.nodes[i].input.as_ref().and_then(|inp| inp.replacements_override.clone());
         let layout = self.tree.nodes[i].text_layout.clone();
         let point = self.input_text_point(i, x, y);
         let s = self.env.scale;
@@ -357,6 +354,16 @@ impl RuntimeCore {
                         one.commit = one.commit.instant();
                         return true;
                     }
+                    let saved_concealed = concealed_override.map(|ranges| {
+                        let prev = e.concealed().to_vec();
+                        e.set_concealed(ranges);
+                        prev
+                    });
+                    let saved_replacements = replacements_override.map(|reps| {
+                        let prev = e.replacements().to_vec();
+                        e.set_replacements(reps);
+                        prev
+                    });
                     let before = e.carets();
                     if let (Some(l), Some([tx, ty])) = (layout, point) {
                         let h = hit(e, l.view(), tx, ty, s, single);
@@ -372,14 +379,22 @@ impl RuntimeCore {
                                 _ => Unit::Paragraph,
                             };
                             let origin = unit_at(e, h, unit);
-                            // Not after a pill: it is a word of its own.
-                            let origin = if unit == Unit::Word && e.pills().all(|(r, _)| (r.start, r.end) != origin) { super::selectable::with_trailing_space(&e.text, origin) } else { origin };
+                            // Not after a pill or replacement span: each is an atomic unit of its own.
+                            let is_atomic = e.pills().any(|(r, _)| (r.start, r.end) == origin)
+                                || e.replacements().iter().any(|(r, _)| (r.start, r.end) == origin);
+                            let origin = if unit == Unit::Word && !is_atomic { super::selectable::with_trailing_space(&e.text, origin) } else { origin };
                             self.edit.input_click.unit = unit;
                             self.edit.input_click.origin = origin;
                             e.set_selection(origin.0, origin.1);
                             // A caret put down where two runs meet stays on the side pressed.
                             if origin == (h.caret, h.caret) { e.affinity = h.side; }
                         }
+                    }
+                    if let Some(prev) = saved_concealed {
+                        e.set_concealed(prev);
+                    }
+                    if let Some(prev) = saved_replacements {
+                        e.set_replacements(prev);
                     }
                     e.carets() != before
                 };
@@ -402,11 +417,27 @@ impl RuntimeCore {
                         return false;
                     }
                     let (Some(l), Some([tx, ty])) = (layout, point) else { return false };
+                    let saved_concealed = concealed_override.map(|ranges| {
+                        let prev = e.concealed().to_vec();
+                        e.set_concealed(ranges);
+                        prev
+                    });
+                    let saved_replacements = replacements_override.map(|reps| {
+                        let prev = e.replacements().to_vec();
+                        e.set_replacements(reps);
+                        prev
+                    });
                     let h = hit(e, l.view(), tx, ty, s, single);
                     let at = unit_at(e, h, self.edit.input_click.unit);
                     let (anchor, focus) = extend(self.edit.input_click.origin, at);
                     let before = e.carets();
                     e.set_selection(anchor, focus);
+                    if let Some(prev) = saved_concealed {
+                        e.set_concealed(prev);
+                    }
+                    if let Some(prev) = saved_replacements {
+                        e.set_replacements(prev);
+                    }
                     if e.carets() == before {
                         return false;
                     }

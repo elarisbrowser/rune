@@ -2,6 +2,10 @@
 //! [`Markdown::highlights`].
 
 use std::borrow::Cow;
+#[cfg(feature = "mermaid")]
+use std::cell::RefCell;
+#[cfg(feature = "mermaid")]
+use std::collections::HashMap;
 use std::ops::Range;
 
 use super::{Block, BlockMap, Highlight, HighlightItem, Markdown, PAD, Source, SpanMap, doc_cached};
@@ -43,6 +47,10 @@ impl Case {
 /// to `'σ'`) while tracking character boundaries in the rendered and source text, so characters
 /// whose byte length changes when lowercased (such as `'İ'` or `'ẞ'`/`'ß'`) keep valid UTF-8
 /// byte ranges. An empty `query` returns an empty [`Vec`].
+///
+/// With the `mermaid` feature, whether a fence draws is remembered per thread by its source
+/// (bounded at 64 KiB per thread, counting 64 bytes of overhead per source), so running the
+/// search again as the query changes parses each diagram once rather than once per keystroke.
 ///
 /// The returned matches feed straight into [`Markdown::highlights`]:
 ///
@@ -106,6 +114,148 @@ fn push_folded(out: &mut String, c: char) {
     }
 }
 
+/// Bytes of Mermaid sources [`mermaid_supported`] remembers, and so the most a thread keeps.
+#[cfg(feature = "mermaid")]
+pub(super) const SUPPORTED_BYTES: usize = 64 << 10;
+
+#[cfg(feature = "mermaid")]
+struct SupportedSlot {
+    draws: bool,
+    bytes: usize,
+    used: u64,
+}
+
+#[cfg(feature = "mermaid")]
+struct SupportedMemo {
+    map: HashMap<String, SupportedSlot>,
+    bytes: usize,
+    clock: u64,
+}
+
+#[cfg(feature = "mermaid")]
+impl SupportedMemo {
+    fn new() -> Self {
+        rune::register_thread_rest_hook(rest_supported);
+        Self { map: HashMap::new(), bytes: 0, clock: 0 }
+    }
+
+    fn get(&mut self, src: &str) -> Option<bool> {
+        let slot = self.map.get_mut(src)?;
+        self.clock += 1;
+        slot.used = self.clock;
+        Some(slot.draws)
+    }
+
+    fn insert(&mut self, src: &str, draws: bool) {
+        let bytes = src.len().saturating_add(64);
+        if bytes > SUPPORTED_BYTES {
+            return;
+        }
+        self.clock += 1;
+        let used = self.clock;
+        if let Some(slot) = self.map.get_mut(src) {
+            slot.draws = draws;
+            slot.used = used;
+            return;
+        }
+        let max_existing = SUPPORTED_BYTES - bytes;
+        if self.bytes > max_existing {
+            self.evict_to(max_existing);
+        }
+        self.map.insert(src.to_owned(), SupportedSlot { draws, bytes, used });
+        self.bytes += bytes;
+    }
+
+    fn evict_to(&mut self, max_bytes: usize) {
+        if let Some((oldest_used, oldest_bytes)) = self
+            .map
+            .values()
+            .map(|s| (s.used, s.bytes))
+            .min_by_key(|&(u, _)| u)
+            && self.bytes.saturating_sub(oldest_bytes) <= max_bytes
+        {
+            self.map.retain(|_, s| s.used != oldest_used);
+            self.bytes = self.bytes.saturating_sub(oldest_bytes);
+            return;
+        }
+        let mut order: Vec<(u64, usize)> = self.map.values().map(|s| (s.used, s.bytes)).collect();
+        order.sort_unstable_by_key(|&(u, _)| u);
+        let mut rem = self.bytes;
+        let mut cutoff = 0u64;
+        for (u, b) in order {
+            if rem <= max_bytes {
+                break;
+            }
+            rem = rem.saturating_sub(b);
+            cutoff = u;
+        }
+        self.map.retain(|_, s| s.used > cutoff);
+        self.bytes = rem;
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        if self.map.capacity() > 0 {
+            self.map.shrink_to_fit();
+        }
+        self.bytes = 0;
+    }
+}
+
+#[cfg(feature = "mermaid")]
+fn rest_supported() {
+    SUPPORTED
+        .try_with(|c| {
+            if let Ok(mut c) = c.try_borrow_mut() {
+                c.clear();
+            }
+        })
+        .ok();
+}
+
+#[cfg(feature = "mermaid")]
+thread_local! {
+    /// The last answers to whether a fence draws, by its source. Search runs again on every
+    /// keystroke, and parsing a diagram is the expensive half of asking.
+    static SUPPORTED: RefCell<SupportedMemo> = RefCell::new(SupportedMemo::new());
+}
+
+/// Whether `src` draws, memoised per thread within [`SUPPORTED_BYTES`]. A diagram bigger than
+/// the whole memo is asked every time instead of emptying it for every fence that follows.
+#[cfg(feature = "mermaid")]
+pub(super) fn mermaid_supported(src: &str) -> bool {
+    if let Some(draws) = SUPPORTED.with_borrow_mut(|c| c.get(src)) {
+        return draws;
+    }
+    #[cfg(test)]
+    SUPPORTED_PARSES.with(|n| n.set(n.get() + 1));
+    let draws = crate::mermaid::supported(src);
+    SUPPORTED.with_borrow_mut(|c| c.insert(src, draws));
+    draws
+}
+
+#[cfg(all(test, feature = "mermaid"))]
+thread_local! {
+    /// Diagrams parsed through [`mermaid_supported`] (for tests that count a search's cost).
+    static SUPPORTED_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "mermaid"))]
+pub(super) fn supported_parses() -> usize {
+    SUPPORTED_PARSES.with(std::cell::Cell::get)
+}
+
+#[cfg(all(test, feature = "mermaid"))]
+pub(super) fn supported_bytes() -> usize {
+    SUPPORTED.with_borrow(|c| c.bytes)
+}
+
+#[cfg(all(test, feature = "mermaid"))]
+pub(super) fn reset_supported() {
+    SUPPORTED.with_borrow_mut(SupportedMemo::clear);
+    SUPPORTED_PARSES.with(|n| n.set(0));
+}
+
 /// Calls `f` with each searchable text of `blocks` and its map back to `src`, in document order.
 fn each_text<'a>(
     blocks: &'a [Block],
@@ -137,7 +287,7 @@ fn each_text<'a>(
             (Block::Mermaid(code), BlockMap::Code(m)) => {
                 *next_source += 1;
                 #[cfg(feature = "mermaid")]
-                if crate::mermaid::supported(code) { continue; }
+                if mermaid_supported(code) { continue; }
                 f(code, m);
             }
             (Block::Table(t), BlockMap::Table { head, rows }) => {
@@ -166,7 +316,9 @@ fn each_text<'a>(
 
 fn find_in_blocks(src: &str, blocks: &[Block], sources: &[Source], maps: &[BlockMap], needle: &Needle<'_>, out: &mut Vec<Vec<Range<usize>>>) {
     let mut next_source = 0usize;
-    each_text(blocks, sources, &mut next_source, maps, &mut |text, map| find_in_text(src, text, map, needle, out));
+    // One buffer for every block's lowercased text, reused across a search.
+    let mut lower = String::new();
+    each_text(blocks, sources, &mut next_source, maps, &mut |text, map| find_in_text(src, text, map, needle, &mut lower, out));
 }
 
 #[derive(Clone, Debug)]
@@ -215,9 +367,9 @@ fn visible<'a>(src: &str, text: &'a str, map: &SpanMap) -> Option<(Cow<'a, str>,
     (!vis.is_empty()).then_some((vis, segments))
 }
 
-fn find_in_text(src: &str, text: &str, map: &SpanMap, needle: &Needle<'_>, out: &mut Vec<Vec<Range<usize>>>) {
+fn find_in_text(src: &str, text: &str, map: &SpanMap, needle: &Needle<'_>, lower: &mut String, out: &mut Vec<Vec<Range<usize>>>) {
     if let Some((vis, segments)) = visible(src, text, map) {
-        find_in_visible(src, &vis, &segments, needle, out);
+        find_in_visible(src, &vis, &segments, needle, lower, out);
     }
 }
 
@@ -269,36 +421,40 @@ impl Rendered {
         }
         let needle = Needle::new(query, case);
         let mut out = Vec::new();
+        // One buffer for every block's lowercased text, reused across a search.
+        let mut lower = String::new();
         for (vis, segments) in &self.blocks {
-            find_in_visible(src, vis, segments, &needle, &mut out);
+            find_in_visible(src, vis, segments, &needle, &mut lower, &mut out);
         }
         out
     }
 }
 
-fn find_in_visible(src: &str, vis: &str, segments: &[Seg], needle: &Needle<'_>, out: &mut Vec<Vec<Range<usize>>>) {
+fn find_in_visible(src: &str, vis: &str, segments: &[Seg], needle: &Needle<'_>, lower: &mut String, out: &mut Vec<Vec<Range<usize>>>) {
     let mut seg_idx = 0usize;
     match needle {
         Needle::Sensitive(q) => {
             for (v0, _) in vis.match_indices(q) {
-                let ranges = map_vis_range(src, &segments, &mut seg_idx, v0..v0 + q.len());
+                let ranges = map_vis_range(src, segments, &mut seg_idx, v0..v0 + q.len());
                 if !ranges.is_empty() { out.push(ranges); }
             }
         }
         Needle::Folded(q, fold) => {
             for r in fold.find(vis, q) {
-                let ranges = map_vis_range(src, &segments, &mut seg_idx, r);
+                let ranges = map_vis_range(src, segments, &mut seg_idx, r);
                 if !ranges.is_empty() { out.push(ranges); }
             }
         }
         Needle::Insensitive { folded: q, ascii: true } if vis.is_ascii() => {
-            let lower = vis.to_ascii_lowercase();
+            lower.clear();
+            lower.push_str(vis);
+            lower.make_ascii_lowercase();
             for (v0, _) in lower.match_indices(q.as_str()) {
-                let ranges = map_vis_range(src, &segments, &mut seg_idx, v0..v0 + q.len());
+                let ranges = map_vis_range(src, segments, &mut seg_idx, v0..v0 + q.len());
                 if !ranges.is_empty() { out.push(ranges); }
             }
         }
-        Needle::Insensitive { folded: q, .. } => find_folded(src, vis, &segments, q, &mut seg_idx, out),
+        Needle::Insensitive { folded: q, .. } => find_folded(src, vis, segments, q, &mut seg_idx, out),
     }
 }
 
@@ -563,3 +719,7 @@ impl HighlightItem for (&[Range<usize>], Highlight) {
     fn into_highlight(self) -> (Range<usize>, Highlight) { (span_bounds(self.0), self.1) }
     fn into_ranges(self) -> (Vec<Range<usize>>, Highlight) { (normalize_ranges(self.0.to_vec()), self.1) }
 }
+
+#[cfg(all(test, feature = "mermaid"))]
+#[path = "find_tests.rs"]
+mod tests;

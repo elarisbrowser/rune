@@ -11,6 +11,11 @@ use std::rc::Rc;
 
 use super::*;
 
+pub(super) mod eligibility;
+#[cfg(test)]
+mod tests;
+
+#[allow(clippy::large_enum_variant, reason = "built, matched and dropped in one call; boxing would only add an allocation")]
 pub(in crate::runtime) enum RemountOutcome {
     Measured(Measured),
     Retry,
@@ -22,8 +27,11 @@ struct ListPlan {
     old_list_idx: usize,
     list_subtree_end: usize,
     range: Range<usize>,
-    pad_top: f32,
-    pad_bottom: f32,
+    pinned_header: Option<usize>,
+    pinned_top: f32,
+    pad_start: f32,
+    pad_end: f32,
+    horizontal: bool,
     mounted_rows: HashMap<String, (usize, usize)>,
     focused: Option<usize>,
     pinned: Vec<usize>,
@@ -32,8 +40,26 @@ struct ListPlan {
     inert: bool,
     selection_off: bool,
     quiet: Vec<bool>,
-    built_rows: Vec<(usize, El)>,
+    built_rows: Vec<(usize, usize, El)>,
+    #[allow(clippy::type_complexity)]
     keep_flat: Option<(u64, memo_reuse::InheritedFlatten, Option<Rc<(Anim, Anim)>>)>,
+}
+
+impl ListPlan {
+    fn mounted_indices(&self) -> impl Iterator<Item = usize> + Clone + use<> {
+        self.pinned_header.into_iter().chain(self.range.clone())
+    }
+
+    fn can_reuse_row(&self, nodes: &[Node], taffy: &LayoutEngine, key: &str, row_i: usize) -> bool {
+        let Some(&(rs, _)) = self.mounted_rows.get(key) else { return false };
+        if self.pinned_header == Some(row_i) {
+            !nodes[rs].in_flow
+                && taffy.style(nodes[rs].taffy).inset().top
+                    == taffy::style::LengthPercentageAuto::length(self.pinned_top)
+        } else {
+            nodes[rs].in_flow
+        }
+    }
 }
 
 enum Plan {
@@ -51,93 +77,17 @@ impl Plan {
     }
 }
 
-impl CommitState {
-    /// Whether a commit that resized nothing and changed nothing the view reads
-    /// ([`Runtime::commit_kind`]) only shifts or fills `virtual_rows` / `virtual_items` windows,
-    /// so `view` and already mounted subtrees need not rebuild.
-    pub(in crate::runtime) fn virtual_only(&self, tree: &types::TreeState, hot: bool, checking_live_only: bool) -> bool {
-        if hot || checking_live_only || (self.virtuals.is_empty() && self.virtual_items.is_empty()) || tree.nodes.is_empty() {
-            return false;
+impl Node {
+    pub(in crate::runtime) fn take_moved(slot: &mut Self) -> Self {
+        let stub = Self::moved_stub(slot);
+        let mut n = std::mem::replace(slot, stub);
+        if !n.text.as_ref().is_some_and(|t| t.cold.live.is_some()) {
+            n.text_layout = None;
+            n.elided = None;
+            n.clear_tabular_layout();
         }
-        if !tree.aspect_snap.is_empty() {
-            return false;
-        }
-        let check_aspect = tree.has_pixel_aspect;
-        if !tree.nodes.iter().all(|n| {
-            relayout::reusable(n)
-                && n.text.as_ref().is_none_or(|t| !t.redacted)
-                && (!check_aspect
-                    || n.cold.get().and_then(|c| c.pixel_aspect).is_none_or(|r| {
-                        n.vis.pixels.as_ref().is_some_and(|p| flatten::pixel_ratio(p) == r)
-                    }))
-        }) {
-            return false;
-        }
-        let has_nested_items = |path: &str| {
-            self.virtual_items.keys().any(|other| {
-                other != path && other.strip_prefix(path).is_some_and(|r| r.starts_with('/'))
-            })
-        };
-        let has_nested = |path: &str| {
-            has_nested_items(path)
-                || self.virtuals.keys().any(|other| {
-                    other != path && other.strip_prefix(path).is_some_and(|r| r.starts_with('/'))
-                })
-        };
-        for (path, v) in &self.virtuals {
-            if !v.indexed || !v.selection.pins.source().and_then(|s| s.rebuild()).is_some_and(|s| s.count == v.keys.len()) {
-                return false;
-            }
-            let Some(&list_id) = tree.path_ids.get(path) else { return false };
-            let Some(&list_idx) = tree.node_index.get(&list_id) else { return false };
-            if !tree.nodes.get(list_idx).is_some_and(|n| {
-                n.id == list_id
-                    && n.path == *path
-                    && n.virtual_list
-                    && n.growth.is_some()
-                    // A list that is itself a direct child of a growth stack computes `child_in_row`
-                    // from its own `animate_layout` flag in `flatten`, which `Node` does not retain.
-                    && !(n.in_row == RowLayout::Free && n.parent.is_some_and(|p| tree.nodes[p].growth.is_some()))
-            }) {
-                return false;
-            }
-            let Some(&scroll_id) = tree.path_ids.get(&v.scroll_path) else { return false };
-            let Some(&scroll_idx) = tree.node_index.get(&scroll_id) else { return false };
-            if !tree.nodes.get(scroll_idx).is_some_and(|n| {
-                n.id == scroll_id
-                    && n.path == v.scroll_path
-                    && n.scroll.is_some()
-                    && n.scroll_axes.y()
-                    && (!n.scroll_axes.x() || tree.nodes[list_idx].parent != Some(scroll_idx))
-                    && n.growth.is_none()
-            }) {
-                return false;
-            }
-            // Nested `virtual_rows` inside `virtual_rows` remount recursively; `virtual_items`
-            // nested inside `virtual_rows` still fall back to a full rebuild.
-            if has_nested_items(path) {
-                return false;
-            }
-        }
-        for path in self.virtual_items.keys() {
-            let Some(&container_id) = tree.path_ids.get(path) else { return false };
-            let Some(&container_idx) = tree.node_index.get(&container_id) else { return false };
-            if !tree.nodes.get(container_idx).is_some_and(|n| {
-                n.id == container_id
-                    && n.path == *path
-                    && n.virtual_items
-                    && !n.virtual_list
-                    && n.growth.is_none()
-                    && !(n.scroll.is_some() && n.scroll_axes.x())
-                    && !(n.in_row == RowLayout::Free && n.parent.is_some_and(|p| tree.nodes[p].growth.is_some()))
-            }) {
-                return false;
-            }
-            if has_nested(path) {
-                return false;
-            }
-        }
-        true
+        n.clear_run_layout();
+        n
     }
 }
 
@@ -162,14 +112,7 @@ fn move_slice(
         let slot = &mut old_nodes[old_idx];
         taffy.reuse_slot(slot.taffy, new_idx as u32);
         let old_parent = slot.parent;
-        let stub = Node::moved_stub(slot);
-        let mut n = std::mem::replace(slot, stub);
-        if !n.text.as_ref().is_some_and(|t| t.cold.live.is_some()) {
-            n.text_layout = None;
-            n.elided = None;
-            n.clear_tabular_layout();
-        }
-        n.clear_run_layout();
+        let mut n = Node::take_moved(slot);
         n.scale_track = false;
         n.group_fade = false;
         n.virtual_mount = if k == 0 { root_virtual_mount.unwrap_or(false) } else { false };
@@ -222,14 +165,7 @@ impl EmitCtx<'_> {
         self.old_to_new[old_idx] = new_idx as u32;
         let slot = &mut self.old_nodes[old_idx];
         let old_parent = slot.parent;
-        let stub = Node::moved_stub(slot);
-        let mut n = std::mem::replace(slot, stub);
-        if !n.text.as_ref().is_some_and(|t| t.cold.live.is_some()) {
-            n.text_layout = None;
-            n.elided = None;
-            n.clear_tabular_layout();
-        }
-        n.clear_run_layout();
+        let mut n = Node::take_moved(slot);
         n.scale_track = false;
         n.group_fade = false;
         n.virtual_mount = virtual_mount;
@@ -276,7 +212,11 @@ impl EmitCtx<'_> {
             foreground: self.foreground,
             missed_virtual_memo: false,
         };
-        let res = flatten_with_buf(el, Some(parent_idx), &mut self.path_buf, pos, motion, in_row, parent_row, &mut self.taffy, &mut self.nodes, self.scale, &mut memo_ctx);
+        let res = flatten::flatten_with_buf(
+            el,
+            flatten::Place::child(parent_idx, pos, motion, in_row, parent_row),
+            &mut flatten::FlattenTarget { path_buf: &mut self.path_buf, taffy: &mut self.taffy, nodes: &mut self.nodes, scale: self.scale, memo_ctx: &mut memo_ctx },
+        );
         self.pending = memo_ctx.pending;
         self.reused = memo_ctx.reused;
         res
@@ -320,18 +260,24 @@ impl EmitCtx<'_> {
                         let (new_list_idx, list_id, list_taffy, list_motion, list_in_row) =
                             self.move_container(old_idx, root_vm.unwrap_or(false));
                         let mut list_style = self.taffy.style(list_taffy).clone();
-                        list_style.set_pad_top(plan.pad_top);
-                        list_style.set_pad_bottom(plan.pad_bottom);
+                        if plan.horizontal {
+                            list_style.set_pad_left(plan.pad_start);
+                            list_style.set_pad_right(plan.pad_end);
+                        } else {
+                            list_style.set_pad_top(plan.pad_start);
+                            list_style.set_pad_bottom(plan.pad_end);
+                        }
                         let parent_row = matches!(list_style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
 
-                        let mut row_slots = Vec::with_capacity(plan.range.len());
+                        let mut row_slots = Vec::with_capacity(plan.range.len() + usize::from(plan.pinned_header.is_some()));
                         let mut any_row_dirty = false;
                         let no_built_rows = plan.built_rows.is_empty();
+                        let mounted_iter = plan.mounted_indices();
                         let mut built_iter = plan.built_rows.into_iter().peekable();
                         let keys = &self.virtuals[&plan.path].keys;
-                        for (pos, row_i) in plan.range.clone().enumerate() {
-                            if built_iter.peek().is_some_and(|(p, _)| *p == pos) {
-                                let (_, row_el) = built_iter.next().unwrap();
+                        for (pos, row_i) in mounted_iter.enumerate() {
+                            if built_iter.peek().is_some_and(|(p, _, _)| *p == pos) {
+                                let (_, _, row_el) = built_iter.next().unwrap();
                                 let (kid_slot, kid_dirty) =
                                     self.flatten_child(row_el, new_list_idx, pos, list_motion, list_in_row, parent_row);
                                 row_slots.push(kid_slot);
@@ -430,13 +376,39 @@ fn build_indexed_row(
 impl Measurement<'_> {
     pub(in crate::runtime) fn remount_virtuals(mut self, text: &mut TextSystem) -> RemountOutcome {
         self.virtual_culled.clear();
-        self.virtual_inputs.clear();
 
-        let mut ordered_virtuals: Vec<(usize, String)> = self
-            .virtuals
-            .keys()
-            .map(|path| (self.node_index[&self.path_ids[path]], path.clone()))
-            .collect();
+        let mut ordered_virtuals: Vec<(usize, String)> = Vec::with_capacity(self.virtuals.len());
+        let mut skipped_virtuals: Vec<String> = Vec::new();
+        let mut skipped_indices: Vec<usize> = Vec::new();
+        for (path, v) in self.virtuals.iter() {
+            if eligibility::virtual_list_blocker(
+                self.nodes,
+                self.path_ids,
+                self.node_index,
+                self.virtual_items,
+                path,
+                v,
+            )
+            .is_none()
+            {
+                ordered_virtuals.push((self.node_index[&self.path_ids[path]], path.clone()));
+            } else {
+                if let Some(&idx) = self.path_ids.get(path).and_then(|id| self.node_index.get(id)) {
+                    skipped_indices.push(idx);
+                }
+                skipped_virtuals.push(path.clone());
+            }
+        }
+        if skipped_virtuals.is_empty() {
+            self.virtual_inputs.clear();
+        } else {
+            // Untouched ineligible lists stay moved intact, so preserve their offscreen focused inputs.
+            self.virtual_inputs.retain(|p, _| {
+                skipped_virtuals
+                    .iter()
+                    .any(|sp| p.strip_prefix(sp.as_str()).is_some_and(|r| r.starts_with('/')))
+            });
+        }
         // Plan outer lists before nested ones, matching `window_tree` pre-order.
         ordered_virtuals.sort_unstable_by_key(|(idx, _)| *idx);
         let mut plans: Vec<Plan> = Vec::with_capacity(ordered_virtuals.len() + self.virtual_items.keys().count());
@@ -467,22 +439,23 @@ impl Measurement<'_> {
                 cur = row_end;
             }
 
+            let horizontal = v.horizontal;
             let sticky = self.nodes[scroll_idx].scroll.unwrap().stick_bottom;
             let old_scroll = self.scrolls.get(&scroll_id);
-            let held = old_scroll.map_or(sticky, |s| s.pinned());
-            let offset = old_scroll.map_or(0.0, |s| s.offset as f32);
-            v.viewport = self.nodes[scroll_idx].local.h;
+            let held = if horizontal { false } else { old_scroll.map_or(sticky, |s| s.pinned()) };
+            let offset = if horizontal { old_scroll.map_or(0.0, |s| s.x.offset as f32) } else { old_scroll.map_or(0.0, |s| s.offset as f32) };
+            v.viewport = if horizontal { self.nodes[scroll_idx].local.w } else { self.nodes[scroll_idx].local.h };
             let (mut offset, pinned) = v.locate(offset, held);
             v.anchor = if pinned || v.passed() || v.no_anchor { None } else { v.first_visible(offset, |_| true) };
             let owned = self.scroll_requests.owns(&v.scroll_path);
             let delta = if held || owned { 0.0 } else { v.anchor_delta() };
             offset = (offset + delta).max(0.0);
             if let Some(st) = self.scrolls.get_mut(&scroll_id) && !held && !owned {
-                st.shift_anchor(delta);
+                if horizontal { st.shift_anchor_x(delta); } else { st.shift_anchor(delta); }
             }
             let shown = std::mem::take(&mut v.shown);
             v.select(offset, pinned, Some(&shown));
-            for key in shown.iter().filter(|k| v.index_of(k).is_some_and(|i| !v.range.contains(&i))) {
+            for key in shown.iter().filter(|k| v.index_of(k).is_some_and(|i| !v.is_mounted(i))) {
                 self.virtual_culled.insert(node_path(&path, Some(key), 0));
             }
             v.shown = shown;
@@ -501,14 +474,14 @@ impl Measurement<'_> {
                 .as_deref()
                 .filter(|_| self.focused.is_some_and(under))
                 .and_then(|key| v.index_of(key))
-                .filter(|i| !v.range.contains(i));
+                .filter(|&i| !v.is_mounted(i));
             let pinned_rows: Vec<usize> = v
                 .selection
                 .pins
                 .rows()
                 .iter()
                 .filter_map(|key| v.index_of(key))
-                .filter(|i| !v.range.contains(i))
+                .filter(|&i| !v.is_mounted(i))
                 .collect();
 
             let unchanged = v.mounted == Some(crate::el::virtual_list::Mounted::of(v))
@@ -518,13 +491,17 @@ impl Measurement<'_> {
                 .then(|| self.memo.flattened_lists.get(&rows.id.get()))
                 .flatten()
                 .map(|f| (rows.id.get(), f.inherited, f.hover_within.clone()));
+            let pinned_top = v.pinned_header.map_or(0.0, |h| v.pad_top + v.prefix(h));
             plans.push(Plan::List(ListPlan {
                 path: path.clone(),
                 old_list_idx,
                 list_subtree_end,
                 range: v.range.clone(),
-                pad_top: v.pad_top + v.before,
-                pad_bottom: v.pad_bottom + v.after,
+                pinned_header: v.pinned_header,
+                pinned_top,
+                pad_start: v.pad_start() + v.before,
+                pad_end: v.pad_end() + v.after,
+                horizontal,
                 mounted_rows,
                 focused,
                 pinned: pinned_rows,
@@ -537,36 +514,73 @@ impl Measurement<'_> {
                 keep_flat,
             }));
         }
+        let mut skipped_items: Vec<String> = Vec::new();
         if !self.virtual_items.is_empty() {
-            let item_plans = self.virtual_items.plan_remounts(
-                self.nodes,
-                self.path_ids,
-                self.node_index,
-                self.focused,
-                self.key_warnings,
-                self.virtual_culled,
-            );
-            plans.extend(item_plans.into_iter().map(Plan::Items));
+            let mut eligible_items = HashSet::default();
+            for path in self.virtual_items.keys() {
+                if eligibility::virtual_items_blocker(
+                    self.nodes,
+                    self.path_ids,
+                    self.node_index,
+                    self.virtuals,
+                    self.virtual_items,
+                    path,
+                )
+                .is_none()
+                {
+                    eligible_items.insert(path.to_owned());
+                } else {
+                    if let Some(&idx) = self.path_ids.get(path).and_then(|id| self.node_index.get(id)) {
+                        skipped_indices.push(idx);
+                    }
+                    skipped_items.push(path.to_owned());
+                }
+            }
+            if !eligible_items.is_empty() {
+                let item_plans = self.virtual_items.plan_remounts(
+                    self.nodes,
+                    self.path_ids,
+                    self.node_index,
+                    self.focused,
+                    self.key_warnings,
+                    self.virtual_culled,
+                    |path| eligible_items.contains(path),
+                );
+                plans.extend(item_plans.into_iter().map(Plan::Items));
+            }
+        }
+        if plans.is_empty() {
+            self.virtual_items.clear_staged();
+            return RemountOutcome::Fallback;
         }
         plans.sort_unstable_by_key(Plan::old_idx);
 
-        // If an outer list unmounts a row containing a nested virtual list, fall back to a full
-        // rebuild so pruning and exits tear down the nested list cleanly.
+        // If an outer list unmounts a row containing a nested virtual list (planned or skipped),
+        // fall back to a full rebuild so pruning and exits tear down the nested list cleanly.
         for (i, plan) in plans.iter().enumerate() {
             let Plan::List(outer) = plan else { continue };
             let outer_keys = &self.virtuals[&outer.path].keys;
+            let row_stays = |child_idx: usize| {
+                outer.mounted_indices().any(|row_i| {
+                    outer.can_reuse_row(self.nodes, self.layout, &outer_keys[row_i], row_i)
+                        && outer
+                            .mounted_rows
+                            .get(&outer_keys[row_i])
+                            .is_some_and(|&(rs, re)| rs <= child_idx && child_idx < re)
+                })
+            };
             for child in &plans[i + 1..] {
                 let child_idx = child.old_idx();
                 if child_idx >= outer.list_subtree_end {
                     break;
                 }
-                let in_staying_row = outer.range.clone().any(|row_i| {
-                    outer
-                        .mounted_rows
-                        .get(&outer_keys[row_i])
-                        .is_some_and(|&(rs, re)| rs <= child_idx && child_idx < re)
-                });
-                if !in_staying_row {
+                if !row_stays(child_idx) {
+                    self.virtual_items.clear_staged();
+                    return RemountOutcome::Fallback;
+                }
+            }
+            for &child_idx in &skipped_indices {
+                if outer.old_list_idx < child_idx && child_idx < outer.list_subtree_end && !row_stays(child_idx) {
                     self.virtual_items.clear_staged();
                     return RemountOutcome::Fallback;
                 }
@@ -578,9 +592,9 @@ impl Measurement<'_> {
             match plan {
                 Plan::List(plan) => {
                     let keys = &self.virtuals[&plan.path].keys;
-                    for row_i in plan.range.clone() {
+                    for row_i in plan.mounted_indices() {
                         let key = &keys[row_i];
-                        if plan.mounted_rows.contains_key(key) {
+                        if plan.can_reuse_row(self.nodes, self.layout, key, row_i) {
                             kept_rows.insert(crate::memo::virtual_row_tag(&plan.path, key));
                         }
                     }
@@ -594,7 +608,20 @@ impl Measurement<'_> {
                 }
             }
         }
+        for path in &skipped_virtuals {
+            if let Some(v) = self.virtuals.get(path) {
+                for key in &v.shown {
+                    kept_rows.insert(crate::memo::virtual_row_tag(path, key));
+                }
+            }
+        }
+        for path in &skipped_items {
+            for key in self.virtual_items.mounted_keys(path) {
+                kept_rows.insert(crate::memo::virtual_row_tag(path, key));
+            }
+        }
 
+        let emptied = self.panic.enabled().then(|| self.memo.emptied());
         let memo = crate::memo::enter_partial(
             std::mem::take(self.memo),
             &kept_rows,
@@ -605,12 +632,14 @@ impl Measurement<'_> {
             self.languages_gen,
             crate::theme::blends_srgb(),
             self.memo_chrome_bits(),
+            self.window_size,
             self.caret.clone(),
             self.layout_seen.clone(),
         );
         let view_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::View);
         let state = self.app.states_ref();
         let mut nested_virtual = false;
+        let mut build_rows = || {
         for plan in &mut plans {
             match plan {
                 Plan::List(plan) => {
@@ -647,17 +676,23 @@ impl Measurement<'_> {
                             plan.selection_off,
                         );
                     }
-                    for (pos, row_i) in plan.range.clone().enumerate() {
+                    let mounted_iter = plan.mounted_indices();
+                    for (pos, row_i) in mounted_iter.enumerate() {
                         let key = &v.keys[row_i];
-                        if !plan.mounted_rows.contains_key(key) {
+                        if !plan.can_reuse_row(self.nodes, self.layout, key, row_i) {
                             #[cfg(debug_assertions)]
                             v.check_append_row_key(&plan.path, row_i, self.commits, |i| (plan.rows.key)(state, i));
-                            let row = build_indexed_row(&plan.rows, state, &plan.path, key, row_i, self.key_warnings);
+                            let mut row = build_indexed_row(&plan.rows, state, &plan.path, key, row_i, self.key_warnings);
                             if row.flags.has(crate::el::ElFlags::HAS_VIRTUAL) {
                                 nested_virtual = true;
                                 break;
                             }
-                            plan.built_rows.push((pos, row));
+                            if plan.pinned_header == Some(row_i) {
+                                crate::el::virtual_rows::prepare_sticky_row(&mut row, Some((plan.pinned_top, v.pad_left, v.pad_right)));
+                            } else if v.is_sticky_header(row_i) {
+                                crate::el::virtual_rows::prepare_sticky_row(&mut row, None);
+                            }
+                            plan.built_rows.push((pos, row_i, row));
                         }
                     }
                 }
@@ -678,6 +713,14 @@ impl Measurement<'_> {
                 break;
             }
         }
+        };
+        if let Some(emptied) = emptied {
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build_rows)) {
+                drop((memo, view_time));
+                self.note_remount_panic(emptied, payload);
+                return RemountOutcome::Fallback;
+            }
+        } else { build_rows(); }
         let (memo, replayed) = memo.finish();
         drop(view_time);
         *self.memo = memo;
@@ -686,6 +729,7 @@ impl Measurement<'_> {
             return RemountOutcome::Fallback;
         }
         self.caret_read |= replayed.caret;
+        self.window_size_read |= replayed.window_size;
         for read in replayed.layout {
             layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at);
         }
@@ -693,9 +737,9 @@ impl Measurement<'_> {
         for plan in &mut plans {
             if let Plan::List(plan) = plan {
                 let v = self.virtuals.get_mut(&plan.path).unwrap();
-                plan.quiet = plan.range.clone().map(|i| v.mounts_quietly(i, self.commits)).collect();
-                for (pos, row) in &mut plan.built_rows {
-                    v.set_row_no_anchor(plan.range.start + *pos, row.cold.scroll_edges.no_anchor);
+                plan.quiet = plan.mounted_indices().map(|i| v.mounts_quietly(i, self.commits)).collect();
+                for (pos, row_i, row) in &mut plan.built_rows {
+                    v.set_row_no_anchor(*row_i, row.cold.scroll_edges.no_anchor);
                     row.flags.set(crate::el::ElFlags::VIRTUAL_MOUNT, plan.quiet[*pos]);
                 }
                 v.reanchor_if_excluded();
@@ -771,6 +815,7 @@ impl Measurement<'_> {
             return RemountOutcome::Retry;
         }
         RemountOutcome::Measured(Measured {
+            kind: relayout::CommitKind::Remount,
             layout,
             nodes,
             reduced_motion: self.reduced_motion,
@@ -779,6 +824,7 @@ impl Measurement<'_> {
             defaults: self.defaults.clone(),
             titlebar: self.titlebar,
             caret_read: self.caret_read,
+            window_size_read: Some(self.window_size_read),
             wm_state_read: None,
             primary_pointer_read: None,
             layout_reads: self.layout_reads,

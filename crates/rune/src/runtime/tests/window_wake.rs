@@ -458,6 +458,105 @@ fn full_screen_transition_and_failed_revert_keep_inset_and_memo_in_sync() {
 }
 
 #[test]
+fn full_screen_top_inset_defaults_zero_rebuilds_view_and_memos_and_scales_with_zoom() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct State {
+        builds: Rc<Cell<usize>>,
+        memo_builds: Rc<Cell<usize>>,
+        seen_method: Rc<Cell<f32>>,
+        seen_field: Rc<Cell<f32>>,
+        zoom: f32,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        cx.zoom(s.zoom);
+        s.builds.set(s.builds.get() + 1);
+        let top = cx.full_screen_top_inset();
+        s.seen_method.set(top);
+        s.seen_field.set(cx.chrome_insets().top);
+        let memo_builds = s.memo_builds.clone();
+        crate::col().size(300.0, 200.0).pt(top)
+            .child(crate::memo("header", 0, move || {
+                memo_builds.set(memo_builds.get() + 1);
+                el().size(300.0, 32.0 + top)
+            }))
+    }
+
+    let builds = Rc::new(Cell::new(0));
+    let memo_builds = Rc::new(Cell::new(0));
+    let seen_method = Rc::new(Cell::new(-1.0));
+    let seen_field = Rc::new(Cell::new(-1.0));
+    let mut rt = Runtime::new(
+        State {
+            builds: builds.clone(),
+            memo_builds: memo_builds.clone(),
+            seen_method: seen_method.clone(),
+            seen_field: seen_field.clone(),
+            zoom: 1.0,
+        },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+
+    // Defaults to 0.0 outside full screen.
+    rt.frame(0.0);
+    assert_eq!(rt.full_screen_top_inset(), 0.0);
+    assert_eq!(seen_method.get(), 0.0);
+    assert_eq!(seen_field.get(), 0.0);
+    assert_eq!(rt.presented("header").unwrap().0[1], 0.0);
+    assert_eq!((builds.get(), memo_builds.get()), (1, 1));
+
+    // Menu bar reveal updates both Cx::full_screen_top_inset() and Cx::chrome_insets().top,
+    // marks the runtime stale, re-runs the view, and invalidates memos.
+    rt.set_full_screen(true);
+    rt.set_full_screen_top_inset(52.0);
+    assert!(rt.core().stale());
+    rt.frame(1.0);
+    rt.frame(6.0);
+    assert_eq!(rt.full_screen_top_inset(), 52.0);
+    assert_eq!(seen_method.get(), 52.0);
+    assert_eq!(seen_field.get(), 52.0);
+    assert_eq!(rt.presented("header").unwrap().0[1], 52.0);
+    assert_eq!((builds.get(), memo_builds.get()), (2, 2));
+
+    // Setting the same value is a no-op (does not dirty or rebuild).
+    rt.set_full_screen_top_inset(52.0);
+    assert!(!rt.core().stale());
+
+    // Zoom divides window points into view points, matching titlebar_inset and chrome_insets.
+    rt.update(|s, _| s.zoom = 2.0);
+    rt.frame(7.0);
+    rt.frame(12.0);
+    assert_eq!(seen_method.get(), 26.0);
+    assert_eq!(seen_field.get(), 26.0);
+
+    // Setting via ChromeInsets::with_top updates both accessors and invalidates memos.
+    rt.update(|s, _| s.zoom = 1.0);
+    rt.set_chrome_insets(crate::ChromeInsets::default().with_top(28.0));
+    assert!(rt.core().stale());
+    rt.frame(13.0);
+    rt.frame(18.0);
+    assert_eq!(rt.full_screen_top_inset(), 28.0);
+    assert_eq!(seen_method.get(), 28.0);
+    assert_eq!(seen_field.get(), 28.0);
+
+    // Negative and non-finite inputs clamp to 0.0 and return content to y = 0.
+    rt.set_full_screen_top_inset(-12.0);
+    rt.frame(19.0);
+    rt.frame(24.0);
+    assert_eq!(rt.full_screen_top_inset(), 0.0);
+    assert_eq!(seen_method.get(), 0.0);
+    assert_eq!(rt.presented("header").unwrap().0[1], 0.0);
+
+    rt.set_full_screen_top_inset(f32::NAN);
+    assert!(!rt.core().stale());
+    assert_eq!(rt.full_screen_top_inset(), 0.0);
+}
+
+#[test]
 fn a_handler_that_queues_work_or_requests_a_poll_has_its_work_polled_in_the_same_frame() {
     #[derive(Default)]
     struct App { queued: Vec<u32>, done: Vec<u32>, request: bool }
@@ -483,4 +582,68 @@ fn a_handler_that_queues_work_or_requests_a_poll_has_its_work_polled_in_the_same
         assert!(rt.state.queued.is_empty());
         assert_eq!(rt.wake_deadline(), None, "request={request}: no extra wake is left armed");
     }
+}
+
+#[test]
+fn tx_window_maximized_follows_confirmed_state_across_update_poll_and_handlers() {
+    #[derive(Default)]
+    struct Seen {
+        view: bool,
+        update: bool,
+        poll: bool,
+        press: bool,
+    }
+    fn view(_: &Seen, cx: &mut Cx<Seen>) -> El {
+        let max = cx.is_maximized();
+        el().key("btn").size(60.0, 40.0).on_press_tx(move |s: &mut Seen, tx: &mut Tx| {
+            s.view = max;
+            s.press = tx.window_maximized();
+        })
+    }
+    fn poll(s: &mut Seen, _: f64, tx: &mut Tx) -> bool {
+        s.poll = tx.window_maximized();
+        false
+    }
+
+    let mut rt = Runtime::new(Seen::default(), view, (100.0, 100.0), Env::new(true, 1.0));
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+
+    // Default headless state is false across update, poll, and handlers.
+    rt.update(|s, tx| s.update = tx.window_maximized());
+    rt.pointer_down(30.0, 20.0);
+    rt.pointer_up(30.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.view && !rt.state.update && !rt.state.poll && !rt.state.press);
+
+    // Fire-and-forget toggle_maximized never flips Tx::window_maximized optimistically.
+    rt.update(|s, tx| {
+        tx.toggle_maximized();
+        s.update = tx.window_maximized();
+    });
+    assert!(!rt.state.update);
+    rt.update(|s, tx| s.update = tx.window_maximized());
+    assert!(!rt.state.update);
+
+    // Confirmed OS maximize updates Tx::window_maximized in update, poll, and element handlers.
+    rt.set_maximized(true);
+    rt.update(|s, tx| s.update = tx.window_maximized());
+    assert!(rt.state.update, "update sees confirmed maximized state immediately");
+    rt.frame(2.0 / 60.0);
+    assert!(rt.state.poll, "poll sees confirmed maximized state");
+    rt.pointer_down(30.0, 20.0);
+    rt.pointer_up(30.0, 20.0);
+    rt.frame(3.0 / 60.0);
+    assert!(rt.state.view && rt.state.press, "element handler and Cx::is_maximized agree");
+
+    // Restoring flips every reader back to false.
+    rt.set_maximized(false);
+    rt.update(|s, tx| s.update = tx.window_maximized());
+    assert!(!rt.state.update);
+    rt.frame(4.0 / 60.0);
+    assert!(!rt.state.poll);
+    rt.pointer_down(30.0, 20.0);
+    rt.pointer_up(30.0, 20.0);
+    rt.frame(5.0 / 60.0);
+    assert!(!rt.state.view && !rt.state.press);
 }

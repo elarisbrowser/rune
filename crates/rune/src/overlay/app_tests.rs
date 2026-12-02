@@ -1,4 +1,5 @@
 use super::{Overlay, OverlayHost};
+use crate::window::DriverBridge;
 use crate::compose::{Compositor, Frame};
 use crate::overlay::OverlaySpec;
 use crate::render::KIND_EFFECT;
@@ -122,20 +123,23 @@ fn overlay_inherits_app_wheel_settings_before_and_after_registration() {
     fn view(_: &(), _: &mut Cx<()>) -> El { col().size(120.0, 80.0) }
     let spec = AppSpec::new("overlay-wheel", (120.0, 80.0), || (), view);
 
-    // App::wheel_line and App::wheel_glide set before App::overlay.
-    let mut app = App::new(spec).wheel_line(60.0).wheel_glide(false);
+    // App::wheel_line, App::wheel_glide and App::wheel_curve set before App::overlay.
+    let mut app = App::new(spec).wheel_line(60.0).wheel_glide(false).wheel_curve(crate::WheelCurve::FastStart);
     let _ = app.overlay(OverlaySpec::new("before", (120.0, 80.0), view), ());
     assert_eq!(app.overlays[0].wheel_line(), Some(60.0));
     assert!(!app.overlays[0].wheel_glide());
+    assert_eq!(app.overlays[0].wheel_curve(), crate::WheelCurve::FastStart);
 
-    // App::wheel_line and App::wheel_glide set after App::overlay (and via WindowSpec).
+    // App::wheel_line, App::wheel_glide and App::wheel_curve set after App::overlay (and via WindowSpec).
     let mut app = App::new(AppSpec::new("overlay-wheel-after", (120.0, 80.0), || (), view));
     let _ = app.overlay(OverlaySpec::new("after", (120.0, 80.0), view), ());
     assert_eq!(app.overlays[0].wheel_line(), None);
     assert!(app.overlays[0].wheel_glide());
-    let window = WindowSpec::from_app("main", app).wheel_line(60.0).wheel_glide(false);
+    assert_eq!(app.overlays[0].wheel_curve(), crate::WheelCurve::Chromium);
+    let window = WindowSpec::from_app("main", app).wheel_line(60.0).wheel_glide(false).wheel_curve(crate::WheelCurve::FastStart);
     assert_eq!(window.app.overlays[0].wheel_line(), Some(60.0));
     assert!(!window.app.overlays[0].wheel_glide());
+    assert_eq!(window.app.overlays[0].wheel_curve(), crate::WheelCurve::FastStart);
 }
 
 #[test]
@@ -145,12 +149,14 @@ fn overlay_wheel_settings_override_app_in_either_order() {
     // Explicit overrides beat App settings set before App::overlay, including restoring defaults.
     let mut app = App::new(AppSpec::new("overlay-wheel-override-before", (120.0, 80.0), || (), view))
         .wheel_line(60.0)
-        .wheel_glide(false);
+        .wheel_glide(false)
+        .wheel_curve(crate::WheelCurve::FastStart);
     let _ = app.overlay(
         OverlaySpec::new("override-custom", (120.0, 80.0), view)
             .options(Default::default())
             .wheel_line(90.0)
-            .wheel_glide(true),
+            .wheel_glide(true)
+            .wheel_curve(crate::WheelCurve::Chromium),
         (),
     );
     let _ = app.overlay(
@@ -161,24 +167,29 @@ fn overlay_wheel_settings_override_app_in_either_order() {
     );
     assert_eq!(app.overlays[0].wheel_line(), Some(90.0));
     assert!(app.overlays[0].wheel_glide());
+    assert_eq!(app.overlays[0].wheel_curve(), crate::WheelCurve::Chromium);
     assert_eq!(app.overlays[1].wheel_line(), None);
     assert!(!app.overlays[1].wheel_glide());
+    assert_eq!(app.overlays[1].wheel_curve(), crate::WheelCurve::FastStart);
 
-    // Explicit overrides also survive App::wheel_line and App::wheel_glide called after App::overlay.
+    // Explicit overrides also survive App::wheel_* called after App::overlay.
     let mut app = App::new(AppSpec::new("overlay-wheel-override-after", (120.0, 80.0), || (), view));
     let _ = app.overlay(
         OverlaySpec::new("explicit", (120.0, 80.0), view)
             .options(Default::default())
             .wheel_line(0.0)
-            .wheel_glide(true),
+            .wheel_glide(true)
+            .wheel_curve(crate::WheelCurve::Chromium),
         (),
     );
     let _ = app.overlay(OverlaySpec::new("inherit", (120.0, 80.0), view), ());
-    let app = app.wheel_line(60.0).wheel_glide(false);
+    let app = app.wheel_line(60.0).wheel_glide(false).wheel_curve(crate::WheelCurve::FastStart);
     assert_eq!(app.overlays[0].wheel_line(), None);
     assert!(app.overlays[0].wheel_glide());
+    assert_eq!(app.overlays[0].wheel_curve(), crate::WheelCurve::Chromium);
     assert_eq!(app.overlays[1].wheel_line(), Some(60.0));
     assert!(!app.overlays[1].wheel_glide());
+    assert_eq!(app.overlays[1].wheel_curve(), crate::WheelCurve::FastStart);
 }
 
 #[test]
@@ -486,6 +497,7 @@ fn an_overlay_added_through_the_handle_is_built_later_for_the_handle_already_giv
         super::AppOverlayDefaults {
             font_smoothing: app.runtime.font_smoothing,
             wheel_glide: app.runtime.wheel_glide,
+            wheel_curve: app.runtime.wheel_curve,
             wheel_line: app.runtime.wheel_line,
         },
         app.runtime.emoji_family.clone(),
@@ -615,6 +627,7 @@ fn an_overlay_closed_before_build_is_skipped_and_drops_its_builder() {
         super::AppOverlayDefaults {
             font_smoothing: app.runtime.font_smoothing,
             wheel_glide: app.runtime.wheel_glide,
+            wheel_curve: app.runtime.wheel_curve,
             wheel_line: app.runtime.wheel_line,
         },
         app.runtime.emoji_family.clone(),
@@ -626,4 +639,177 @@ fn an_overlay_closed_before_build_is_skipped_and_drops_its_builder() {
     assert!(builders.into_iter().next().unwrap()(&defaults).is_none());
     assert!(!ran.load(Ordering::Acquire), "builder closure must not run after close");
     assert!(dropped.load(Ordering::Acquire), "builder closure must be dropped cleanly");
+}
+
+#[test]
+fn overlay_close_never_retains_concurrent_updates_or_cycles() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    struct LiveGuard(Arc<AtomicUsize>);
+    impl LiveGuard {
+        fn new(live: &Arc<AtomicUsize>) -> Self {
+            live.fetch_add(1, Ordering::AcqRel);
+            Self(live.clone())
+        }
+    }
+    impl Drop for LiveGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    for round in 0..300 {
+        let (_host_ref, handle) = crate::overlay::OverlayHandle::<()>::pending();
+        drop(_host_ref);
+        let live = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(2));
+
+        let worker_handle = handle.clone();
+        let worker_live = live.clone();
+        let worker_stop = stop.clone();
+        let worker_start = start.clone();
+        let worker = thread::spawn(move || {
+            worker_start.wait();
+            while !worker_stop.load(Ordering::Acquire) {
+                let held = worker_handle.clone();
+                let guard = LiveGuard::new(&worker_live);
+                worker_handle.update(move |_, _| {
+                    let _ = (&held, &guard);
+                });
+            }
+        });
+
+        start.wait();
+        for _ in 0..(round % 7) {
+            thread::yield_now();
+        }
+        handle.close();
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+
+        assert!(
+            handle.shared.updates.lock().unwrap().is_empty(),
+            "round {round}: no update may remain queued after close()"
+        );
+        assert_eq!(
+            live.load(Ordering::Acquire),
+            0,
+            "round {round}: every concurrent update closure must be dropped after close()"
+        );
+        assert_eq!(
+            Arc::strong_count(&handle.shared),
+            1,
+            "round {round}: closed handle must not retain a Shared -> updates -> handle cycle"
+        );
+    }
+}
+
+#[test]
+fn overlay_close_drops_queued_updates_outside_the_updates_lock() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ReentrantDrop {
+        handle: crate::overlay::OverlayHandle<()>,
+        dropped: Arc<AtomicBool>,
+        late_dropped: Arc<AtomicBool>,
+    }
+    impl Drop for ReentrantDrop {
+        fn drop(&mut self) {
+            struct Flag(Arc<AtomicBool>);
+            impl Drop for Flag {
+                fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+            }
+            let nested = self.handle.clone();
+            let flag = Flag(self.late_dropped.clone());
+            self.handle.update(move |_, _| {
+                let _ = (&nested, &flag);
+            });
+            self.handle.after_hidden(|_, _| panic!("re-entrant after_hidden must not run"));
+            self.handle.close();
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    let (host_ref, handle) = crate::overlay::OverlayHandle::<()>::pending();
+    drop(host_ref);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let late_dropped = Arc::new(AtomicBool::new(false));
+    let guard = ReentrantDrop {
+        handle: handle.clone(),
+        dropped: dropped.clone(),
+        late_dropped: late_dropped.clone(),
+    };
+    handle.update(move |_, _| {
+        let _ = &guard;
+    });
+
+    handle.close();
+    assert!(dropped.load(Ordering::Acquire), "queued update must drop on close");
+    assert!(late_dropped.load(Ordering::Acquire), "re-entrant update from Drop must drop immediately");
+    assert!(handle.shared.updates.lock().unwrap().is_empty());
+    assert_eq!(Arc::strong_count(&handle.shared), 1);
+}
+
+#[test]
+fn overlay_host_drop_and_terminate_close_updates_queue() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use crate::window::AnyHost;
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+    }
+
+    fn view(_: &(), _: &mut Cx<()>) -> El { col().size(120.0, 80.0) }
+    let app = AppSpec::new("host-drop-updates", (120.0, 80.0), || (), view);
+
+    // 1. terminate() closes the updates queue and drops queued + late self-referential updates.
+    let (mut host, handle) = OverlayHost::new(
+        OverlaySpec::new("term", app.size, view),
+        (),
+        &app,
+        super::AppOverlayDefaults::default(),
+    );
+    let queued_dropped = Arc::new(AtomicBool::new(false));
+    let flag = DropFlag(queued_dropped.clone());
+    let held = handle.clone();
+    handle.update(move |_, _| { let _ = (&held, &flag); });
+    host.terminate();
+    assert!(queued_dropped.load(Ordering::Acquire), "terminate must drop queued updates");
+    drop(host);
+
+    let late_dropped = Arc::new(AtomicBool::new(false));
+    let flag = DropFlag(late_dropped.clone());
+    let held = handle.clone();
+    handle.update(move |_, _| { let _ = (&held, &flag); });
+    assert!(late_dropped.load(Ordering::Acquire), "late update after terminate must drop immediately");
+    assert!(handle.shared.updates.lock().unwrap().is_empty());
+    assert_eq!(Arc::strong_count(&handle.shared), 1);
+
+    // 2. Dropping OverlayHost directly also closes the updates queue without retaining cycles.
+    let (host, handle) = OverlayHost::new(
+        OverlaySpec::new("drop", app.size, view),
+        (),
+        &app,
+        super::AppOverlayDefaults::default(),
+    );
+    let queued_dropped = Arc::new(AtomicBool::new(false));
+    let flag = DropFlag(queued_dropped.clone());
+    let held = handle.clone();
+    handle.update(move |_, _| { let _ = (&held, &flag); });
+    drop(host);
+    assert!(queued_dropped.load(Ordering::Acquire), "dropping host must drop queued updates");
+
+    let late_dropped = Arc::new(AtomicBool::new(false));
+    let flag = DropFlag(late_dropped.clone());
+    let held = handle.clone();
+    handle.update(move |_, _| { let _ = (&held, &flag); });
+    assert!(late_dropped.load(Ordering::Acquire), "late update after host drop must drop immediately");
+    assert!(handle.shared.updates.lock().unwrap().is_empty());
+    assert_eq!(Arc::strong_count(&handle.shared), 1);
 }

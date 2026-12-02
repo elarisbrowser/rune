@@ -8,7 +8,7 @@
 
 use super::geom::{self, V, nearly_equal, nearly_zero};
 use super::{El, conic_quads, map};
-use swash::zeno::{Join, Transform};
+use zeno::{Join, Transform};
 
 /// Device distance points are pushed in or out to make the soft antialiased edge.
 const AA_RADIUS: f32 = 0.5;
@@ -543,14 +543,14 @@ impl Tess {
         let Some(p0) = along(self, 0) else { return true };
         cands.push(fresh(self, 0, p0));
         dst[0] = 0;
-        for cur in 1..n - 1 {
+        for (cur, slot) in dst.iter_mut().enumerate().take(n - 1).skip(1) {
             let Some(p) = along(self, cur) else { return true };
             if !duplicate(p, cands[cands.len() - 1].pt) {
                 cands.push(fresh(self, cur, p));
             } else {
                 fuse_prior(&mut cands, last.0[cur].orig_edge);
             }
-            dst[cur] = cands.len() - 1;
+            *slot = cands.len() - 1;
         }
         let cur = n - 1;
         let Some(p) = along(self, cur) else { return true };

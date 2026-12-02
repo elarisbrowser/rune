@@ -1,7 +1,7 @@
-//! What part of a window or canvas a frame redraws (and on Windows, presents). The renderer
-//! redraws only what changed into the frame it keeps (`render::damaged`) and copies or blits it
-//! into the drawable; on Windows, the swap chain also presents only those dirty rectangles
-//! (`Present1`), which is all DWM composes again.
+//! What part of a window, overlay or canvas a frame redraws and presents. The renderer redraws
+//! only what changed into the frame it keeps (`render::damaged`) and copies or blits it into the
+//! drawable; on Windows (`Present1`) and Wayland Vulkan (`VK_KHR_incremental_present`), the
+//! swap chain also presents only those dirty rectangles, which is all the compositor takes again.
 //!
 //! What changed is the instances that differ from the last frame's. The lists' common start and
 //! end are skipped; in what's left, an instance whose bytes are in both lists didn't change (its
@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use crate::render::{INSTANCE_WORDS, Instance};
+use crate::render::{INSTANCE_WORDS, Instance, Kind};
 
 /// Above this share of the window, a frame draws all of it.
 const MOST: f32 = 0.6;
@@ -100,7 +100,6 @@ impl Damage {
     /// match, the glyph atlas has had no eviction, new rasterization or pending GPU fill since
     /// the last frame, and if CPU glyph rows are dirty (an animated icon's in-place slot write),
     /// at least one patched instance's bytes differ from the last frame's.
-    #[cfg_attr(not(any(target_os = "windows", target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn can_patch_loop(
         &self,
         instances: &[Instance],
@@ -110,6 +109,23 @@ impl Damage {
         swap: u64,
         atlas: GlyphAtlas,
     ) -> Result<(), &'static str> {
+        self.can_patch_loop_with(instances, patched, size, clear, swap, atlas, whole_frames())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn can_patch_loop_with(
+        &self,
+        instances: &[Instance],
+        patched: &[u32],
+        size: (u32, u32),
+        clear: [f32; 4],
+        swap: u64,
+        atlas: GlyphAtlas,
+        whole_frames: bool,
+    ) -> Result<(), &'static str> {
+        if whole_frames {
+            return Err("whole frames");
+        }
         if !self.current(size, clear, swap) {
             return Err("a new swap chain");
         }
@@ -125,7 +141,6 @@ impl Damage {
         Ok(())
     }
 
-    #[cfg_attr(not(any(target_os = "windows", target_arch = "wasm32", test)), allow(dead_code))]
     fn any_patched_differs(&self, instances: &[Instance], patched: &[u32]) -> bool {
         self.last.len() == instances.len()
             && patched.iter().any(|&i| {
@@ -146,6 +161,20 @@ impl Damage {
         atlas: GlyphAtlas,
         in_place: bool,
     ) -> Plan {
+        self.plan_with(instances, size, clear, swap, atlas, in_place, whole_frames())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_with(
+        &mut self,
+        instances: &[Instance],
+        size: (u32, u32),
+        clear: [f32; 4],
+        swap: u64,
+        atlas: GlyphAtlas,
+        in_place: bool,
+        whole_frames: bool,
+    ) -> Plan {
         if size.0 == 0 || size.1 == 0 {
             self.shape = None;
             return Plan::All("empty");
@@ -157,31 +186,21 @@ impl Damage {
         // refill (e.g. `rows_uploaded` or `refill_gpu_masks`) while their instance bytes stay put.
         let glyph_refill = atlas.pending_fills && atlas.rasterized == prev_rasterized;
         let (now, why) = match (
-            in_place && !whole_frames(),
+            in_place && !whole_frames,
             clear[3] == 1.0,
             prev_shape.is_some_and(|s| s.size == size && s.clear == clear && s.swap == swap),
             prev_shape.is_some_and(|s| s.atlas_resets == atlas.resets),
             !glyph_refill,
         ) {
-            (false, _, _, _, _) => (Area::All, "not in place"),
+            (false, _, _, _, _) => (Area::All, if whole_frames { "whole frames" } else { "not in place" }),
             (_, false, _, _, _) => (Area::All, "translucent clear"),
             (_, _, false, _, _) => (Area::All, "new size, colour or swap chain"),
             (_, _, _, false, _) => (Area::All, "glyph atlas reset"),
             (_, _, _, _, false) => (Area::All, "glyph atlas fill"),
             _ => {
-                let now = changed(&self.last, instances, size, &mut self.scratch);
-                self.seen = match &now { Area::Rects(r) => r.iter().copied().reduce(join), Area::All | Area::Many => None };
-                match now {
-                    Area::Rects(r) if r.is_empty() && (atlas.dirty_rows || atlas.pending_fills || atlas.rasterized != prev_rasterized) => {
-                        (Area::All, "glyph atlas")
-                    }
-                    Area::Rects(r) if r.iter().map(|r| area(*r)).sum::<u32>() as f32 > MOST * (size.0 * size.1) as f32 => {
-                        (Area::All, "most of it changed")
-                    }
-                    Area::All => (Area::All, "reordered"),
-                    Area::Many => (Area::All, "many changed"),
-                    other => (other, ""),
-                }
+                let (now, why, seen) = classify_changed(&self.last, instances, size, atlas, prev_rasterized, &mut self.scratch);
+                self.seen = seen;
+                (now, why)
             }
         };
         self.last.clear();
@@ -190,7 +209,7 @@ impl Damage {
         self.atlas_rasterized = atlas.rasterized;
         match now {
             Area::All | Area::Many => Plan::All(why),
-            // Nothing changed: one pixel keeps the present, which DWM composes again as is.
+            // Nothing changed: one pixel keeps the present, which DWM/Wayland composes again as is.
             Area::Rects(r) if r.is_empty() => Plan::Part { draw: vec![[0, 0, 1, 1]], present: vec![[0, 0, 1, 1]] },
             Area::Rects(r) => Plan::Part {
                 draw: r.iter().map(|r| [r[0], r[1], r[2] - r[0], r[3] - r[1]]).collect(),
@@ -205,23 +224,195 @@ impl Damage {
     /// The last frame drew into swap chain `swap` at this size and clear colour: a frame may draw
     /// and present only part of it. False after `reset` or a configure (a new swap chain), so its
     /// first frame, loop-only or not, goes through `plan` and draws whole.
-    #[cfg_attr(not(any(target_os = "windows", target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn current(&self, size: (u32, u32), clear: [f32; 4], swap: u64) -> bool {
         self.shape.is_some_and(|s| s.size == size && s.clear == clear && s.swap == swap)
     }
 
     /// A loop-only frame changed only `patched` (ascending) and drew them where they were and
     /// are (`Renderer::arm_loop` / `Renderer::arm_cycle`): the next frame compares with them.
-    #[cfg_attr(not(any(target_os = "windows", target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn patched(&mut self, instances: &[Instance], patched: &[u32]) {
         if self.last.len() != instances.len() { self.shape = None; return; }
         for &i in patched { self.last[i as usize] = instances[i as usize]; }
     }
 }
-/// `RUNE_WHOLE_FRAMES=1`: every frame draws whole, to check partial frames against.
-fn whole_frames() -> bool {
+fn classify_changed(
+    last: &[Instance],
+    instances: &[Instance],
+    size: (u32, u32),
+    atlas: GlyphAtlas,
+    prev_rasterized: u64,
+    scratch: &mut Scratch,
+) -> (Area, &'static str, Option<[u32; 4]>) {
+    let now = changed(last, instances, size, scratch);
+    let seen = match &now { Area::Rects(r) => r.iter().copied().reduce(join), Area::All | Area::Many => None };
+    let (out, why) = match now {
+        Area::Rects(r) if r.is_empty() && (atlas.dirty_rows || atlas.pending_fills || atlas.rasterized != prev_rasterized) => {
+            (Area::All, "glyph atlas")
+        }
+        Area::Rects(r) if r.iter().map(|r| u64::from(area(*r))).sum::<u64>() as f32 > MOST * (u64::from(size.0) * u64::from(size.1)) as f32 => {
+            (Area::All, "most of it changed")
+        }
+        Area::All => (Area::All, "reordered"),
+        Area::Many => (Area::All, "many changed"),
+        other => (other, ""),
+    };
+    (out, why, seen)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PresentShape {
+    size: (u32, u32),
+    swap: u64,
+    atlas_resets: u64,
+    fade_stops: [u32; 2],
+}
+
+/// Per-frame state needed by [`PresentDamage`] to decide whether a whole-drawn surface (such as a
+/// transparent Wayland layer-shell overlay) can present only changed rectangles.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(any(test, all(unix, not(target_vendor = "apple"), not(target_os = "android")))), allow(dead_code))]
+pub(crate) struct PresentInput {
+    pub(crate) size: (u32, u32),
+    pub(crate) swap: u64,
+    pub(crate) fade_stops: [f32; 2],
+    pub(crate) atlas: GlyphAtlas,
+    /// True only when this frame's pixels are described by its instances alone (not prewarm,
+    /// no alpha pass, no dirty image pages, no compositor, and `Renderer::redraws_in_place(false)`).
+    pub(crate) instances_only: bool,
+}
+
+/// Present-only damage planner for Wayland layer-shell overlays whose swap chain advertises
+/// `VK_KHR_incremental_present`. Frames are still drawn whole; this compares each presented frame
+/// against the last presented frame whose pixels were described purely by its instances.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+#[cfg_attr(not(any(test, all(unix, not(target_vendor = "apple"), not(target_os = "android")))), allow(dead_code))]
+pub(crate) struct PresentDamage {
+    last: Vec<Instance>,
+    shape: Option<PresentShape>,
+    atlas_rasterized: u64,
+    scratch: Scratch,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(test, all(unix, not(target_vendor = "apple"), not(target_os = "android")))), allow(dead_code))]
+impl PresentDamage {
+    /// Plans the dirty rectangles (`[left, top, right, bottom]` each) for the frame about to
+    /// present and records it as the new presented baseline. Returns `None` for a whole present.
+    #[cfg_attr(not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))), allow(dead_code))]
+    pub(crate) fn plan_and_commit(&mut self, instances: &[Instance], input: PresentInput) -> Option<Vec<[i32; 4]>> {
+        self.plan_and_commit_with(instances, input, whole_frames())
+    }
+
+    pub(crate) fn plan_and_commit_with(
+        &mut self,
+        instances: &[Instance],
+        input: PresentInput,
+        whole_frames: bool,
+    ) -> Option<Vec<[i32; 4]>> {
+        if input.size.0 == 0 || input.size.1 == 0 || whole_frames || !input.instances_only {
+            self.reset();
+            return None;
+        }
+        let fade_bits = |v: f32| if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() };
+        let shape = PresentShape {
+            size: input.size,
+            swap: input.swap,
+            atlas_resets: input.atlas.resets,
+            fade_stops: [fade_bits(input.fade_stops[0]), fade_bits(input.fade_stops[1])],
+        };
+        let prev_shape = self.shape;
+        let prev_rasterized = self.atlas_rasterized;
+        let glyph_refill = input.atlas.pending_fills && input.atlas.rasterized == prev_rasterized;
+        let now = if prev_shape.is_some_and(|s| s == shape) && !glyph_refill {
+            classify_changed(&self.last, instances, input.size, input.atlas, prev_rasterized, &mut self.scratch).0
+        } else {
+            Area::All
+        };
+        self.last.clear();
+        self.last.extend_from_slice(instances);
+        self.shape = Some(shape);
+        self.atlas_rasterized = input.atlas.rasterized;
+        match now {
+            Area::All | Area::Many => None,
+            // Nothing changed: one pixel keeps the present narrow instead of an empty whole-frame hint.
+            Area::Rects(r) if r.is_empty() => Some(vec![[0, 0, 1, 1]]),
+            Area::Rects(r) => Some(r.iter().map(|r| r.map(|v| v as i32)).collect()),
+        }
+    }
+
+    /// Drops the recorded presented baseline so the next frame presents whole.
+    pub(crate) fn reset(&mut self) {
+        self.shape = None;
+        self.last.clear();
+    }
+}
+
+/// Automatically builds a [`PresentDamage`] planner for a Wayland layer-shell overlay when its
+/// swap chain advertises `VK_KHR_incremental_present` and `RUNE_WHOLE_FRAMES=1` is not set.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))), allow(dead_code))]
+pub(crate) fn overlay_present_damage(is_layer: bool, surface_presents_rects: bool) -> Option<PresentDamage> {
+    overlay_present_damage_with(is_layer, surface_presents_rects, whole_frames())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(test, all(unix, not(target_vendor = "apple"), not(target_os = "android")))), allow(dead_code))]
+pub(crate) fn overlay_present_damage_with(
+    is_layer: bool,
+    surface_presents_rects: bool,
+    whole_frames: bool,
+) -> Option<PresentDamage> {
+    (is_layer && surface_presents_rects && !whole_frames).then(PresentDamage::default)
+}
+
+/// Bridge into the vendored `wgpu-hal` Vulkan incremental-present hooks
+/// (`wgpu_hal::vulkan::Surface::{presents_rects, set_present_rects}`), using the `without_patch`
+/// trait fallback so downstream workspaces without `[patch.crates-io]` still compile and stay whole.
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+#[allow(unsafe_code)]
+pub(crate) mod vulkan_present {
+    // Unused when the vendored wgpu-hal's inherent methods take the call.
+    #[allow(unused_imports)]
+    use without_patch::PresentRects as _;
+
+    mod without_patch {
+        #[allow(dead_code)]
+        pub(super) trait PresentRects {
+            fn presents_rects(&self) -> bool { false }
+            fn set_present_rects(&self, _rects: &[[i32; 4]]) {}
+        }
+
+        impl PresentRects for wgpu::hal::vulkan::Surface {}
+    }
+
+    pub(crate) fn presents_rects(surface: &wgpu::Surface<'_>) -> bool {
+        // SAFETY: borrows the Vulkan HAL surface handle only to query swapchain support.
+        unsafe { surface.as_hal::<wgpu::hal::api::Vulkan>() }.is_some_and(|hal| {
+            let hal: &wgpu::hal::vulkan::Surface = &hal;
+            hal.presents_rects()
+        })
+    }
+
+    pub(crate) fn set_present_rects(surface: &wgpu::Surface<'_>, rects: &[[i32; 4]]) {
+        // SAFETY: borrows the Vulkan HAL surface handle only to stage dirty rects for the next present.
+        if let Some(hal) = unsafe { surface.as_hal::<wgpu::hal::api::Vulkan>() } {
+            let hal: &wgpu::hal::vulkan::Surface = &hal;
+            hal.set_present_rects(rects);
+        }
+    }
+}
+
+/// `RUNE_WHOLE_FRAMES=1`: every frame draws and presents whole, to check partial frames against.
+pub(crate) fn whole_frames() -> bool {
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *WHOLE.get_or_init(|| std::env::var_os("RUNE_WHOLE_FRAMES").is_some_and(|v| v == "1"))
+    *WHOLE.get_or_init(|| parse_whole_frames(std::env::var_os("RUNE_WHOLE_FRAMES").as_deref()))
+}
+
+fn parse_whole_frames(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
 }
 
 type Counts = HashMap<u64, (i32, usize), BuildHasherDefault<Hashed>>;
@@ -259,22 +450,30 @@ pub(super) struct Scratch {
     new: Vec<u64>,
     counts: Counts,
     each: Vec<[u32; 4]>,
+    old_layers: Vec<u64>,
+    new_layers: Vec<u64>,
+    clip_stack: Vec<[u32; 4]>,
 }
 
-fn changed(old: &[Instance], new: &[Instance], size: (u32, u32), s: &mut Scratch) -> Area {
+fn changed(old_full: &[Instance], new_full: &[Instance], size: (u32, u32), s: &mut Scratch) -> Area {
     fn bytes(i: &Instance) -> &[u8] { bytemuck::bytes_of(i) }
-    let start = old.iter().zip(new).take_while(|(a, b)| bytes(a) == bytes(b)).count();
-    let end = old[start..].iter().rev().zip(new[start..].iter().rev()).take_while(|(a, b)| bytes(a) == bytes(b)).count();
-    let (old, new) = (&old[start..old.len() - end], &new[start..new.len() - end]);
+    let start = old_full.iter().zip(new_full).take_while(|(a, b)| bytes(a) == bytes(b)).count();
+    let end = old_full[start..].iter().rev().zip(new_full[start..].iter().rev()).take_while(|(a, b)| bytes(a) == bytes(b)).count();
+    let (old, new) = (&old_full[start..old_full.len() - end], &new_full[start..new_full.len() - end]);
     // Per distinct instance: how many more the old list has than the new, and one of them.
     s.counts.clear();
     s.old.clear();
     s.old.extend(old.iter().map(hash));
     s.new.clear();
     s.new.extend(new.iter().map(hash));
-    for (i, h) in s.old.iter().enumerate() { s.counts.entry(*h).or_insert((0, i)).0 += 1; }
+    let mut has_layer = false;
+    for (i, h) in s.old.iter().enumerate() {
+        if matches!(old[i].kind(), Some(Kind::Layer | Kind::LayerEnd)) { has_layer = true; }
+        s.counts.entry(*h).or_insert((0, i)).0 += 1;
+    }
     let mut added = 0;
     for (i, h) in s.new.iter().enumerate() {
+        if matches!(new[i].kind(), Some(Kind::Layer | Kind::LayerEnd)) { has_layer = true; }
         let count = &mut s.counts.entry(*h).or_insert((0, old.len() + i)).0;
         *count -= 1;
         if *count < 0 { added += 1; }
@@ -282,19 +481,67 @@ fn changed(old: &[Instance], new: &[Instance], size: (u32, u32), s: &mut Scratch
     }
     // The instances both lists have, in order: drawn in another order, anything may have changed.
     let counts = &s.counts;
-    let mut j = 0;
-    for &h in &s.old {
-        if counts[&h].0 != 0 { continue; }
-        if j < s.new.len() && s.new[j] == h { j += 1; continue; }
-        while j < s.new.len() && counts[&s.new[j]].0 != 0 { j += 1; }
-        if j >= s.new.len() || s.new[j] != h { return Area::All; }
-        j += 1;
-    }
-    if s.new[j..].iter().any(|h| counts[h].0 == 0) { return Area::All; }
-    // In reading order, so neighbours gather before rectangles run out.
     s.each.clear();
-    s.each.extend(counts.values().filter(|(n, _)| *n != 0)
-        .filter_map(|(_, at)| bounds(if *at < old.len() { &old[*at] } else { &new[*at - old.len()] }, size)));
+    if !has_layer {
+        let mut j = 0;
+        for &h in &s.old {
+            if counts[&h].0 != 0 { continue; }
+            if j < s.new.len() && s.new[j] == h { j += 1; continue; }
+            while j < s.new.len() && counts[&s.new[j]].0 != 0 { j += 1; }
+            if j >= s.new.len() || s.new[j] != h { return Area::All; }
+            j += 1;
+        }
+        if s.new[j..].iter().any(|h| counts[h].0 == 0) { return Area::All; }
+    } else {
+        s.old_layers.clear();
+        s.new_layers.clear();
+        let (mut old_base, mut new_base) = (0i32, 0i32);
+        let mut j = 0;
+        for (i, &h) in s.old.iter().enumerate() {
+            if counts[&h].0 != 0 {
+                step_layer_stack(&old[i], h, &mut old_base, &mut s.old_layers);
+                continue;
+            }
+            while j < s.new.len() && counts[&s.new[j]].0 != 0 {
+                step_layer_stack(&new[j], s.new[j], &mut new_base, &mut s.new_layers);
+                j += 1;
+            }
+            if j >= s.new.len() || s.new[j] != h { return Area::All; }
+            if (old_base != new_base || s.old_layers != s.new_layers)
+                && let Some(r) = bounds(&old[i], size)
+            {
+                s.each.push(r);
+            }
+            step_layer_stack(&old[i], h, &mut old_base, &mut s.old_layers);
+            step_layer_stack(&new[j], s.new[j], &mut new_base, &mut s.new_layers);
+            j += 1;
+        }
+        for (k, &h) in s.new[j..].iter().enumerate() {
+            if counts[&h].0 == 0 { return Area::All; }
+            step_layer_stack(&new[j + k], h, &mut new_base, &mut s.new_layers);
+        }
+        if old_base != new_base
+            || (s.old_layers != s.new_layers
+                && s.old_layers.iter().all(|h| counts[h].0 == 0)
+                && s.new_layers.iter().all(|h| counts[h].0 == 0))
+        {
+            return Area::All;
+        }
+    }
+    // In reading order, so neighbours gather before rectangles run out.
+    s.each.extend(counts.values().filter(|(n, _)| *n != 0).filter_map(|(_, at)| {
+        let inst = if *at < old.len() { &old[*at] } else { &new[*at - old.len()] };
+        if inst.kind() == Some(Kind::Layer) { return None; }
+        bounds(inst, size)
+    }));
+    // A changed group marker composites its entire scope (including shadows, overflowing children,
+    // and nested groups), which may extend past the trimmed middle slice into the common suffix.
+    if has_layer
+        && (!expand_changed_layers(old_full, start, &s.old, counts, size, &mut s.clip_stack, &mut s.each)
+            || !expand_changed_layers(new_full, start, &s.new, counts, size, &mut s.clip_stack, &mut s.each))
+    {
+        return Area::All;
+    }
     // A scrolled list changes thousands of instances over most of the window: their union says
     // so (the plan draws whole above `MOST`) without gathering them into rectangles.
     if s.each.len() > 256 && let Some(all) = s.each.iter().copied().reduce(join) && area(all) as f32 > MOST * (size.0 * size.1) as f32 {
@@ -304,6 +551,100 @@ fn changed(old: &[Instance], new: &[Instance], size: (u32, u32), s: &mut Scratch
     let mut rects = Vec::new();
     for r in s.each.iter().copied() { add(&mut rects, r); }
     Area::Rects(rects)
+}
+
+fn step_layer_stack(inst: &Instance, h: u64, base_depth: &mut i32, stack: &mut Vec<u64>) {
+    match inst.kind() {
+        Some(Kind::Layer) => stack.push(h),
+        Some(Kind::LayerEnd) => *base_depth -= i32::from(stack.pop().is_none()),
+        _ => {}
+    }
+}
+
+/// Adds the clipped bounds of every instance inside each changed `Kind::Layer` scope in
+/// `full[start..start + hashes.len()]`. Returns `false` if a changed layer is unclosed.
+fn expand_changed_layers(
+    full: &[Instance],
+    start: usize,
+    hashes: &[u64],
+    counts: &Counts,
+    size: (u32, u32),
+    clip_stack: &mut Vec<[u32; 4]>,
+    each: &mut Vec<[u32; 4]>,
+) -> bool {
+    let mut i = 0;
+    while i < hashes.len() {
+        let idx = start + i;
+        if full[idx].kind() == Some(Kind::Layer) && counts[&hashes[i]].0 != 0 {
+            let Some(end_idx) = push_layer_scope_bounds(full, idx, size, clip_stack, each) else {
+                return false;
+            };
+            // Everything inside `idx..=end_idx` (including any nested changed layers) is
+            // already covered; jump past it so each instance is scanned at most once.
+            i = (end_idx + 1).saturating_sub(start);
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+/// Walks from `Kind::Layer` at `full[begin]` to its matching `Kind::LayerEnd`, pushing the
+/// bounds of every instance in the scope intersected with the active layer clip stack.
+/// Returns the index of the matching `Kind::LayerEnd`, or `None` if unclosed.
+fn push_layer_scope_bounds(
+    full: &[Instance],
+    begin: usize,
+    size: (u32, u32),
+    clip_stack: &mut Vec<[u32; 4]>,
+    each: &mut Vec<[u32; 4]>,
+) -> Option<usize> {
+    clip_stack.clear();
+    let outer_clip = clip_bounds(full[begin].clip, size);
+    clip_stack.push(outer_clip);
+    if let Some(r) = bounds(&full[begin], size).and_then(|r| intersect_rect(r, outer_clip)) {
+        each.push(r);
+    }
+    for (k, inst) in full.iter().enumerate().skip(begin + 1) {
+        match inst.kind() {
+            Some(Kind::Layer) => {
+                let parent_clip = *clip_stack.last().unwrap();
+                let next_clip = intersect_rect(parent_clip, clip_bounds(inst.clip, size)).unwrap_or([0; 4]);
+                clip_stack.push(next_clip);
+                if let Some(r) = bounds(inst, size).and_then(|r| intersect_rect(r, next_clip)) {
+                    each.push(r);
+                }
+            }
+            Some(Kind::LayerEnd) => {
+                clip_stack.pop();
+                if clip_stack.is_empty() {
+                    return Some(k);
+                }
+            }
+            _ => {
+                let active_clip = *clip_stack.last().unwrap();
+                if let Some(r) = bounds(inst, size).and_then(|r| intersect_rect(r, active_clip)) {
+                    each.push(r);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Pixel bounds of a layer marker's clip rect (with the same 1 px margin as `bounds`),
+/// or `[0; 4]` when empty.
+fn clip_bounds(c: [f32; 4], size: (u32, u32)) -> [u32; 4] {
+    let x0 = (c[0] - 1.0).floor().max(0.0).min(size.0 as f32);
+    let y0 = (c[1] - 1.0).floor().max(0.0).min(size.1 as f32);
+    let x1 = (c[2] + 1.0).ceil().max(0.0).min(size.0 as f32);
+    let y1 = (c[3] + 1.0).ceil().max(0.0).min(size.1 as f32);
+    if x1 > x0 && y1 > y0 { [x0 as u32, y0 as u32, x1 as u32, y1 as u32] } else { [0; 4] }
+}
+
+fn intersect_rect(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
+    let r = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
+    (r[2] > r[0] && r[3] > r[1]).then_some(r)
 }
 /// Adds `r` to `rects`: into one it touches, or as its own until there are `RECTS`, then into
 /// the one it grows least.
@@ -333,7 +674,7 @@ fn bounds(i: &Instance, size: (u32, u32)) -> Option<[u32; 4]> {
     let c = i.clip;
     let (x0, y0) = ((x0.max(c[0]) - 1.0).floor().max(0.0), (y0.max(c[1]) - 1.0).floor().max(0.0));
     let (x1, y1) = ((x1.min(c[2]) + 1.0).ceil().min(size.0 as f32), (y1.min(c[3]) + 1.0).ceil().min(size.1 as f32));
-    (x1 > x0 && y1 > y0).then(|| [x0 as u32, y0 as u32, x1 as u32, y1 as u32])
+    (x1 > x0 && y1 > y0).then_some([x0 as u32, y0 as u32, x1 as u32, y1 as u32])
 }
 
 fn area(r: [u32; 4]) -> u32 { (r[2] - r[0]) * (r[3] - r[1]) }

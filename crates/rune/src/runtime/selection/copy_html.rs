@@ -110,11 +110,11 @@ impl RuntimeCore {
                         || self.tree.nodes.get(j + 1).and_then(|n| n.text.as_ref()).is_some_and(|t| { let c = t.content_str(); c.trim_end_matches('.').chars().all(|ch| ch.is_ascii_digit()) && !c.is_empty() });
                     return Block::Item { list, item: j, ordered };
                 }
-                "cell" | "columnheader" | "rowheader" => {
+                "cell" | "gridcell" | "columnheader" | "rowheader" => {
                     let ancestors = || std::iter::successors(self.tree.nodes[j].parent, |&p| self.tree.nodes[p].parent);
                     let row = ancestors().find(|&p| role(p) == "row").unwrap_or(j);
-                    let table = ancestors().find(|&p| role(p) == "table").unwrap_or(row);
-                    return Block::Cell { table, row, cell: j, head: role(j) != "cell" };
+                    let table = ancestors().find(|&p| matches!(role(p), "table" | "grid")).unwrap_or(row);
+                    return Block::Cell { table, row, cell: j, head: !matches!(role(j), "cell" | "gridcell") };
                 }
                 _ => {}
             }
@@ -244,7 +244,7 @@ fn inline_html(spec: &crate::el::TextSpec, a: usize, b: usize) -> String {
     let mut link_idx = 0usize;
 
     let mut out = String::new();
-    let mut href: Option<&str> = None;
+    let mut href: Option<String> = None;
     for w in cuts.windows(2) {
         let (s, e) = (w[0], w[1]);
         while mark_idx < marks.len() && marks[mark_idx].0 <= s {
@@ -289,13 +289,11 @@ fn inline_html(spec: &crate::el::TextSpec, a: usize, b: usize) -> String {
         let italic = mark_counts[1] > 0;
         let code = mark_counts[2] > 0;
         let struck = mark_counts[3] > 0;
-        let link = active_link_ids
-            .first()
-            .map(|&idx| links[idx].id.as_str())
-            .filter(|id| id.contains("://") || id.starts_with("mailto:"));
+        // The first-listed link here, where its `Link::href` (or a web or mail id) goes.
+        let link = active_link_ids.first().and_then(|&idx| spec.resolved_link_href(&links[idx], crate::el::LinkIds::Absolute));
         if href != link {
             if href.is_some() { out.push_str("</a>"); }
-            if let Some(h) = link { write!(out, "<a href=\"{}\">", escape(h)).ok(); }
+            if let Some(h) = &link { write!(out, "<a href=\"{}\">", escape(h)).ok(); }
             href = link;
         }
         let mut piece = escape(&text).replace('\n', "<br>");

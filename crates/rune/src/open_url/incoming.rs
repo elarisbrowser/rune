@@ -38,6 +38,9 @@ pub(crate) type OnOpenUrl<S> = fn(&mut S, &str, &mut Tx);
 /// `App::on_open_files`'s hook.
 pub(crate) type OnOpenFiles<S> = fn(&mut S, &[PathBuf], &mut Tx);
 
+/// `App::on_open_args`'s hook.
+pub(crate) type OnOpenArgs<S> = Box<dyn Fn(&mut S, super::instance::LaunchArgs, &mut Tx)>;
+
 type Sink<T> = Arc<dyn Fn(T) + Send + Sync>;
 
 /// The platform's incoming-open handler.
@@ -132,21 +135,29 @@ impl<T: Send + 'static> Inbox<T> {
     /// A delivery arrived: to the first listener, kept before one exists, else dropped.
     #[cfg_attr(not(any(test, target_os = "macos", target_os = "windows", target_os = "linux")), allow(dead_code))]
     pub(crate) fn receive(&self, item: T) {
+        let _ = self.try_receive(item);
+    }
+
+    /// Like [`receive`](Self::receive), returning `true` if the item was delivered to an active
+    /// listener or kept before [`settle`](Self::settle), and `false` if it was dropped.
+    #[cfg_attr(not(any(test, target_os = "macos", target_os = "windows", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn try_receive(&self, item: T) -> bool {
         let sink = {
             let mut state = self.state.lock().unwrap();
             match &mut state.funnel {
                 Funnel::Unprepared { kept } | Funnel::Launch { kept } => {
                     kept.push(item);
-                    return;
+                    return true;
                 }
                 Funnel::Listening { listeners } => match listeners.first() {
                     Some((_, sink)) => sink.clone(),
-                    None => return,
+                    None => return false,
                 },
-                Funnel::Closed => return,
+                Funnel::Closed => return false,
             }
         };
         sink(item);
+        true
     }
 }
 
@@ -174,6 +185,17 @@ impl Inbox<String> {
             });
         }))
     }
+
+    /// Sends CoreSpotlight item identifiers to `app`'s `on_spotlight_open` hook while the returned
+    /// guard lives, after any identifiers kept before the window started, if the app has the hook.
+    #[inline]
+    pub(crate) fn listen_spotlight<S: 'static>(&'static self, app: &App<S>, glue: &dyn Glue) -> Option<Listening<String>> {
+        app.on_spotlight_open.as_ref()?;
+        let core = app.shared.core.clone();
+        self.listen_sink(glue, Arc::new(move |id: String| {
+            core.push_spotlight_open(id);
+        }))
+    }
 }
 
 impl Inbox<Vec<PathBuf>> {
@@ -194,6 +216,19 @@ impl Inbox<Vec<PathBuf>> {
     }
 }
 
+impl Inbox<super::instance::LaunchArgs> {
+    /// Sends secondary-instance launch payloads to `app`'s `on_open_args` hook while the returned
+    /// guard lives, after any payloads kept before the window started, if the app has the hook.
+    #[inline]
+    pub(crate) fn listen_args<S: 'static>(&'static self, app: &App<S>, glue: &dyn Glue) -> Option<Listening<super::instance::LaunchArgs>> {
+        app.on_open_args.as_ref()?;
+        let core = app.shared.core.clone();
+        self.listen_sink(glue, Arc::new(move |launch: super::instance::LaunchArgs| {
+            core.push_open_args(launch);
+        }))
+    }
+}
+
 /// A window's place among one inbox's listeners; dropping it stops deliveries to that window.
 pub(crate) struct Listening<T: Send + 'static = String> {
     inbox: &'static Inbox<T>,
@@ -210,15 +245,22 @@ impl<T: Send + 'static> Drop for Listening<T> {
     }
 }
 
-/// A window's place among the listeners for links (`App::on_open_url`) and files
-/// (`App::on_open_files`), held by its host; dropping it stops its deliveries.
+/// A window's place among the listeners for links (`App::on_open_url`), files
+/// (`App::on_open_files`), forwarded secondary-instance arguments (`App::on_open_args`), and
+/// CoreSpotlight opens (`App::on_spotlight_open`), held by its host; dropping it stops its
+/// deliveries.
+#[derive(Default)]
 pub(crate) struct Listeners {
     _urls: Option<Listening<String>>,
     _files: Option<Listening<Vec<PathBuf>>>,
+    _args: Option<Listening<super::instance::LaunchArgs>>,
+    _spotlight: Option<Listening<String>>,
 }
 
 static INBOX: Inbox<String> = Inbox::new();
 static FILES_INBOX: Inbox<Vec<PathBuf>> = Inbox::new();
+static ARGS_INBOX: Inbox<super::instance::LaunchArgs> = Inbox::new();
+static SPOTLIGHT_INBOX: Inbox<String> = Inbox::new();
 
 struct NativeUrl;
 
@@ -236,10 +278,41 @@ impl Glue for NativeFiles {
     fn remove(&self) { platform::files_remove() }
 }
 
+struct NativeArgs;
+
+impl Glue for NativeArgs {
+    fn handled_elsewhere(&self) -> bool { false }
+    fn install(&self) -> bool { cfg!(any(target_os = "windows", target_os = "linux", target_os = "macos")) }
+    fn remove(&self) {}
+}
+
+struct NativeSpotlight;
+
+impl Glue for NativeSpotlight {
+    fn handled_elsewhere(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        { crate::spotlight::macos::delegate_handled_elsewhere() }
+        #[cfg(not(target_os = "macos"))]
+        { false }
+    }
+    fn install(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        { crate::spotlight::macos::install_delegate() }
+        #[cfg(not(target_os = "macos"))]
+        { false }
+    }
+    fn remove(&self) {
+        #[cfg(target_os = "macos")]
+        crate::spotlight::macos::remove_delegate();
+    }
+}
+
 /// Before the event loop starts (see the module docs).
 pub(crate) fn prepare() {
     INBOX.prepare(&NativeUrl);
     FILES_INBOX.prepare(&NativeFiles);
+    ARGS_INBOX.prepare(&NativeArgs);
+    SPOTLIGHT_INBOX.prepare(&NativeSpotlight);
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         let (links, files) = super::instance::launch_arguments();
@@ -262,11 +335,26 @@ pub(crate) fn receive(url: String) { INBOX.receive(url); }
 #[cfg(target_os = "linux")]
 pub(crate) fn receive_files(paths: Vec<PathBuf>) { FILES_INBOX.receive(paths); }
 
-/// For a starting window: its app's links and opened files, while the guard lives.
+/// Raw arguments and caller `cwd` from a secondary launch (`single_instance`). Returns `true` if a
+/// window listening with `App::on_open_args` took the payload (or it was buffered before startup
+/// settled), `false` if no window listens.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+pub(crate) fn receive_args(launch: super::instance::LaunchArgs) -> bool { ARGS_INBOX.try_receive(launch) }
+
+/// A CoreSpotlight item identifier from `application:continueUserActivity:restorationHandler:`.
+/// Returns `true` if a window listening with `App::on_spotlight_open` took the identifier (or it
+/// was buffered before startup settled), `false` if no window listens.
+#[cfg(target_os = "macos")]
+pub(crate) fn receive_spotlight_open(id: String) -> bool { SPOTLIGHT_INBOX.try_receive(id) }
+
+/// For a starting window: its app's links, opened files, forwarded secondary-instance arguments,
+/// and CoreSpotlight opens, while the guard lives.
 pub(crate) fn listen<S: 'static>(app: &App<S>) -> Listeners {
     Listeners {
         _urls: INBOX.listen(app, &NativeUrl),
         _files: FILES_INBOX.listen_files(app, &NativeFiles),
+        _args: ARGS_INBOX.listen_args(app, &NativeArgs),
+        _spotlight: SPOTLIGHT_INBOX.listen_spotlight(app, &NativeSpotlight),
     }
 }
 
@@ -274,6 +362,8 @@ pub(crate) fn listen<S: 'static>(app: &App<S>) -> Listeners {
 pub(crate) fn settle() {
     INBOX.settle(&NativeUrl);
     FILES_INBOX.settle(&NativeFiles);
+    ARGS_INBOX.settle(&NativeArgs);
+    SPOTLIGHT_INBOX.settle(&NativeSpotlight);
 }
 
 #[cfg(target_os = "macos")]

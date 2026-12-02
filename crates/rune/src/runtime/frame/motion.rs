@@ -15,6 +15,7 @@ impl RuntimeCore {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn loops_shown(&self) -> bool {
         (!self.reduced_motion && self.paint.animated_icons_shown())
+            || self.paint.shader_clocks_active()
             || self.tree.nodes.iter().enumerate().any(|(i, n)| n.looping.is_some() && self.paint.was_seen(i, false) && self.motion.loop_active(n.id, self.scene.store().node_time(n.id)))
     }
 
@@ -123,18 +124,22 @@ impl RuntimeCore {
         if self.fill_text() { animating = true; sources |= AnimSource::TEXT_FILL; }
         let mut source = |on: bool, bit: u16| { if on { sources |= bit; } on };
         self.begin_exit_mask();
-        animating |= self.build();
+        let mut build_anim = self.build();
         // Compensate drawn motion, leaving unrelated layout and growth springs alone.
         for _ in 0..3 {
             if !self.follow_keeps() { break; }
-            animating |= self.build();
+            build_anim |= self.build();
         }
         self.finish_keeps();
         self.paint.drawn_rect_wrote = self.write_drawn_rects();
-        animating |= self.paint.drawn_rect_wrote;
+        animating |= build_anim | self.paint.drawn_rect_wrote;
         // A selection's edge scroll stepped: it follows the pointer over this layout, and shows.
         let edge = self.laid_edge_scroll(app);
-        if edge.repaint { animating |= self.build(); }
+        if edge.repaint {
+            let repaint_anim = self.build();
+            build_anim |= repaint_anim;
+            animating |= repaint_anim;
+        }
         animating |= edge.queued;
         self.laid_autoscroll();
         self.report_at_bottom();
@@ -144,16 +149,32 @@ impl RuntimeCore {
         // A report waits for the next frame: draw one to deliver it.
         animating |= self.report_drawn() | self.report_visible() | lock_changed;
         self.end_exit_mask();
+        // A track that `build` itself started (such as a hover let go by landing layout) is in the
+        // store now even though the tick ran before `build`: fold it into `sources` / `waits` so
+        // traces, `reveal_fps`, and `loop_step` see it before the next frame.
+        if self.scene.store().running() {
+            waits = self.scene.store().waiting_until();
+            if waits.is_none() {
+                animating |= source(true, AnimSource::TRACKS);
+            }
+        } else if build_anim {
+            // `build` changed an interaction track immediately (e.g. `scene.set`) or queued work
+            // after painting: the next frame must repaint instead of taking a loop-only step.
+            self.paint.note_cycle_other_deadline();
+        }
         self.motion.record_rewind(self.clock, self.viewport, &self.tree.nodes, &self.paint);
         animating |= source(self.motion.loops_active(), AnimSource::LOOP);
         animating |= source(self.paint.scale_settling(), AnimSource::SCALE_SETTLE);
         animating |= source(self.paint.videos_active(), AnimSource::VIDEO);
         animating |= source(self.paint.animated_icons(), AnimSource::ICON_ANIM);
+        animating |= source(self.paint.shader_clocks_active(), AnimSource::SHADER_CLOCK);
         let flights_active = self.paint.draw_text_flights(
             self.motion.flights_mut(), &self.tree.nodes, &self.scene, &mut self.text, &mut self.images,
             &mut self.instances, self.env.scale, self.t, self.reduced_motion, self.viewport,
         );
         animating |= source(flights_active, AnimSource::TEXT_FLIGHT);
+        // A launch that lands fast still leaves its input's placeholder fading back in.
+        animating |= source(self.motion.launches().placeholder_fading(self.t, self.reduced_motion), AnimSource::TEXT_FLIGHT);
         animating |= source(self.text_fill_due(), AnimSource::TEXT_FILL);
         if !animating && raster_check::on() {
             self.check_resting_raster();
@@ -192,7 +213,7 @@ impl RuntimeCore {
                 (scroll.requests.has_keeps() && scroll.requests.keeps().any(|k| k.hold.as_ref().is_some_and(|h| h.path == tree.nodes[i].path)))
                     || tree.nodes[i].sticky.as_ref().and_then(|s| s.edge).is_some()
             },
-            |i| std::iter::successors(Some(i), |&p| tree.nodes[p].parent).any(|p| matches!(scene.phase(tree.nodes[p].id), Some(PresencePhase::Exiting { .. }))),
+            |i| !scene.exiting().is_empty() && std::iter::successors(Some(i), |&p| tree.nodes[p].parent).any(|p| matches!(scene.phase(tree.nodes[p].id), Some(PresencePhase::Exiting { .. }))),
         );
     }
 }

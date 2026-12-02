@@ -48,6 +48,8 @@ pub(crate) struct TextInputState {
     pub(in crate::runtime) touch_selection_rev: u64,
     /// Sideways scroll of focused single-line fields, in points, keyed by node path.
     pub(crate) input_scroll: HashMap<String, f32>,
+    /// Explicit state machine (`selection::blink`) for focused-caret blinking.
+    pub(in crate::runtime) caret_blink: super::blink::CaretBlink,
     /// The focused field's caret (path, window rect) the next view sees through `Cx::caret`.
     pub(in crate::runtime) caret: Option<(String, [f32; 4])>,
     /// The last view read the caret, so it re-runs when the caret moves.
@@ -62,6 +64,8 @@ pub(crate) struct TextInputState {
     app_ime_comp: app_ime::AppComposition,
     /// The `El::ime_cursor` that has the input method asks for Option as Alt (`El::ime_option_as_alt` / `El::ime_option_as_alt_mode`).
     pub(crate) ime_option_as_alt: crate::OptionAsAlt,
+    /// Content purpose hint advertised by the active `El::ime_cursor` (`El::ime_purpose`).
+    pub(crate) ime_purpose: crate::ImePurpose,
     /// The shell cancels native composition before enabling the new text focus.
     pub(crate) ime_reset: bool,
     /// A finger tap landed on an editable text field since the host last polled it, so mobile
@@ -76,12 +80,27 @@ pub(crate) struct TextInputState {
     pub(crate) paste_request: Option<Option<String>>,
     /// `Tx::read_clipboard` reads for the shell to start, by id.
     pub(crate) read_requests: Vec<u64>,
+    /// `Tx::clipboard_formats` requests for the shell to start, by id.
+    pub(crate) format_list_requests: Vec<u64>,
+    /// `Tx::read_clipboard_format` requests for the shell to start, by (id, mime).
+    pub(crate) format_read_requests: Vec<(u64, String)>,
+    /// `Tx::read_primary_selection` requests for the shell to start, by id.
+    pub(crate) primary_read_requests: Vec<u64>,
+    /// `Tx::read_primary_selection_format` requests for the shell to start, by (id, mime).
+    pub(crate) primary_format_read_requests: Vec<(u64, String)>,
     /// Their callbacks, until the clipboard answers.
     pub(in crate::runtime) clipboard_reads: Vec<(u64, crate::el::ReadFn)>,
+    /// Pending `Tx::read_primary_selection` callbacks.
+    pub(in crate::runtime) primary_reads: Vec<(u64, crate::el::PrimaryReadFn)>,
+    /// Pending `Tx::clipboard_formats` callbacks.
+    pub(in crate::runtime) clipboard_formats_reads: Vec<(u64, crate::el::FormatsFn)>,
+    /// Pending `Tx::read_clipboard_format` and `Tx::read_primary_selection_format` callbacks.
+    pub(in crate::runtime) clipboard_format_reads: Vec<(u64, crate::el::FormatReadFn)>,
     /// Pending `Tx::copy_image_then` callbacks, until the clipboard worker or browser settles.
     pub(in crate::runtime) copy_image_callbacks: Vec<(u64, crate::el::CopyImageFn)>,
     /// The plain text and pill ranges of this runtime's last copy that held pills, for web
     /// clipboard pastes where the OS worker does not own the pasteboard.
+    #[allow(clippy::type_complexity)]
     pub(in crate::runtime) pill_copy: Option<(zeroize::Zeroizing<String>, Vec<(std::ops::Range<usize>, String)>)>,
     pub(in crate::runtime) next_clipboard_read: u64,
     pub(crate) clear_secret_request: bool,
@@ -103,12 +122,14 @@ impl TextInputState {
             handle_drag: Default::default(),
             touch_selection_rev: 0,
             input_scroll: HashMap::default(),
+            caret_blink: Default::default(),
             caret: None,
             caret_watch: false,
             caret_follow: false,
             caret_follow_check: None,
             app_ime_comp: Default::default(),
             ime_option_as_alt: crate::OptionAsAlt::None,
+            ime_purpose: crate::ImePurpose::Normal,
             ime_reset: false,
             field_tap: false,
             spell_watch: None,
@@ -116,7 +137,14 @@ impl TextInputState {
             primary: Default::default(),
             paste_request: None,
             read_requests: Vec::new(),
+            format_list_requests: Vec::new(),
+            format_read_requests: Vec::new(),
+            primary_read_requests: Vec::new(),
+            primary_format_read_requests: Vec::new(),
             clipboard_reads: Vec::new(),
+            primary_reads: Vec::new(),
+            clipboard_formats_reads: Vec::new(),
+            clipboard_format_reads: Vec::new(),
             copy_image_callbacks: Vec::new(),
             pill_copy: None,
             next_clipboard_read: 0,
@@ -176,6 +204,24 @@ impl TextInputState {
     pub(in crate::runtime) fn take_clipboard_read(&mut self, id: u64) -> Option<crate::el::ReadFn> {
         let i = self.clipboard_reads.iter().position(|(read, _)| *read == id)?;
         Some(self.clipboard_reads.remove(i).1)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn take_primary_read(&mut self, id: u64) -> Option<crate::el::PrimaryReadFn> {
+        let i = self.primary_reads.iter().position(|(read, _)| *read == id)?;
+        Some(self.primary_reads.remove(i).1)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn take_clipboard_formats_read(&mut self, id: u64) -> Option<crate::el::FormatsFn> {
+        let i = self.clipboard_formats_reads.iter().position(|(read, _)| *read == id)?;
+        Some(self.clipboard_formats_reads.remove(i).1)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn take_clipboard_format_read(&mut self, id: u64) -> Option<crate::el::FormatReadFn> {
+        let i = self.clipboard_format_reads.iter().position(|(read, _)| *read == id)?;
+        Some(self.clipboard_format_reads.remove(i).1)
     }
 
     #[inline]
@@ -246,7 +292,7 @@ impl RuntimeCore {
         let n = &nodes[i];
         let layout = laid.view();
         let s = self.env.scale;
-        let t = sticky::anchored_target(nodes, &self.scroll.scrolls, i, self.viewport);
+        let t = sticky::anchored_target(nodes, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
         let y = t[1] + self.stack_row_dy(nodes, i);
         let tw = text_width(layout.full_width()) / s;
         let (x0, x1) = (t[0] + n.inset[0], t[2] - n.inset[2]);
@@ -266,6 +312,19 @@ impl RuntimeCore {
         let n = &nodes[i];
         if let Some(inp) = n.input.as_ref() {
             if !inp.edit.focused { return None; }
+            if let Some(g) = inp.geometry.as_deref() {
+                let spec = n.text.as_ref()?;
+                let [x, y, h] = crate::el::TextGeometryLine::caret(g, &spec.content, caret_index(&inp.edit, &spec.content))?;
+                // From where the field is drawn (an ancestor's offset or live offset included), as
+                // its input method area and screen-reader runs are: the layout box leaves those
+                // out, and put the caret above the drawn line. The layout box before a first paint.
+                if let Some(r) = self.paint.drawn.get(i).copied().filter(|r| r[2] > 0.0 || r[3] > 0.0) {
+                    let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
+                    return Some([r[0] + x * z, r[1] + y * z, 1.5, h * z]);
+                }
+                let t = sticky::anchored_target(nodes, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
+                return Some([t[0] + x, t[1] + self.stack_row_dy(nodes, i) + y, 1.5, h]);
+            }
             let (spec, laid) = (n.text.as_ref()?, n.text_layout.as_ref()?);
             let [x, y] = self.field_text_origin(nodes, i, inp, spec, laid);
             let s = self.env.scale;

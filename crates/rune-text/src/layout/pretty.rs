@@ -13,6 +13,8 @@ use icu_segmenter::LineSegmenter;
 use icu_segmenter::options::LineBreakOptions;
 use parley::{BreakReason, Layout, Line, PositionedLayoutItem};
 
+use std::collections::HashMap;
+
 use crate::Ink;
 
 static PRETTY: AtomicBool = AtomicBool::new(false);
@@ -58,10 +60,18 @@ struct Candidate {
 /// does, for [`super::line_break::break_lines_capped`]: `((paragraph, line in it), room)` in
 /// device px. Empty when every greedy line stands. `layout` is broken greedily at `max_width`
 /// (device px) and unindented; `font_size` is its style's, in points.
-pub(super) fn caps(layout: &Layout<Ink>, text: &str, font_size: f32, scale: f32, max_width: f32) -> Vec<((usize, usize), f32)> {
+pub(super) fn caps(layout: &Layout<Ink>, text: &str, no_wrap_ranges: &[(usize, usize)], font_size: f32, scale: f32, max_width: f32) -> Vec<((usize, usize), f32)> {
     let lines: Vec<Line<'_, Ink>> = layout.lines().collect();
     // Inline boxes (a pill's chip, a link's icon) take room in a line: each one's byte, by id.
-    let boxes: Vec<(u64, usize)> = layout.inline_boxes().map(|b| (b.id, b.index)).collect();
+    let boxes: HashMap<u64, usize> = if layout.inline_boxes().next().is_none() {
+        HashMap::new()
+    } else {
+        let mut map = HashMap::new();
+        for b in layout.inline_boxes() {
+            map.entry(b.id).or_insert(b.index);
+        }
+        map
+    };
     let mut out = Vec::new();
     let (mut start, mut para) = (0, 0);
     while start < lines.len() {
@@ -69,7 +79,7 @@ pub(super) fn caps(layout: &Layout<Ink>, text: &str, font_size: f32, scale: f32,
         while end + 1 < lines.len() && lines[end].break_reason() != BreakReason::Explicit {
             end += 1;
         }
-        if let Some(rooms) = paragraph(&lines[start..=end], &boxes, text, font_size, scale, max_width) {
+        if let Some(rooms) = paragraph(&lines[start..=end], &boxes, text, no_wrap_ranges, font_size, scale, max_width) {
             out.extend(rooms.into_iter().map(|(line, room)| ((para, line), room)));
         }
         para += 1;
@@ -85,7 +95,7 @@ fn trimmed(text: &str, range: Range<usize>) -> Range<usize> {
 }
 
 /// The line breaks one paragraph's lines take instead, as (line in the paragraph, room).
-fn paragraph(lines: &[Line<'_, Ink>], boxes: &[(u64, usize)], text: &str, font_size: f32, scale: f32, max_width: f32) -> Option<Vec<(usize, f32)>> {
+fn paragraph(lines: &[Line<'_, Ink>], boxes: &HashMap<u64, usize>, text: &str, no_wrap_ranges: &[(usize, usize)], font_size: f32, scale: f32, max_width: f32) -> Option<Vec<(usize, f32)>> {
     let n = lines.len();
     // A line that holds no text (only an inline box) reports an empty range at `usize::MAX`:
     // nothing here can slice such a line, so keep the greedy breaks.
@@ -120,7 +130,11 @@ fn paragraph(lines: &[Line<'_, Ink>], boxes: &[(u64, usize)], text: &str, font_s
     let span = window[0].text_range().start..trimmed(text, last.text_range()).end;
     let last_words = trimmed(text, last.text_range());
     let segmenter = LineSegmenter::new_for_non_complex_scripts(LineBreakOptions::default());
-    let breaks: Vec<usize> = segmenter.segment_str(&text[span.clone()]).map(|b| span.start + b).filter(|&b| b > span.start && b < span.end).collect();
+    let breaks: Vec<usize> = segmenter
+        .segment_str(&text[span.clone()])
+        .map(|b| span.start + b)
+        .filter(|&b| b > span.start && b < span.end && !no_wrap_ranges.iter().any(|&(s, e)| s < b && b < e))
+        .collect();
     if breaks.iter().any(|&b| b > last_words.start && b < last_words.end) {
         return None;
     }
@@ -139,7 +153,7 @@ fn paragraph(lines: &[Line<'_, Ink>], boxes: &[(u64, usize)], text: &str, font_s
                     }
                 }
                 PositionedLayoutItem::InlineBox(b) => {
-                    let at = boxes.iter().find(|(id, _)| *id == b.id).map_or(0, |&(_, i)| i);
+                    let at = boxes.get(&b.id).copied().unwrap_or(0);
                     clusters.push((at, x, b.width, false));
                     x += b.width;
                 }
@@ -220,29 +234,31 @@ fn optimal(cands: &[Candidate], fit: f32, first_indent: f32, line_penalty: f32) 
             }
         }
         let start_edge = cands[end].if_break - fit;
-        for start in active..end {
-            let start_score = scores[start].0;
+        let mut start = active;
+        while start < end {
+            let cur = start;
+            start += 1;
+            let start_score = scores[cur].0;
             if start_score + best_hope >= best {
                 continue;
             }
-            let delta = cands[start].no_break - start_edge;
+            let delta = cands[cur].no_break - start_edge;
             let (mut width_score, mut extra) = (0.0, 0.0);
             if delta < 0.0 {
                 width_score = OVERFULL;
-            } else if last {
-                extra = LAST_LINE_PENALTY * cands[start].penalty;
+                active = cur + 1;
             } else {
-                width_score = delta * delta;
-            }
-            if delta < 0.0 {
-                active = start + 1;
-            } else {
+                if last {
+                    extra = LAST_LINE_PENALTY * cands[cur].penalty;
+                } else {
+                    width_score = delta * delta;
+                }
                 best_hope = width_score;
             }
             let score = start_score + width_score + extra;
             if score <= best {
                 best = score;
-                best_prev = start;
+                best_prev = cur;
             }
         }
         scores.push((best + cands[end].penalty + line_penalty, best_prev, scores[best_prev].2 + 1));

@@ -1,4 +1,4 @@
-//! `RUNE_LOOP_CHECK=2` (Windows): a loop-only frame's picture against the whole frame's. After a
+//! `RUNE_LOOP_CHECK=2` (desktop): a loop-only frame's picture against the whole frame's. After a
 //! loop-only frame redraws its rectangles into the kept texture (`draw_armed`), the same instances
 //! are drawn whole into a scratch texture in the same encoder and both are copied out; the next
 //! frame of any kind (`damage_drawn`, once the encoding frame was submitted), or the next loop-only
@@ -109,7 +109,7 @@ impl Check {
             eprintln!("rune: loop pixel check: {any} pixels differ from the whole frame, {far} by more than 2/255{}; the frame's rectangles {rects:?}",
                 if far > 0 { format!(" within {bounds:?}") } else { String::new() });
         }
-        if self.checks % 240 == 0 { eprintln!("rune: loop pixel check: {} loop-only frames compared with whole frames, {} differ", self.checks, self.differ); }
+        if self.checks.is_multiple_of(240) { eprintln!("rune: loop pixel check: {} loop-only frames compared with whole frames, {} differ", self.checks, self.differ); }
     }
 }
 
@@ -134,17 +134,41 @@ impl Renderer {
     /// `arm_loop`'s part: compares the last loop-only frame's pictures, and has a scratch target
     /// for this frame's.
     pub(super) fn pixel_check_arm(&self, device: &wgpu::Device, size: (u32, u32), format: wgpu::TextureFormat) {
-        let mut d = self.damage.lock().unwrap();
-        if let Some(c) = d.pixel.as_mut() { c.resolve(); }
-        if d.pixel.as_ref().is_none_or(|c| c.size != size || c.format != format) { d.pixel = Some(Check::new(device, size, format, self.format)); }
-        d.looped = true;
+        // Resolving waits on the GPU and `Check::new` creates textures: never hold the damage lock.
+        let mut pixel = self.lock_damage().pixel.take();
+        if let Some(c) = pixel.as_mut() {
+            c.resolve();
+        }
+        if pixel.as_ref().is_none_or(|c| c.size != size || c.format != format) {
+            drop(pixel);
+            pixel = Some(Check::new(device, size, format, self.format));
+        }
+        let stale = {
+            let mut d = self.lock_damage();
+            d.looped = true;
+            if d.pixel.as_ref().is_none_or(|c| c.size != size || c.format != format) {
+                d.pixel.replace(pixel.expect("fresh or matching Check"))
+            } else {
+                pixel
+            }
+        };
+        drop(stale);
     }
 
     /// `draw_armed`'s part, after a loop-only frame redrew `kept`: the whole frame into the scratch
     /// target, and both copied out for the next `pixel_check_arm`.
-    pub(super) fn pixel_check_encode(&self, encoder: &mut wgpu::CommandEncoder, c: &mut Check, kept: &wgpu::Texture, clear: [f32; 4], rects: &[[u32; 4]]) {
+    /// `hook`: an opted-in compositor's (`Compositor::partial_frames`), whose effect slots the
+    /// whole frame paints as its partial one did.
+    pub(super) fn pixel_check_encode(&self, encoder: &mut wgpu::CommandEncoder, c: &mut Check, kept: &wgpu::Texture, clear: [f32; 4], rects: &[[u32; 4]], hook: Option<&mut EffectBackdropHook<'_>>) {
         if (kept.width(), kept.height()) != c.size { return; }
-        self.draw_timed(encoder, &c.view, clear, None);
+        match hook {
+            Some(hook) => {
+                self.encode_layers_with_backdrop(encoder, hook);
+                let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
+                self.draw_target_range_with(encoder, &c.view, self.format, wgpu::LoadOp::Clear(clear), 0..self.count, hook);
+            }
+            None => self.draw_timed(encoder, &c.view, clear, None),
+        }
         c.kept.copy_from(encoder, kept);
         c.whole.copy_from(encoder, &c.texture);
         c.pending = Some((rects.to_vec(), 0));

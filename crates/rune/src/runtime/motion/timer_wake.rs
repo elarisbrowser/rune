@@ -12,6 +12,8 @@ pub(crate) struct FrameState {
     /// What `update` asked of the next commit.
     pub(in crate::runtime) pending: Tx,
     pub(super) idle_meter: crate::tooling::perf_warn::IdleMeter,
+    /// Hover/focus recorded by `rune::scene_hover` / `rune::scene_focus`, applied once after initial layout.
+    scene_setup: Option<Box<crate::SceneSetup>>,
     /// When the frame being built will present; videos pull the picture for it.
     frame_target: Option<crate::time::Instant>,
     #[cfg(test)]
@@ -47,6 +49,9 @@ pub(crate) struct FrameState {
     timer_wake: TimerWake,
     /// Whether the latest `frame_step` hit `frame::drain::MAX_POLL_ROUNDS`.
     poll_capped: bool,
+    /// One-shot redraw requested by `Compositor::render` (`Frame::request_redraw`); cleared at
+    /// the start of the follow-up compositor render so the window returns to idle automatically.
+    compositor_redraw: bool,
     pub(in crate::runtime) queue: ActionQueue,
     pub(in crate::runtime) live: live_latch::LiveLane,
 }
@@ -62,8 +67,10 @@ impl FrameState {
             wake_deadlines: Vec::new(),
             timer_wake: Default::default(),
             poll_capped: false,
+            compositor_redraw: false,
             idle_meter: Default::default(),
             last_dt: 0.0,
+            scene_setup: None,
             frame_target: None,
             #[cfg(test)]
             test_clock: None,
@@ -88,6 +95,19 @@ impl FrameState {
         }
     }
 
+    pub(crate) fn merge_scene_setup(&mut self, setup: crate::SceneSetup) {
+        if setup.is_empty() { return; }
+        match &mut self.scene_setup {
+            Some(existing) => existing.merge(setup),
+            None => self.scene_setup = Some(Box::new(setup)),
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn take_scene_setup(&mut self) -> Option<crate::SceneSetup> {
+        self.scene_setup.take().map(|b| *b)
+    }
+
     #[inline]
     pub(in crate::runtime) fn record_poll(&mut self, changed: bool) -> bool {
         self.idle_meter.polled(changed)
@@ -101,6 +121,21 @@ impl FrameState {
     #[inline]
     pub(crate) fn set_frame_target(&mut self, at: crate::time::Instant) {
         self.frame_target = Some(at);
+    }
+
+    #[inline]
+    pub(crate) fn request_compositor_redraw(&mut self) {
+        self.compositor_redraw = true;
+    }
+
+    #[inline]
+    pub(crate) fn take_compositor_redraw(&mut self) -> bool {
+        std::mem::take(&mut self.compositor_redraw)
+    }
+
+    #[inline]
+    pub(crate) fn compositor_redraw_requested(&self) -> bool {
+        self.compositor_redraw
     }
 
     #[cfg(test)]
@@ -430,12 +465,23 @@ impl RuntimeCore {
         // A glyph mask cache write that came due while nothing draws (`mask_cache`).
         let _ = self.text.mask_cache_frame(false);
         let patched = self.patch_pending();
-        let has_poll = app.has_poll();
+        let has_poll = app.has_poll() && !self.is_panicked();
         let has_playground = app.playground().is_some_and(|p| p.polls());
         if !has_poll && !has_playground { return patched; }
         let queued = self.frame.queue.len();
         let mut one = self.transaction(app);
-        let mut changed = has_poll && self.frame.idle_meter.polled(crate::tooling::perf_warn::timed("poll", || app.poll(self.clock, &mut one)));
+        let mut changed = if has_poll {
+            match self.run_poll_step(app, self.clock, &mut one, false) {
+                Some(changed) => changed,
+                None => {
+                    drop(one);
+                    self.commit.dirty = true;
+                    return true;
+                }
+            }
+        } else {
+            false
+        };
         if has_playground {
             let mut stage = self.transaction(app);
             let clock = self.clock;
@@ -443,11 +489,14 @@ impl RuntimeCore {
             merge(&mut one, stage);
         }
         self.commit.dirty |= changed;
+        if changed {
+            app.notify_state_changed();
+        }
         if changed && !self.live_visible() {
             self.drop_images();
         }
         self.frame.pending.polled_change |= changed;
-        let asks_frame = one.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || one.font_smoothing.is_some_and(|m| m != self.text.smoothing) || self.changes_families(&one) || (one.blur && self.kbd.focus.path().is_some());
+        let asks_frame = one.cold().is_some_and(|cold| cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || cold.font_smoothing.is_some_and(|m| m != self.text.smoothing)) || self.changes_families(&one) || (one.blur && self.kbd.focus.path().is_some());
         self.latch_requests(app, &mut one);
         let stale = changed || one.frame_work() || patched || asks_frame || self.frame.queue.len() > queued;
         if std::mem::take(&mut one.request_poll) {
@@ -525,6 +574,7 @@ impl RuntimeCore {
         else if self.pointer.hover_delays.waiting() || self.tooltip_waiting() || self.press_repeat_waiting() || self.drag_ends_pending() || self.pointer.drag_out_request.is_some() { Some("pointer work") }
         else if self.files_held() { Some("files") }
         else if self.live_pending() { Some("a live value") }
+        else if self.text.async_fallbacks_ready() { Some("async system font fallbacks") }
         else if !self.surfaces.is_empty() { Some("a native surface") }
         else if self.steps_frames() { Some("a poll that steps every frame") }
         else if self.reveal_fps() > 0.0 && self.time_scale > 0.0 && self.motion.has_fading_reveals(&self.scene) { Some("a reveal") }

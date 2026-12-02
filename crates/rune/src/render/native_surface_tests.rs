@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use crate::el::{Align, El, el};
+use crate::el::{Align, El, el, row};
 use crate::native_surface::place::SurfacePlace;
-use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceFit};
+use crate::native_surface::{ByteFrame, ColorInfo, Format, ImageFilter, NativeSurface, SurfaceFit};
 use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use crate::runtime::{Cx, Env, Runtime};
 
@@ -174,6 +174,7 @@ fn video_continuous_corners_match_uber_shader() {
         )
         .unwrap();
 
+    #[allow(clippy::type_complexity)]
     let cases: [(&str, [f32; 4], [f32; 4], [f32; 4], Option<[f32; 4]>); 3] = [
         ("uniform-continuous", [8.0, 8.0, 80.0, 64.0], [-20.0; 4], NO_CLIP, None),
         ("mixed-continuous", [8.0, 8.0, 80.0, 64.0], [-20.0, 12.0, -10.0, 0.0], NO_CLIP, None),
@@ -263,4 +264,194 @@ fn video_continuous_corners_match_uber_shader() {
             "{name}: video.wgsl drifted from shader.wgsl: max_diff={max_diff} worst={worst:?}"
         );
     }
+}
+
+#[test]
+fn the_element_carries_image_filter_to_the_draw() {
+    type State = (NativeSurface, ImageFilter);
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        el().size(80.0, 60.0).native_surface(&s.0, SurfaceFit::Fill).image_filter(s.1)
+    }
+    let surface = NativeSurface::new();
+    surface
+        .push_bytes(
+            ByteFrame { width: 2, height: 2, format: Format::Bgra, color: ColorInfo::default(), planes: [vec![0; 16], vec![]] },
+            1,
+        )
+        .unwrap();
+    for want in [ImageFilter::Linear, ImageFilter::Nearest] {
+        let mut rt = Runtime::new((surface.clone(), want), view, (80.0, 60.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert_eq!(rt.surfaces.len(), 1);
+        assert_eq!(rt.surfaces[0].image_filter(), want);
+        assert_eq!(rt.surfaces[0].surface.filter(), want);
+        assert_eq!(rt.surfaces[0].surface.key(), surface.key(), "same frames");
+    }
+}
+
+on_each_backend!(
+    native_surface_image_filter_nearest_keeps_crisp_blocks_at_8x,
+    native_surface_image_filter_nearest_keeps_crisp_blocks_at_8x_on_metal,
+    native_surface_image_filter_nearest_keeps_crisp_blocks_at_8x_on
+);
+fn native_surface_image_filter_nearest_keeps_crisp_blocks_at_8x_on(gpu: Gpu) {
+    // 2x2 black/white checkerboard drawn at 16x16 (8x): same NativeSurface rendered both with
+    // default Linear (left) and ImageFilter::Nearest (right), matching a pixel-magnifier loupe.
+    let surface = NativeSurface::new();
+    surface
+        .push_bytes(
+            ByteFrame {
+                width: 2,
+                height: 2,
+                format: Format::Bgra,
+                color: ColorInfo::default(),
+                planes: [
+                    vec![
+                        0, 0, 0, 255, 255, 255, 255, 255,
+                        255, 255, 255, 255, 0, 0, 0, 255,
+                    ],
+                    vec![],
+                ],
+            },
+            1,
+        )
+        .unwrap();
+
+    fn view(s: &NativeSurface, _: &mut Cx<NativeSurface>) -> El {
+        row()
+            .size(32.0, 16.0)
+            .child(el().size(16.0, 16.0).native_surface(s, SurfaceFit::Fill))
+            .child(el().size(16.0, 16.0).native_surface(s, SurfaceFit::Fill).image_filter(ImageFilter::Nearest))
+    }
+
+    let mut rt = Runtime::new(surface, view, (32.0, 16.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.surfaces.len(), 2);
+    assert_eq!(rt.surfaces[0].image_filter(), ImageFilter::Linear);
+    assert_eq!(rt.surfaces[1].image_filter(), ImageFilter::Nearest);
+
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (32, 16));
+    renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, (32, 16));
+    let target = Offscreen::new(&gpu.device, 32, 16);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut encoder, &target.view, [0.0; 4]);
+    target.copy(&mut encoder);
+    renderer.submit(&gpu.queue, encoder);
+    let px = target.read(&gpu.device);
+
+    // Left 16x16 (default Linear): bilinear smoothing yields intermediate grey levels.
+    let mut lin_levels = std::collections::BTreeSet::new();
+    for y in 0..16usize {
+        for x in 0..16usize {
+            lin_levels.insert(px[(y * 32 + x) * 4]);
+        }
+    }
+    assert!(lin_levels.len() > 2, "default Linear must stay bilinear-smoothed, got {lin_levels:?}");
+
+    // Right 16x16 (Nearest): crisp 8x8 solid blocks with exact 2 levels.
+    let mut near_levels = std::collections::BTreeSet::new();
+    for y in 0..16usize {
+        for x in 0..16usize {
+            let i = (y * 32 + (16 + x)) * 4;
+            let got = [px[i], px[i + 1], px[i + 2], px[i + 3]];
+            let expected = if ((x / 8) + (y / 8)) % 2 == 0 { 0u8 } else { 255u8 };
+            assert_eq!(got, [expected, expected, expected, 255], "Nearest mismatch at ({x}, {y})");
+            near_levels.insert(got[0]);
+        }
+    }
+    assert_eq!(near_levels.len(), 2, "Nearest must produce exactly 2 grey levels");
+}
+
+on_each_backend!(
+    native_surface_turns_with_el_rotate,
+    native_surface_turns_with_el_rotate_on_metal,
+    native_surface_turns_with_el_rotate_on
+);
+fn native_surface_turns_with_el_rotate_on(gpu: Gpu) {
+    // 2x2 BGRA frame: left column red ([0, 0, 255, 255] BGRA -> [255, 0, 0, 255] RGBA),
+    // right column blue ([255, 0, 0, 255] BGRA -> [0, 0, 255, 255] RGBA).
+    let surface = NativeSurface::new();
+    surface
+        .push_bytes(
+            ByteFrame {
+                width: 2,
+                height: 2,
+                format: Format::Bgra,
+                color: ColorInfo::default(),
+                planes: [
+                    vec![
+                        0, 0, 255, 255, 255, 0, 0, 255,
+                        0, 0, 255, 255, 255, 0, 0, 255,
+                    ],
+                    vec![],
+                ],
+            },
+            1,
+        )
+        .unwrap();
+
+    let render_case = |rt: &mut Runtime<(NativeSurface, f32)>| -> Vec<u8> {
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (24, 24));
+        renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, (24, 24));
+        let target = Offscreen::new(&gpu.device, 24, 24);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut encoder, &target.view, [0.0; 4]);
+        target.copy(&mut encoder);
+        renderer.submit(&gpu.queue, encoder);
+        target.read(&gpu.device)
+    };
+    let px = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 24 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+
+    fn view_rotate((s, angle): &(NativeSurface, f32), _: &mut Cx<(NativeSurface, f32)>) -> El {
+        el().size(24.0, 24.0)
+            .native_surface(s, SurfaceFit::Fill)
+            .image_filter(ImageFilter::Nearest)
+            .rotate(*angle)
+    }
+
+    // 1. Upright: left half red, right half blue.
+    let mut rt = Runtime::new((surface.clone(), 0.0), view_rotate, (24.0, 24.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let upright = render_case(&mut rt);
+    assert_eq!(px(&upright, 6, 12), [255, 0, 0, 255], "upright left must be red");
+    assert_eq!(px(&upright, 18, 12), [0, 0, 255, 255], "upright right must be blue");
+
+    // 2. El::rotate(FRAC_PI_2) (90 deg CW about centre): left turns to top, right turns to bottom.
+    let mut rt = Runtime::new(
+        (surface.clone(), std::f32::consts::FRAC_PI_2),
+        view_rotate,
+        (24.0, 24.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let turned = render_case(&mut rt);
+    assert_eq!(px(&turned, 12, 6), [255, 0, 0, 255], "90 deg CW turned top must be red");
+    assert_eq!(px(&turned, 12, 18), [0, 0, 255, 255], "90 deg CW turned bottom must be blue");
+
+    // 3. Ancestor El::live_rotation also turns a child NativeSurface identically.
+    type LiveState = (NativeSurface, crate::Live<f32>);
+    fn view_live((s, angle): &LiveState, _: &mut Cx<LiveState>) -> El {
+        el().size(24.0, 24.0)
+            .live_rotation(angle)
+            .child(el().size(24.0, 24.0).native_surface(s, SurfaceFit::Fill).image_filter(ImageFilter::Nearest))
+    }
+    let angle = crate::Live::new(std::f32::consts::FRAC_PI_2);
+    let mut rt_live = Runtime::new((surface, angle), view_live, (24.0, 24.0), Env::new(true, 1.0));
+    rt_live.frame(0.0);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut rt_live.text.atlas, &rt_live.instances, (24, 24));
+    renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt_live.surfaces, (24, 24));
+    let target = Offscreen::new(&gpu.device, 24, 24);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut encoder, &target.view, [0.0; 4]);
+    target.copy(&mut encoder);
+    renderer.submit(&gpu.queue, encoder);
+    let live_turned = target.read(&gpu.device);
+    assert_eq!(px(&live_turned, 12, 6), [255, 0, 0, 255], "live_rotation 90 deg CW top must be red");
+    assert_eq!(px(&live_turned, 12, 18), [0, 0, 255, 255], "live_rotation 90 deg CW bottom must be blue");
 }

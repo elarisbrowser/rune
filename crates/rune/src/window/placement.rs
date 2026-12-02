@@ -1,6 +1,6 @@
 //! Window placement observation (`App::on_placement`), restoration (`App::window_placement`),
-//! logical desktop positioning (`App::logical_position`, `WindowHandle::set_logical_position`),
-//! and macOS mixed-scale physical-position resolution.
+//! initial centring (`App::centered`), logical desktop positioning (`App::logical_position`,
+//! `WindowHandle::set_logical_position`), and macOS mixed-scale physical-position resolution.
 //!
 //! Unlike `App::on_window_geometry` (which samples every idle turn for Wayland output entry and
 //! renderer surface geometry), `App::on_placement` uses a dirty flag set by move, resize, scale,
@@ -30,7 +30,7 @@ use crate::windows::{OpenAs, WindowOptions, WindowPlacement};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) type OnPlacement<S> = fn(&mut S, WindowPlacement, &mut Tx) -> bool;
 
-/// Per-app placement hook and initial placement / logical-position settings owned by `App<S>`.
+/// Per-app placement hook and initial placement / logical-position / centring settings owned by `App<S>`.
 pub(crate) struct AppPlacement<S> {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) on_placement: Option<OnPlacement<S>>,
@@ -38,6 +38,7 @@ pub(crate) struct AppPlacement<S> {
     _marker: std::marker::PhantomData<fn(&mut S)>,
     pub(crate) logical_position: Option<(f64, f64)>,
     pub(crate) initial_placement: Option<WindowPlacement>,
+    pub(crate) centered: bool,
 }
 
 impl<S> Default for AppPlacement<S> {
@@ -49,16 +50,18 @@ impl<S> Default for AppPlacement<S> {
             _marker: std::marker::PhantomData,
             logical_position: None,
             initial_placement: None,
+            centered: false,
         }
     }
 }
 
 impl<S> AppPlacement<S> {
-    /// Clears any prior `logical_position` when a later `WindowOptions` sets an explicit
-    /// physical `position`.
+    /// Clears any prior `logical_position` or `centered` request when a later `WindowOptions`
+    /// sets an explicit physical `position`.
     pub(crate) fn override_from_options(&mut self, options: &WindowOptions) {
         if options.position.is_some() {
             self.logical_position = None;
+            self.centered = false;
         }
     }
 }
@@ -90,6 +93,18 @@ impl WindowPlacement {
             (f64::from(self.content_size.1) / scale) as f32,
         )
     }
+
+    /// Usable work area of the window's display in logical desktop points (`work_area / scale`).
+    /// Falls back to unscaled `work_area` if `scale` is non-positive or non-finite, and returns
+    /// `None` when `work_area` is absent.
+    pub fn logical_work_area(&self) -> Option<((f64, f64), (f32, f32))> {
+        let ((x, y), (w, h)) = self.work_area?;
+        let scale = if self.scale > 0.0 && self.scale.is_finite() { self.scale } else { 1.0 };
+        Some((
+            (f64::from(x) / scale, f64::from(y) / scale),
+            ((f64::from(w) / scale) as f32, (f64::from(h) / scale) as f32),
+        ))
+    }
 }
 
 impl<S: 'static> crate::App<S> {
@@ -103,7 +118,12 @@ impl<S: 'static> crate::App<S> {
     /// while still scheduling any `Tx::wake_after` debounce timer).
     ///
     /// Native windows only: Wayland (which hides window positions), headless tooling, and the web
-    /// never call it.
+    /// never call it. On macOS, moving a window to another Space via Mission Control without
+    /// changing its frame or flags does not re-fire `on_placement`; sample
+    /// [`WindowHandle::restorable_state`](crate::WindowHandle::restorable_state) in
+    /// [`Self::on_close`] / [`Self::on_quit`] (or [`Self::on_close_request`]) and pass it to
+    /// [`MacWindowOptions::restorable_state`](crate::MacWindowOptions::restorable_state) to
+    /// preserve the Space.
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, el};
@@ -143,6 +163,45 @@ impl<S: 'static> crate::App<S> {
     pub fn logical_position(mut self, position: (f64, f64)) -> Self {
         self.window_options.position = None;
         self.placement.logical_position = Some(position);
+        self.placement.centered = false;
+        self
+    }
+
+    /// Opens the window centred on its screen without an initial jump, using Rune's centring rule
+    /// (horizontally centred in the display's usable work area, a quarter of the spare height
+    /// above, matching AppKit's `NSWindow.center`, [`Tx::center_window`](crate::Tx::center_window),
+    /// and [`WindowHandle::center`](crate::WindowHandle::center)).
+    ///
+    /// - On Windows, positions the hidden window with its final outer frame (chrome/titlebar) and
+    ///   DPI before its first show on both the GPU and CPU-first paths.
+    /// - On macOS, centres the window (or non-activating panel) using its outer frame before
+    ///   ordering it in.
+    /// - On X11, sets the initial `WM_NORMAL_HINTS` position before mapping from the target
+    ///   monitor's `_NET_WORKAREA` and requested content size (`inner_size`) — exact for
+    ///   borderless or client-decorated windows, and approximate (by the window manager's
+    ///   pre-map decoration size) for server-decorated windows so there is no post-map jump.
+    /// - When combined with [`Self::fit_content_height`], the first content-fit commit also
+    ///   centres the fitted height so the window does not stay anchored at the pre-fit top edge;
+    ///   subsequent content-height changes follow [`Self::resize_anchor`].
+    /// - On Wayland (where compositors own window positions), web, iOS, and Android, this is a
+    ///   no-op.
+    ///
+    /// Clears any prior [`WindowOptions::position`](crate::WindowOptions::position),
+    /// [`Self::logical_position`], or [`Self::window_placement`] position; a later explicit
+    /// position, [`Self::window_placement`], or user-moved position retained across recreation
+    /// supersedes it.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Settings", (540.0, 420.0), || (), |_, _| el()))
+    ///     .centered()
+    ///     .run();
+    /// ```
+    pub fn centered(mut self) -> Self {
+        self.window_options.position = None;
+        self.placement.logical_position = None;
+        self.placement.centered = true;
         self
     }
 
@@ -176,6 +235,7 @@ impl<S: 'static> crate::App<S> {
         }
         self.placement.logical_position = None;
         self.placement.initial_placement = Some(placement);
+        self.placement.centered = false;
         self.open_as = OpenAs::Normal
             .maximized(placement.maximized)
             .full_screen(placement.full_screen);
@@ -196,6 +256,22 @@ impl<S: 'static> crate::WindowSpec<S> {
     pub fn logical_position(mut self, position: (f64, f64)) -> Self {
         self.options.position = None;
         self.app = self.app.logical_position(position);
+        self
+    }
+
+    /// Opens this window centred on its screen without an initial jump, like
+    /// [`App::centered`](crate::App::centered).
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("settings", AppSpec::new("Settings", (540.0, 420.0), || (), |_, _| el()))
+    ///     .centered();
+    /// let _ = spec;
+    /// ```
+    pub fn centered(mut self) -> Self {
+        self.options.position = None;
+        self.app = self.app.centered();
         self
     }
 
@@ -272,6 +348,37 @@ impl PlacementWatch {
     }
 }
 
+/// Usable work area for `monitor` in physical desktop pixels, falling back to full monitor bounds.
+fn monitor_work_area(
+    #[allow(unused_variables)] window: &Window,
+    monitor: &winit::monitor::MonitorHandle,
+) -> ((i32, i32), (u32, u32)) {
+    let fallback = ((monitor.position().x, monitor.position().y), (monitor.size().width, monitor.size().height));
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::MonitorHandleExtMacOS;
+        crate::platform::macos::display_work_area(monitor.native_id()).unwrap_or(fallback)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::platform::win32::work_area(monitor).unwrap_or(fallback)
+    }
+    #[cfg(x11)]
+    {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let wayland = matches!(window.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_)));
+        if wayland {
+            fallback
+        } else {
+            crate::platform::x11::wm_state::work_area(fallback.0, fallback.1).unwrap_or(fallback)
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", x11)))]
+    {
+        fallback
+    }
+}
+
 /// Reads a live native window's [`WindowPlacement`]. Shared by `WindowHandle::placement` and
 /// `Host::idle_placement`.
 pub(in crate::window) fn sample_native_placement(
@@ -310,6 +417,11 @@ pub(in crate::window) fn sample_native_placement(
         .flatten();
     #[cfg(not(target_os = "windows"))]
     let restore = None;
+    let monitor = window.current_monitor();
+    let display = monitor
+        .as_ref()
+        .map(|m| ((m.position().x, m.position().y), (m.size().width, m.size().height)));
+    let work_area = monitor.as_ref().map(|m| monitor_work_area(window, m));
     Some(WindowPlacement {
         position: (outer.x, outer.y),
         content_position: (inner.x, inner.y),
@@ -319,9 +431,8 @@ pub(in crate::window) fn sample_native_placement(
         minimized,
         full_screen,
         restore,
-        display: window
-            .current_monitor()
-            .map(|m| ((m.position().x, m.position().y), (m.size().width, m.size().height))),
+        display,
+        work_area,
     })
 }
 
@@ -359,6 +470,11 @@ impl Host {
         ) else {
             return false;
         };
+        {
+            let rt = self.app.rt_mut();
+            rt.set_maximized(sample.maximized);
+            rt.set_full_screen(sample.full_screen);
+        }
         self.app.queue_on_placement(sample);
         self.drain(event_loop, false);
         self.publish();
@@ -584,6 +700,75 @@ pub(in crate::window) fn apply_initial_position_attrs(
         }
     }
     attrs
+}
+
+/// Whether a native window creation should centre the window on its screen before first show.
+///
+/// Active only when `.centered()` was requested and no explicit position (`WindowOptions::position`,
+/// `App::logical_position`), overlay `PlaceRequest`, or saved/reopened position (`CreatePlan::position`)
+/// overrides it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(in crate::window) fn should_center_on_create(
+    centered: bool,
+    options_position: Option<(i32, i32)>,
+    logical_position: Option<(f64, f64)>,
+    has_place_request: bool,
+    reopen_position: Option<Position>,
+) -> bool {
+    centered
+        && options_position.is_none()
+        && logical_position.is_none()
+        && !has_place_request
+        && reopen_position.is_none()
+}
+
+/// Computes the centred physical position `(x, y)` for a window's requested content `inner_size`
+/// and min/max bounds inside `(work_origin, work_size)` at `scale`, using Rune's shared
+/// [`crate::window::frame::target`] centring rule (horizontally centred, a quarter of the spare
+/// height above, clamped to the work area). Used on X11 before `map_window`, where WM decoration
+/// extents are not yet available (exact for borderless windows, approximate by frame borders for
+/// server-decorated windows).
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(x11, test)), allow(dead_code))]
+pub(in crate::window) fn centered_physical_position(
+    inner_size: Option<Size>,
+    min_inner_size: Option<Size>,
+    max_inner_size: Option<Size>,
+    work_origin: (i32, i32),
+    work_size: (u32, u32),
+    scale: f64,
+) -> (i32, i32) {
+    let scale = if scale > 0.0 && scale.is_finite() { scale } else { 1.0 };
+    let mut size: (u32, u32) = inner_size
+        .map(|s| s.to_physical::<u32>(scale).into())
+        .unwrap_or((800, 600));
+    if let Some(max) = max_inner_size {
+        let max: (u32, u32) = max.to_physical::<u32>(scale).into();
+        size.0 = size.0.min(max.0);
+        size.1 = size.1.min(max.1);
+    }
+    if let Some(min) = min_inner_size {
+        let min: (u32, u32) = min.to_physical::<u32>(scale).into();
+        size.0 = size.0.max(min.0);
+        size.1 = size.1.max(min.1);
+    }
+    let visible = [
+        work_origin.0 as f32,
+        work_origin.1 as f32,
+        work_size.0 as f32,
+        work_size.1 as f32,
+    ];
+    let current = [visible[0], visible[1], size.0 as f32, size.1 as f32];
+    let rect = crate::window::frame::target(
+        current,
+        None,
+        (0.0, 0.0),
+        true,
+        visible,
+        crate::ResizeAnchor::TopLeft,
+        None,
+    );
+    (rect[0].round() as i32, rect[1].round() as i32)
 }
 
 #[cfg(test)]

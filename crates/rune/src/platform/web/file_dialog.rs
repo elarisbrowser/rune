@@ -17,6 +17,7 @@ extern "C" {
         multiple: bool,
         filters_json: &str,
         file_name: &str,
+        title: &str,
     );
 }
 
@@ -47,6 +48,7 @@ pub(super) fn flush(rt: &mut RuntimeCore, bridge_handle: &JsValue) {
         multiple,
         &filters_json,
         options.file_name.as_deref().unwrap_or(""),
+        &options.title,
     );
 }
 
@@ -73,7 +75,9 @@ pub(super) fn handle_event(rt: &mut RuntimeCore, event: &serde_json::Value) -> b
                 return None;
             }
             let name = f["name"].as_str().unwrap_or_default().to_owned();
-            Some(FileHandle::from_web(file_id, name))
+            let mime = f["type"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+            let size = f["size"].as_u64();
+            Some(FileHandle::from_web(file_id, name, mime, size))
         })
         .collect();
     rt.answer_file_dialog(id, Ok(DialogAnswer::Handles(Some(handles))));

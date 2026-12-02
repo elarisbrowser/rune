@@ -66,7 +66,8 @@ fn run_flatten<E: FlattenEl>(el: E, foreground: Option<Color>) -> (Vec<Node>, La
         foreground,
         missed_virtual_memo: false,
     };
-    let _ = flatten_node(el, None, &mut path_buf, 0, crate::tok::motion::DEFAULT, RowLayout::Free, true, None, &mut taffy, &mut nodes, 2.0, &mut memo_ctx);
+    let at = Place { parent: None, index: 0, motion: crate::tok::motion::DEFAULT, in_row: RowLayout::Free, parent_row: true, parent_sx: None };
+    let _ = flatten_node(el, at, &mut FlattenTarget { path_buf: &mut path_buf, taffy: &mut taffy, nodes: &mut nodes, scale: 2.0, memo_ctx: &mut memo_ctx });
     taffy.finish_flatten();
     (nodes, taffy)
 }
@@ -99,6 +100,7 @@ fn assert_nodes_match(owned: &[Node], borrowed: &[Node], taffy_owned: Option<&La
         assert_eq!(a.directed, b.directed, "node {i} directed");
         assert_eq!(a.pin, b.pin, "node {i} pin");
         assert_eq!(a.ime_option_as_alt, b.ime_option_as_alt, "node {i} ime_option_as_alt");
+        assert_eq!(a.ime_purpose, b.ime_purpose, "node {i} ime_purpose");
         assert_eq!(a.cold.is_empty(), b.cold.is_empty(), "node {i} cold empty");
         assert_eq!(a.trace_namespace, b.trace_namespace, "node {i} trace_namespace");
         assert_eq!(a.above.as_ref().map(|x| (&x.key, x.side, x.align, x.gap)), b.above.as_ref().map(|x| (&x.key, x.side, x.align, x.gap)), "node {i} above");
@@ -232,6 +234,36 @@ fn option_as_alt_modes_flatten_consistently_and_keep_bool_signature_compatible()
 }
 
 #[test]
+fn ime_purpose_modes_flatten_consistently_and_keep_cold_empty_on_default() {
+    let plain = el().key("plain").size(10.0, 10.0).ime_purpose(crate::ImePurpose::Normal);
+    assert!(plain.cold.is_empty(), "setting default Normal allocates no ElCold");
+
+    let tree = col().key("root").size(200.0, 120.0)
+        .child(el().key("default").size(10.0, 10.0))
+        .child(plain)
+        .child(el().key("password").size(10.0, 10.0).ime_purpose(crate::ImePurpose::Password))
+        .child(el().key("terminal").size(10.0, 10.0).ime_purpose(crate::ImePurpose::Terminal))
+        .child(
+            el().key("cleared")
+                .size(10.0, 10.0)
+                .ime_purpose(crate::ImePurpose::Terminal)
+                .ime_purpose(crate::ImePurpose::Normal),
+        );
+
+    let (borrowed, taffy_borrowed) = run_flatten(&tree, None);
+    let (owned, taffy_owned) = run_flatten(tree, None);
+    assert_nodes_match(&owned, &borrowed, Some(&taffy_owned), Some(&taffy_borrowed));
+
+    let by_key = |k: &str| owned.iter().find(|n| n.key.as_deref() == Some(k)).unwrap();
+    assert_eq!(by_key("default").ime_purpose, crate::ImePurpose::Normal);
+    assert_eq!(by_key("plain").ime_purpose, crate::ImePurpose::Normal);
+    assert_eq!(by_key("password").ime_purpose, crate::ImePurpose::Password);
+    assert_eq!(by_key("terminal").ime_purpose, crate::ImePurpose::Terminal);
+    assert_eq!(by_key("cleared").ime_purpose, crate::ImePurpose::Normal);
+    assert_eq!(crate::ImePurpose::default(), crate::ImePurpose::Normal);
+}
+
+#[test]
 fn push_usize_formats_single_and_multi_digit_indices() {
     for n in [0usize, 1, 9, 10, 42, 999, 1_234_567, usize::MAX] {
         let mut buf = String::from("root/#");
@@ -328,7 +360,7 @@ fn text_input_color_drives_uninked_caret_placeholder_and_selection() {
         (ink2, ink2, ink2.alpha(0.4), ink2.alpha(0.2)),
     );
 
-    // Explicit .caret, .placeholder and .selection_color survive .color regardless of call order.
+    // Explicit .caret, .caret_color, .placeholder and .selection_color survive .color regardless of call order.
     assert_eq!(
         input_colors(text_input(&edit, st).caret(custom_caret, custom_sel).color(ink), Some(fg)),
         (ink, custom_caret, ink.alpha(0.4), custom_sel),
@@ -338,6 +370,14 @@ fn text_input_color_drives_uninked_caret_placeholder_and_selection() {
         (ink, custom_caret, ink.alpha(0.4), custom_sel),
     );
     assert_eq!(
+        input_colors(text_input(&edit, st).caret_color(custom_caret).color(ink), Some(fg)),
+        (ink, custom_caret, ink.alpha(0.4), ink.alpha(0.2)),
+    );
+    assert_eq!(
+        input_colors(text_input(&edit, st).color(ink).caret_color(custom_caret), Some(fg)),
+        (ink, custom_caret, ink.alpha(0.4), ink.alpha(0.2)),
+    );
+    assert_eq!(
         input_colors(text_input(&edit, st).placeholder("Hint", custom_ph).color(ink), Some(fg)),
         (ink, ink, custom_ph, ink.alpha(0.2)),
     );
@@ -345,4 +385,26 @@ fn text_input_color_drives_uninked_caret_placeholder_and_selection() {
         input_colors(text_input(&edit, st).selection_color(custom_sel).color(ink), Some(fg)),
         (ink, ink, ink.alpha(0.4), custom_sel),
     );
+    // .caret_color and .selection_color compose independently without clobbering each other or .caret.
+    assert_eq!(
+        input_colors(text_input(&edit, st).caret_color(custom_caret).selection_color(custom_sel).color(ink), Some(fg)),
+        (ink, custom_caret, ink.alpha(0.4), custom_sel),
+    );
+    assert_eq!(
+        input_colors(text_input(&edit, st).selection_color(custom_sel).caret_color(custom_caret).color(ink), Some(fg)),
+        (ink, custom_caret, ink.alpha(0.4), custom_sel),
+    );
+    assert_eq!(
+        input_colors(text_input(&edit, st).caret(ink2, custom_sel).caret_color(custom_caret), Some(fg)),
+        (fg, custom_caret, fg.alpha(0.4), custom_sel),
+    );
+
+    // .caret_color also sets cold.caret on selectable text without touching selection.
+    let (nodes, _) = run_flatten(
+        crate::text("hello").selectable(true).selection_color(custom_sel).caret_color(custom_caret),
+        Some(fg),
+    );
+    let spec = nodes[0].text.as_ref().unwrap();
+    assert_eq!(spec.cold.caret, Some(custom_caret));
+    assert_eq!(spec.cold.selection, custom_sel);
 }

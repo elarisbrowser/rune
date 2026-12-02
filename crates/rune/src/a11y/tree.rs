@@ -8,10 +8,12 @@
 //! pixels. A scroll viewport carries its offset as its own transform, so scrolling changes one
 //! node, not every row under it.
 
-use accesskit::{Affine, Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TreeId, TreeInfo, TreeUpdate};
+use accesskit::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TreeId, TreeInfo, TreeUpdate};
 use rune_motion::NodeId;
 
 use crate::runtime::{HashMap, RuntimeCore};
+
+mod walk;
 
 /// The window or overlay itself.
 pub(super) const ROOT: AkId = AkId(1);
@@ -23,6 +25,7 @@ const ANNOUNCER: AkId = AkId(3);
 /// icons.
 const SUB: u32 = 16;
 pub(super) const LINK_BASE: u64 = 0x8000;
+pub(super) const BLOCK_BASE: u64 = 0xD000;
 pub(super) const ICON_BASE: u64 = 0xF000;
 pub(super) const LINES_BOX_CLASS: &str = "\x1frune-lines";
 pub(super) const LINE_CLASS: &str = "\x1frune-line";
@@ -31,13 +34,15 @@ pub(super) fn element_id(id: NodeId) -> AkId { AkId(id.0 << SUB) }
 pub(super) fn line_id(id: NodeId, line: usize) -> AkId { AkId((id.0 << SUB) | (1 + line as u64).min(LINK_BASE - 2)) }
 pub(super) fn lines_box_id(id: NodeId) -> AkId { AkId((id.0 << SUB) | (LINK_BASE - 1)) }
 pub(super) fn drawn_line_id(id: NodeId, line: usize) -> AkId { AkId((id.0 << SUB) | (1 + line as u64).min(LINK_BASE - 2)) }
-pub(super) fn link_id(id: NodeId, k: usize) -> AkId { AkId((id.0 << SUB) | (LINK_BASE + k as u64).min(ICON_BASE - 1)) }
+pub(super) fn link_id(id: NodeId, k: usize) -> AkId { AkId((id.0 << SUB) | (LINK_BASE + k as u64).min(BLOCK_BASE - 1)) }
+/// A rich-text block container (such as a `Block::Heading` wrapper around its `TextRun`s).
+pub(super) fn block_id(id: NodeId, k: usize) -> AkId { AkId((id.0 << SUB) | (BLOCK_BASE + k as u64).min(ICON_BASE - 1)) }
 /// A named inline icon (`InlineIcon::label`), by its pill's index.
 pub(super) fn icon_id(id: NodeId, k: usize) -> AkId { AkId((id.0 << SUB) | (ICON_BASE + k as u64).min((1 << SUB) - 1)) }
 /// The runtime node an AccessKit id names, and which of its own nodes: 0 the element, a line
-/// `1..LINK_BASE`, a link `LINK_BASE..ICON_BASE`, a named inline icon from `ICON_BASE`.
+/// `1..LINK_BASE`, a link `LINK_BASE..BLOCK_BASE`, a block `BLOCK_BASE..ICON_BASE`, a named inline icon from `ICON_BASE`.
 pub(super) fn split_id(id: AkId) -> (NodeId, u64) { (NodeId(id.0 >> SUB), id.0 & ((1 << SUB) - 1)) }
-pub(super) fn sub_link(sub: u64) -> Option<usize> { (LINK_BASE..ICON_BASE).contains(&sub).then(|| (sub - LINK_BASE) as usize) }
+pub(super) fn sub_link(sub: u64) -> Option<usize> { (LINK_BASE..BLOCK_BASE).contains(&sub).then(|| (sub - LINK_BASE) as usize) }
 
 /// What a tree update read last time: when none of it moved, nothing it builds can have.
 #[derive(Clone, PartialEq, Default)]
@@ -365,11 +370,16 @@ impl RuntimeCore {
             for s in &found.slots {
                 if let Some(old) = tree.sent.get_mut(&s.id.0) { old.live_sig = s.live_sig; }
             }
-            // Lines and links of unchanged texts stay: mark them seen.
+            // Lines, block wrappers and links of unchanged texts stay: mark them seen.
             for s in found.slots.iter().zip(&changed).filter(|(_, c)| !**c).map(|(s, _)| s) {
-                let kids: Vec<u64> = tree.sent.get(&s.id.0).map(|o| o.node.children().iter().map(|c| c.0).collect()).unwrap_or_default();
-                for k in kids.into_iter().filter(|&k| split_id(AkId(k)).1 != 0) {
-                    if let Some(old) = tree.sent.get_mut(&k) { old.pass = pass; }
+                let mut stack: Vec<u64> = tree.sent.get(&s.id.0)
+                    .map(|o| o.node.children().iter().map(|c| c.0).filter(|&k| split_id(AkId(k)).1 != 0).collect())
+                    .unwrap_or_default();
+                while let Some(k) = stack.pop() {
+                    if let Some(old) = tree.sent.get_mut(&k) {
+                        old.pass = pass;
+                        stack.extend(old.node.children().iter().map(|c| c.0).filter(|&c| split_id(AkId(c)).1 != 0));
+                    }
                 }
             }
             for box_id in kept_boxes {
@@ -546,7 +556,7 @@ impl RuntimeCore {
         }
         let mut text_fills = 0u64;
         let mut text_settled = 0u64;
-        for n in &self.tree.nodes {
+        for (idx, n) in self.tree.nodes.iter().enumerate() {
             if n.is_secure() { continue; }
             if let Some(tl) = &n.text_layout {
                 if n.input.is_some() {
@@ -555,6 +565,13 @@ impl RuntimeCore {
                 if let crate::text::TextLayout::Paragraphs(p) = tl {
                     text_settled = mix(mix(text_settled, n.id.0), u64::from(p.waiting()));
                 }
+            } else if n.text.as_deref().is_some_and(|t| t.positioned().is_some()) {
+                let d = self.paint.drawn[idx];
+                let z = self.paint.drawn_scale.get(idx).copied().unwrap_or(1.0);
+                text_settled = mix(
+                    mix(text_settled, n.id.0),
+                    mix(u64::from(z.to_bits()), u64::from(d[2].to_bits()) ^ (u64::from(d[3].to_bits()) << 32)),
+                );
             }
         }
         let focus = self.kbd.focus.path().map_or(0, hash_str) ^ self.link_focus().map_or(0, |k| k as u64 + 1) << 48;
@@ -575,282 +592,5 @@ impl RuntimeCore {
             tooltip: self.help_tooltip().map_or(0, |(t, r)| mix(hash_str(t), r[0].to_bits() as u64 ^ (r[1].to_bits() as u64) << 32)),
             announced: self.host.announcement.said(),
         }
-    }
-
-    /// Whether node `i`, inside the control at `slot`, would only say again what that control
-    /// says: a text its name already holds, or a nameless part. Chromium makes a button's or a
-    /// link's content one leaf; a reader moving item by item would hear its words twice. What
-    /// adds words, or takes a press or focus, stays.
-    fn a11y_repeats_control(&self, i: usize, slot: &Slot, spoken: &mut rustc_hash::FxHashMap<usize, Option<String>>) -> bool {
-        let Some(c) = slot.element.filter(|_| crate::a11y::roles::leaf_control(slot.role)) else { return false };
-        let n = &self.tree.nodes[i];
-        if n.is_secure() || n.input.is_some() || self.can_focus(i) || n.handlers.get().is_some_and(|h| h.has_primary()) { return false; }
-        let Some(name) = spoken.entry(c).or_insert_with(|| self.a11y_control_words(c, slot.role)).as_deref() else { return false };
-        match n.text.as_deref() {
-            Some(t) => {
-                let spoken = super::text::spoken_text(t);
-                let words = spoken.trim();
-                let named_icon = t.cold.pills.iter().any(|p| p.bare.as_deref().is_some_and(|b| b.replace.is_none() && b.label.is_some()));
-                !words.is_empty() && t.cold.links.is_empty() && !named_icon && name.contains(words)
-            }
-            None => n.label.as_deref().is_none_or(|l| l.trim().is_empty() || name.contains(l.trim())) && n.vis.grid.is_none(),
-        }
-    }
-
-    /// What control `c` says as its name, when the tree doesn't need its content to say it
-    /// (AccessKit names an unlabelled button from the texts inside it, so those stay).
-    fn a11y_control_words(&self, c: usize, role: Role) -> Option<String> {
-        let n = &self.tree.nodes[c];
-        if n.is_secure() { return None; }
-        n.label.as_deref().filter(|l| !l.trim().is_empty()).map(str::to_owned)
-            .or_else(|| n.a11y.more.as_deref().and_then(|m| m.labelled_by.as_deref()).and_then(|k| self.a11y_keyed(c, k)).map(|j| self.a11y_words(j)))
-            .or_else(|| crate::a11y::roles::named_from_content(role).then(|| self.a11y_words(c)))
-            .filter(|w| !w.trim().is_empty())
-    }
-
-    /// One pass over the elements: which are nodes, where they sit, and their fingerprints.
-    fn a11y_walk(&self) -> Found {
-        let n_nodes = self.tree.nodes.len();
-        let mut slots = Vec::with_capacity(n_nodes / 2 + 2);
-        let root_walk = Walk { clip_y: [0.0, self.viewport.1], ..Walk::default() };
-        slots.push(Slot { id: ROOT, element: None, walk: root_walk, role: Role::Window, print: 0, live_sig: None, set_size: None });
-        let mut kids = Vec::with_capacity(n_nodes / 2 + 2);
-        let mut walk = vec![root_walk; n_nodes];
-        let mut scrollers = Vec::new();
-        let mut long_fields = Vec::new();
-        let mut modal_hidden_live = Vec::new();
-        let mut focus = ROOT;
-        let focused = self.focused_index();
-        let content = self.a11y_content_prints();
-        let mut spoken = rustc_hash::FxHashMap::default();
-        // Behind an open modal the tree holds the modal, its ancestors, and (for an anchored
-        // popup modal such as a menu or listbox) its anchor trigger and enclosing modal context.
-        let modal_mask = self.a11y_modal_mask();
-        for i in 0..n_nodes {
-            let n = &self.tree.nodes[i];
-            let up = n.parent.map_or(root_walk, |p| walk[p]);
-            let mut w = Walk { slot: up.slot, gone: up.gone || up.secure, modal_gone: up.modal_gone, shift: up.shift, scrolled: up.scrolled, clip_y: up.clip_y, secure: up.secure || n.is_secure(), delegated_a11y: up.delegated_a11y };
-            if let Some(p) = n.parent {
-                let pn = &self.tree.nodes[p];
-                if !self.allowed(p) || self.subtree_exiting(p) {
-                    w.delegated_a11y = false;
-                } else if !pn.a11y.disabled && pn.handlers.get().is_some_and(|h| h.on_a11y_action.is_some()) {
-                    w.delegated_a11y = true;
-                }
-                if pn.vis.clip.is_some() || pn.scroll.is_some() {
-                    let pr = self.paint.drawn[p];
-                    w.clip_y = [w.clip_y[0].max(pr[1]), w.clip_y[1].min(pr[1] + pr[3].max(0.0))];
-                }
-                if let Some(st) = self.scroll.scrolls.get(&pn.id) {
-                    let [x, y] = self.content_to_window(p, [st.drawn_x, st.drawn.y()]);
-                    w.shift = [w.shift[0] + x, w.shift[1] + y];
-                    w.scrolled = true;
-                }
-            }
-            if !w.gone {
-                w.gone = n.is_moved_stub() || n.a11y.hidden || n.vis.opacity <= 0.01 || self.is_exiting(n.id)
-                    || !self.scene.contains(n.id)
-                    || crate::runtime::is_elided_inline_child(&self.tree.nodes, i);
-            }
-            if !w.gone && !w.modal_gone {
-                w.modal_gone = modal_mask.as_ref().is_some_and(|m| !m.visible(i));
-            }
-            let content_print = content.get(i).copied().unwrap_or(0);
-            if w.modal_gone && !w.gone && let Some(sig) = self.a11y_live_sig(i, content_print) {
-                modal_hidden_live.push((element_id(n.id).0, sig));
-            }
-            let role = if w.gone || w.modal_gone { None } else { self.a11y_role(i) };
-            if let Some(role) = role.filter(|_| !self.a11y_repeats_control(i, &slots[w.slot], &mut spoken)) {
-                let id = element_id(n.id);
-                let live_sig = self.a11y_live_sig(i, content_print);
-                let mut print = mix(self.a11y_print(i, role, &w), content_print);
-                let parent_slot = &slots[w.slot];
-                let parent_role = parent_slot.role;
-                let parent_element = parent_slot.element;
-                let is_set_item = crate::a11y::roles::ordered_set_item_in(role, parent_role);
-                if let Some(list) = self.commit.virtuals.get(&n.path) {
-                    print = mix(print, list.keys.len() as u64 + 1);
-                }
-                let virtual_pos = self.a11y_virtual_list_pos(i);
-                if let Some((index, _)) = virtual_pos
-                    && (is_set_item || (role == Role::Row && crate::a11y::roles::table_container(parent_role)))
-                {
-                    print = mix(print, index as u64 + 1);
-                }
-                if let Some(size) = self.a11y_item_set_size(
-                    i,
-                    is_set_item,
-                    parent_role,
-                    parent_element,
-                    virtual_pos.map(|(_, len)| len),
-                ) {
-                    print = mix(print, size as u64 + 1);
-                }
-                if n.scroll.is_some() && self.scroll.scrolls.contains_key(&n.id) { scrollers.push((i, w)); }
-                if self.a11y_uses_long_field(i) { long_fields.push((i, w, self.a11y_lines_box_print(i, &w))); }
-                if let Some((_, size)) = n.a11y.more.as_ref().and_then(|m| m.set)
-                    && crate::a11y::roles::ordered_set(parent_role)
-                {
-                    let level = n.a11y.level.unwrap_or(u32::MAX);
-                    if slots[w.slot].set_size.is_none_or(|(_, cur)| level <= cur) {
-                        slots[w.slot].set_size = Some((size, level));
-                    }
-                }
-                kids.push((w.slot, id));
-                if focused == Some(i) && !self.a11y_graft_waiting(i) {
-                    focus = self.link_focus().filter(|&k| n.text.as_ref().is_some_and(|t| k < t.cold.links.len()))
-                        .map_or(id, |k| link_id(n.id, k));
-                }
-                slots.push(Slot { id, element: Some(i), walk: w, role, print, live_sig, set_size: None });
-                w.slot = slots.len() - 1;
-            }
-            // A graft node's content is its foreign tree, so the elements under it stay out.
-            w.gone |= self.a11y_graft_tree(i).is_some();
-            walk[i] = w;
-        }
-        // The root: its title, size, scale and the tooltip showing.
-        let tip = self.help_tooltip().map_or(0, |(t, r)| mix(hash_str(t), r.iter().fold(0, |h, v| mix(h, v.to_bits() as u64))));
-        let title = self.host.window_title.current().map_or(0, hash_str);
-        let said = u64::from(self.host.announcement.said());
-        slots[0].print = [self.viewport.0.to_bits() as u64, self.viewport.1.to_bits() as u64, self.env.scale.to_bits() as u64, tip, title, said]
-            .into_iter().fold(0, mix);
-        // Each node's children and set size are part of what it shows.
-        let mut kid_prints = vec![0u64; slots.len()];
-        for &(parent, id) in &kids { kid_prints[parent] = mix(kid_prints[parent], id.0); }
-        for (k, s) in slots.iter_mut().enumerate() {
-            s.print = mix(mix(s.print, kid_prints[k]), s.set_size.map_or(0, |(n, _)| n as u64 + 1));
-        }
-        Found { slots, kids, focus, scrollers, long_fields, modal_hidden_live }
-    }
-
-    /// The nodes of `found` whose `changed` flag is set, built, with their lines and links:
-    /// (id, node, fingerprint). `hold_words`: the announcer goes without its words for now.
-    fn a11y_build(&self, found: &Found, changed: &[bool], fallback_name: &str, hold_words: bool) -> Vec<(AkId, AkNode, u64)> {
-        let mut children: Vec<Vec<AkId>> = vec![Vec::new(); found.slots.len()];
-        for &(parent, id) in &found.kids {
-            if changed[parent] { children[parent].push(id); }
-        }
-        let mut out = Vec::with_capacity(changed.iter().filter(|c| **c).count());
-        for (k, s) in found.slots.iter().enumerate().filter(|(k, _)| changed[*k]) {
-            let Some(i) = s.element else {
-                let mut root = AkNode::new(Role::Window);
-                root.set_transform(Affine::scale(f64::from(self.env.scale)));
-                root.set_bounds(AkRect { x0: 0.0, y0: 0.0, x1: round(self.viewport.0), y1: round(self.viewport.1) });
-                let title = self.host.window_title.current().unwrap_or(fallback_name);
-                if !title.is_empty() { root.set_label(title); }
-                let mut kids = std::mem::take(&mut children[k]);
-                // Rune draws `El::help` tooltips itself off macOS: the one showing is the root's child.
-                if let Some((tip, r)) = self.help_tooltip() {
-                    let mut node = AkNode::new(Role::Tooltip);
-                    node.set_label(tip);
-                    node.set_bounds(rect(r, [0.0; 2]));
-                    kids.push(TOOLTIP);
-                    out.push((TOOLTIP, node, s.print));
-                }
-                // Always there, so its first words are a change a reader announces, not a node
-                // that appeared.
-                let mut node = AkNode::new(Role::Status);
-                let (words, how) = self.host.announcement.words().unwrap_or_default();
-                if !words.is_empty() && !hold_words { node.set_label(words); }
-                node.set_live(if how == crate::LiveRegion::Assertive { accesskit::Live::Assertive } else { accesskit::Live::Polite });
-                node.set_bounds(AkRect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 });
-                kids.push(ANNOUNCER);
-                out.push((ANNOUNCER, node, s.print));
-                if let Some((size, _)) = s.set_size { root.set_size_of_set(size); }
-                root.set_children(kids);
-                out.push((ROOT, root, s.print));
-                continue;
-            };
-            let mut node = self.a11y_node(i, s.role, &s.walk);
-            let n = &self.tree.nodes[i];
-            let parent_slot = &found.slots[s.walk.slot];
-            let parent_role = parent_slot.role;
-            let is_set_item = crate::a11y::roles::ordered_set_item_in(s.role, parent_role);
-            if s.role == Role::ListItem
-                && parent_role == Role::List
-                && parent_slot.element.is_some_and(|p| {
-                    self.tree.nodes[p].a11y.more.as_deref().is_some_and(|m| m.list_start.is_some())
-                })
-            {
-                node.set_list_style(accesskit::ListStyle::Numeric);
-            }
-            if let Some(list) = self.commit.virtuals.get(&n.path) {
-                if crate::a11y::roles::ordered_set(s.role) { node.set_size_of_set(list.keys.len()); }
-                if crate::a11y::roles::table_container(s.role) && node.row_count().is_none() {
-                    node.set_row_count(list.keys.len());
-                }
-            }
-            // An app's own place in the set or table wins over the virtual list's index.
-            let virtual_pos = self.a11y_virtual_list_pos(i);
-            if let Some((index, _)) = virtual_pos {
-                if node.position_in_set().is_none() && is_set_item {
-                    node.set_position_in_set(index);
-                }
-                if s.role == Role::Row && node.row_index().is_none() && crate::a11y::roles::table_container(parent_role) {
-                    node.set_row_index(index);
-                }
-            }
-            // Set items carry their own size_of_set when levelled (flat trees/treegrids) or when
-            // their container is not an ordered set (e.g. articles in a virtual log or region).
-            if let Some(size) = self.a11y_item_set_size(
-                i,
-                is_set_item,
-                parent_role,
-                parent_slot.element,
-                virtual_pos.map(|(_, len)| len),
-            ) {
-                node.set_size_of_set(size);
-            }
-            if let Some((size, _)) = s.set_size { node.set_size_of_set(size); }
-            // Its text's lines and links come first, then its element children.
-            let mut text = vec![(s.id, node)];
-            self.a11y_text_nodes(i, &s.walk, &mut text);
-            let mut text = text.into_iter();
-            let (id, mut node) = text.next().unwrap_or((s.id, AkNode::new(s.role)));
-            if self.a11y_graft_node(i, &mut node) {
-                // Its foreign tree is its content; its own children stay out.
-                children[k].clear();
-                out.push((id, node, s.print));
-                continue;
-            }
-            let mut kids = node.children().to_vec();
-            kids.append(&mut children[k]);
-            node.set_children(kids);
-            out.push((id, node, s.print));
-            out.extend(text.map(|(id, n)| (id, n, s.print)));
-        }
-        out
-    }
-
-    /// Row `i`'s 0-based index and total row count in the virtual list it is a direct row of.
-    pub(crate) fn a11y_virtual_list_pos(&self, i: usize) -> Option<(usize, usize)> {
-        let n = &self.tree.nodes[i];
-        let list = self.commit.virtuals.get(&self.tree.nodes[n.parent?].path)?;
-        Some((list.index_of(n.key.as_deref()?)?, list.keys.len()))
-    }
-
-    /// Per-item `size_of_set` for an ordered-set item: levelled items carry their level's explicit
-    /// size, and items whose container does not own the set size (such as `article` rows in a
-    /// `log`, `region`, or omitted virtual wrapper) carry their explicit or virtual list count.
-    fn a11y_item_set_size(
-        &self,
-        i: usize,
-        is_set_item: bool,
-        parent_role: Role,
-        parent_element: Option<usize>,
-        virtual_len: Option<usize>,
-    ) -> Option<usize> {
-        if !is_set_item {
-            return None;
-        }
-        let n = &self.tree.nodes[i];
-        let explicit = n.a11y.more.as_ref().and_then(|m| m.set).map(|(_, size)| size);
-        if n.a11y.level.is_some() {
-            return explicit;
-        }
-        if crate::a11y::roles::ordered_set(parent_role) {
-            return if explicit.is_some() || parent_element == n.parent { None } else { virtual_len };
-        }
-        explicit.or(virtual_len)
     }
 }

@@ -3,7 +3,20 @@ use std::rc::Rc;
 use crate::Tx;
 
 pub(crate) type ReadFn = Box<dyn FnOnce(crate::states::States<'_>, &crate::ClipboardContent, &mut Tx)>;
+pub(crate) type PrimaryReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<String>, &mut Tx)>;
+pub(crate) type FormatsFn = Box<dyn FnOnce(crate::states::States<'_>, Vec<String>, &mut Tx)>;
+pub(crate) type FormatReadFn = Box<dyn FnOnce(crate::states::States<'_>, Option<Vec<u8>>, &mut Tx)>;
 pub(crate) type CopyImageFn = Box<dyn FnOnce(crate::states::States<'_>, Result<(), crate::CopyImageError>, &mut Tx)>;
+/// A `Tx::offer_primary_selection` text, read when something asks for the primary selection.
+#[derive(Clone)]
+pub(crate) struct PrimaryProvider(Rc<dyn Fn(crate::states::States<'_>) -> Option<String>>);
+impl PrimaryProvider {
+    #[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+    pub(crate) fn text(&self, states: crate::states::States<'_>) -> Option<String> { (self.0)(states) }
+}
+impl std::fmt::Debug for PrimaryProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("PrimaryProvider") }
+}
 
 /// A `Tx::read_clipboard` callback. `Tx` is `Clone`; clones share it and the runtime takes it once.
 #[derive(Clone)]
@@ -13,6 +26,36 @@ impl ClipboardRead {
 }
 impl std::fmt::Debug for ClipboardRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("ClipboardRead") }
+}
+
+/// A `Tx::read_primary_selection` callback. `Tx` is `Clone`; clones share it and the runtime takes it once.
+#[derive(Clone)]
+pub(crate) struct PrimarySelectionRead(Rc<std::cell::Cell<Option<PrimaryReadFn>>>);
+impl PrimarySelectionRead {
+    pub(crate) fn take(&self) -> Option<PrimaryReadFn> { self.0.take() }
+}
+impl std::fmt::Debug for PrimarySelectionRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("PrimarySelectionRead") }
+}
+
+/// A `Tx::clipboard_formats` callback. `Tx` is `Clone`; clones share it and the runtime takes it once.
+#[derive(Clone)]
+pub(crate) struct ClipboardFormatsRead(Rc<std::cell::Cell<Option<FormatsFn>>>);
+impl ClipboardFormatsRead {
+    pub(crate) fn take(&self) -> Option<FormatsFn> { self.0.take() }
+}
+impl std::fmt::Debug for ClipboardFormatsRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("ClipboardFormatsRead") }
+}
+
+/// A `Tx::read_clipboard_format` callback. `Tx` is `Clone`; clones share it and the runtime takes it once.
+#[derive(Clone)]
+pub(crate) struct ClipboardFormatRead(Rc<std::cell::Cell<Option<FormatReadFn>>>);
+impl ClipboardFormatRead {
+    pub(crate) fn take(&self) -> Option<FormatReadFn> { self.0.take() }
+}
+impl std::fmt::Debug for ClipboardFormatRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("ClipboardFormatRead") }
 }
 
 /// A `Tx::copy_image_then` callback. `Tx` is `Clone`; clones share it and the runtime takes it once.
@@ -27,11 +70,15 @@ impl std::fmt::Debug for CopyImageCallback {
 
 impl Tx {
     fn set_copy(&mut self, write: crate::ClipboardWrite, cb: Option<CopyImageCallback>) {
-        if let Some(old) = self.copy_image_callback.take() {
-            self.superseded_copy_images.push(old);
+        let cold = self.cold_mut();
+        if let Some(old_copy) = cold.copy.take() {
+            old_copy.fire_lost();
         }
-        self.copy = Some(write);
-        self.copy_image_callback = cb;
+        if let Some(old) = cold.copy_image_callback.take() {
+            cold.superseded_copy_images.push(old);
+        }
+        cold.copy = Some(write);
+        cold.copy_image_callback = cb;
     }
 
     fn map_copy_result(result: Result<(), crate::CopyImageError>) -> Result<(), crate::CopyError> {
@@ -40,6 +87,29 @@ impl Tx {
             crate::CopyImageError::Failed(msg) => crate::CopyError::Failed(msg),
             other => crate::CopyError::Failed(other.to_string()),
         })
+    }
+
+    /// Offers the app's own selection as Linux's primary selection (Wayland's
+    /// `zwp_primary_selection_v1`, or X11's `PRIMARY`), for a middle click in another app to
+    /// paste. Rune already offers what the pointer or keyboard selects in its own fields and
+    /// selectable text; call this when a selection the app keeps itself (text drawn on a
+    /// canvas, a document page) ends, as the pointer comes up. `text` runs only when something
+    /// asks for the selection, on the UI thread with the app's state as it is then, so a large
+    /// selection costs nothing until it's pasted; empty text gives nothing. On X11, whose
+    /// fallback takes the text up front, it runs once when the selection is taken. The
+    /// clipboard is left alone, and macOS, Windows and the web, which have no primary
+    /// selection, ignore it.
+    ///
+    /// ```
+    /// # use rune::Tx;
+    /// # struct Doc { picked: Vec<String> }
+    /// # fn _selected(tx: &mut Tx) {
+    /// tx.offer_primary_selection(|doc: &Doc| doc.picked.join(" "));
+    /// # }
+    /// ```
+    pub fn offer_primary_selection<S: 'static>(&mut self, text: impl Fn(&S) -> String + 'static) {
+        let provider = PrimaryProvider(Rc::new(move |states| states.cast::<S>().map(|s| text(s))));
+        self.cold_mut().primary_selection = Some(provider);
     }
 
     /// Request a clipboard write from the shell after this handler finishes.
@@ -86,6 +156,15 @@ impl Tx {
     /// ```
     pub fn copy_rich(&mut self, content: crate::ClipboardContent) {
         self.set_copy(crate::ClipboardWrite::new(content), None);
+    }
+
+    /// Copies `text`, with `html` as its formatting when there is any, as a browser does
+    /// ([`Tx::copy_rich`]), else as plain text ([`Tx::copy`]).
+    pub(crate) fn copy_text_or_html(&mut self, text: String, html: Option<String>) {
+        match html {
+            Some(html) => self.copy_rich(crate::ClipboardContent::new(text).with_html(html)),
+            None => self.copy(text),
+        }
     }
 
     /// Like [`Tx::copy_rich`], and calls `on_result` on a later frame with `Ok(())` once the OS
@@ -194,12 +273,13 @@ impl Tx {
     /// Clear the secret Rune copied last, from any window, if the clipboard still holds it
     /// (on lock, say). A secret copy asked for earlier in this handler is dropped.
     pub fn clear_secret_clipboard(&mut self) {
-        if self.copy.as_ref().is_some_and(crate::ClipboardWrite::is_secret) { self.copy = None; }
-        self.clear_secret = true;
+        let cold = self.cold_mut();
+        if cold.copy.as_ref().is_some_and(crate::ClipboardWrite::is_secret) { cold.copy = None; }
+        cold.clear_secret = true;
     }
 
     /// Read the OS clipboard asynchronously and paste into the focused field or root `on_paste`.
-    pub fn request_paste(&mut self) { self.paste = true; }
+    pub fn request_paste(&mut self) { self.cold_mut().paste = true; }
 
     /// Read the clipboard off the event thread and hand what it holds to `f`, as an update,
     /// once it arrives: an empty [`ClipboardContent`](crate::ClipboardContent) when it holds
@@ -213,10 +293,120 @@ impl Tx {
     /// tx.read_clipboard(|s: &mut Composer, content, _| s.preview = content.html().map(Into::into));
     /// # }
     /// ```
+    /// Copy a multi-MIME [`ClipboardOffer`](crate::ClipboardOffer) in one atomic clipboard write
+    /// (custom MIME types, lazy providers, and optional `on_lost` ownership notice).
+    ///
+    /// ```
+    /// # use rune::{ClipboardOffer, Tx};
+    /// # fn _copy(tx: &mut Tx) {
+    /// tx.copy_formats(
+    ///     ClipboardOffer::new()
+    ///         .mime("application/x-my-app", b"payload".to_vec())
+    ///         .text("fallback"),
+    /// );
+    /// # }
+    /// ```
+    pub fn copy_formats(&mut self, offer: crate::ClipboardOffer) {
+        self.set_copy(crate::ClipboardWrite::offer(offer), None);
+    }
+
+    /// Like [`Tx::copy_formats`], and calls `on_result` on a later frame with `Ok(())` once the
+    /// clipboard backend accepts the write or `Err(CopyError)` if superseded or rejected.
+    pub fn copy_formats_then<S: 'static>(
+        &mut self,
+        offer: crate::ClipboardOffer,
+        on_result: impl FnOnce(&mut S, Result<(), crate::CopyError>, &mut Tx) + 'static,
+    ) {
+        let f: CopyImageFn = Box::new(move |s, result, tx| {
+            if let Some(s) = s.cast::<S>() { on_result(s, Self::map_copy_result(result), tx); }
+        });
+        let cb = CopyImageCallback(Rc::new(std::cell::Cell::new(Some(f))));
+        self.set_copy(crate::ClipboardWrite::offer(offer), Some(cb));
+    }
+
     pub fn read_clipboard<S: 'static>(&mut self, f: impl FnOnce(&mut S, &crate::ClipboardContent, &mut Tx) + 'static) {
         let f: ReadFn = Box::new(move |s, content, tx| {
             if let Some(s) = s.cast::<S>() { f(s, content, tx); }
         });
-        self.clipboard_reads.push(ClipboardRead(Rc::new(std::cell::Cell::new(Some(f)))));
+        self.cold_mut().clipboard_reads.push(ClipboardRead(Rc::new(std::cell::Cell::new(Some(f)))));
+    }
+
+    /// Inspects the MIME types currently offered by the OS clipboard off the event thread and
+    /// delivers them to `f` on a later frame.
+    pub fn clipboard_formats<S: 'static>(&mut self, f: impl FnOnce(&mut S, Vec<String>, &mut Tx) + 'static) {
+        let f: FormatsFn = Box::new(move |s, formats, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, formats, tx); }
+        });
+        self.cold_mut().clipboard_formats_reads.push(ClipboardFormatsRead(Rc::new(std::cell::Cell::new(Some(f)))));
+    }
+
+    /// Reads raw bytes for a specific `mime` type from the OS clipboard off the event thread and
+    /// delivers `Some(bytes)` (or `None` if unavailable) to `f` on a later frame.
+    pub fn read_clipboard_format<S: 'static>(
+        &mut self,
+        mime: impl Into<String>,
+        f: impl FnOnce(&mut S, Option<Vec<u8>>, &mut Tx) + 'static,
+    ) {
+        let f: FormatReadFn = Box::new(move |s, data, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, data, tx); }
+        });
+        self.cold_mut().clipboard_format_reads.push((
+            mime.into(),
+            ClipboardFormatRead(Rc::new(std::cell::Cell::new(Some(f)))),
+        ));
+    }
+
+    /// Reads the Linux primary selection (Wayland's `PRIMARY` / X11's `PRIMARY`) off the event
+    /// thread and delivers its plain text to `f` on a later frame: `Some(text)` when non-empty
+    /// text is available, or `None` when empty, unavailable, or on platforms without a primary
+    /// selection (Windows, macOS, web, Android, iOS). Nothing is pasted anywhere.
+    ///
+    /// Use this in custom views (such as a terminal grid or canvas) that handle middle-click
+    /// paste themselves alongside [`Tx::offer_primary_selection`].
+    ///
+    /// ```
+    /// # use rune::Tx;
+    /// # struct Term { pasted: Option<String> }
+    /// # fn _middle_click(tx: &mut Tx) {
+    /// tx.read_primary_selection(|s: &mut Term, text, _| s.pasted = text);
+    /// # }
+    /// ```
+    pub fn read_primary_selection<S: 'static>(
+        &mut self,
+        f: impl FnOnce(&mut S, Option<String>, &mut Tx) + 'static,
+    ) {
+        let f: PrimaryReadFn = Box::new(move |s, text, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, text, tx); }
+        });
+        self.cold_mut()
+            .primary_selection_reads
+            .push(PrimarySelectionRead(Rc::new(std::cell::Cell::new(Some(f)))));
+    }
+
+    /// Reads raw bytes for a specific `mime` type from the Linux primary selection off the event
+    /// thread and delivers `Some(bytes)` (or `None` if unavailable or on platforms without a
+    /// primary selection) to `f` on a later frame.
+    ///
+    /// ```
+    /// # use rune::Tx;
+    /// # struct Term { raw: Option<Vec<u8>> }
+    /// # fn _middle_click(tx: &mut Tx) {
+    /// tx.read_primary_selection_format("text/plain;charset=utf-8", |s: &mut Term, data, _| {
+    ///     s.raw = data;
+    /// });
+    /// # }
+    /// ```
+    pub fn read_primary_selection_format<S: 'static>(
+        &mut self,
+        mime: impl Into<String>,
+        f: impl FnOnce(&mut S, Option<Vec<u8>>, &mut Tx) + 'static,
+    ) {
+        let f: FormatReadFn = Box::new(move |s, data, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, data, tx); }
+        });
+        self.cold_mut().primary_format_reads.push((
+            mime.into(),
+            ClipboardFormatRead(Rc::new(std::cell::Cell::new(Some(f)))),
+        ));
     }
 }

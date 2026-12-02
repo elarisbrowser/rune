@@ -1,6 +1,13 @@
 use rune::{Cx, El, Env, Runtime};
 use rune_kit::{Kit, SegmentedControl, Select, SelectAppearance};
 
+/// A kit that sizes segments to their labels (`Kit::segments_fit_labels`).
+fn fitting() -> Kit {
+    let mut k = Kit::neutral(true);
+    k.segments_fit_labels = true;
+    k
+}
+
 fn rect(rt: &Runtime<usize>, key: &str) -> [f32; 4] {
     rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no {key}")).rect
 }
@@ -24,6 +31,47 @@ fn fitted_segments_share_the_widest_labels_width_and_the_indicator_slides_betwee
     for _ in 0..120 { rt.frame(1.0 / 60.0); }
     let (indicator, target) = (rect(&rt, "indicator"), rect(&rt, "segment2"));
     assert!((indicator[0] - target[0]).abs() < 0.01 && (indicator[2] - target[2]).abs() < 0.01);
+}
+
+fn translated(selected: &usize, _: &mut Cx<usize>) -> El {
+    // One long word beside short ones, as a translation makes them: "Balanced" in Russian.
+    rune::row().child(
+        SegmentedControl::new(&["Без потерь", "Сбалансированное", "Максимум"], Some(*selected))
+            .width(Some(392.0))
+            .build(&fitting())
+            .key("seg"),
+    )
+}
+
+#[test]
+fn a_long_label_takes_the_room_short_ones_leave_and_the_indicator_follows() {
+    let k = fitting();
+    let labels = ["Без потерь", "Сбалансированное", "Максимум"];
+    assert!(SegmentedControl::new(&labels, None).width(Some(392.0)).labels_fit(&k));
+    assert!(!SegmentedControl::new(&labels, None).width(Some(240.0)).labels_fit(&k), "too narrow for all three");
+    let mut rt = Runtime::new(1usize, translated, (600.0, 100.0), Env::new(true, 1.0));
+    for _ in 0..60 { rt.frame(1.0 / 60.0); }
+    let els = rt.elements();
+    for l in labels {
+        let label = els.iter().find(|e| e.text.as_deref() == Some(l)).unwrap();
+        assert!(!label.text_cut, "{l} reads whole: {:?}", label.rect);
+    }
+    let widths: Vec<f32> = (0..3).map(|i| rect(&rt, &format!("segment{i}"))[2]).collect();
+    assert!(widths[1] > widths[0] && widths[1] > widths[2], "the long label's segment is the widest: {widths:?}");
+    assert!((widths.iter().sum::<f32>() - 392.0).abs() < 0.05, "they fill the width: {widths:?}");
+    let (indicator, target) = (rect(&rt, "indicator"), rect(&rt, "segment1"));
+    assert!((indicator[0] - target[0]).abs() < 0.05 && (indicator[2] - target[2]).abs() < 0.05, "{indicator:?} vs {target:?}");
+}
+
+#[test]
+fn labels_that_fit_equal_shares_keep_equal_segments() {
+    fn view(_: &usize, _: &mut Cx<usize>) -> El {
+        rune::row().child(SegmentedControl::new(&["A", "Longer", "C"], Some(0)).width(Some(300.0)).build(&Kit::neutral(true)).key("seg"))
+    }
+    let mut rt = Runtime::new(0usize, view, (600.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let widths: Vec<f32> = (0..3).map(|i| rect(&rt, &format!("segment{i}"))[2]).collect();
+    assert!(widths.iter().all(|w| (w - 100.0).abs() < 0.01), "equal: {widths:?}");
 }
 
 fn pickable(selected: &usize, _: &mut Cx<usize>) -> El {
@@ -293,4 +341,41 @@ fn an_inset_leaves_a_groove_around_the_pill_and_a_gap_between_segments() {
             assert!((0..4).all(|i| (pill[i] - target[i]).abs() < 0.01), "{ctl}: pill {pill:?} sits on segment {target:?}");
         }
     }
+}
+fn out_of_range(_: &usize, _: &mut Cx<usize>) -> El {
+    // A selection past the last segment (a list that shrank before its selection did).
+    rune::row().child(
+        SegmentedControl::new(&["Без потерь", "Сбалансированное", "Максимум"], Some(3))
+            .width(Some(392.0))
+            .build(&fitting())
+            .key("seg"),
+    )
+}
+
+#[test]
+fn a_selection_past_the_last_label_sized_segment_builds() {
+    let mut rt = Runtime::new(0usize, out_of_range, (600.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rect(&rt, "segment1")[2] > rect(&rt, "segment0")[2], "label-sized segments still");
+}
+
+fn translated_default(selected: &usize, _: &mut Cx<usize>) -> El {
+    rune::row().child(
+        SegmentedControl::new(&["Без потерь", "Сбалансированное", "Максимум"], Some(*selected))
+            .width(Some(392.0))
+            .build(&Kit::neutral(true))
+            .key("seg"),
+    )
+}
+
+/// By default a long label takes no room from the others: the segments stay equal, as they
+/// always were, and `labels_fit` says the long one is cut.
+#[test]
+fn by_default_segments_stay_equal_and_a_long_label_is_cut() {
+    let labels = ["Без потерь", "Сбалансированное", "Максимум"];
+    assert!(!SegmentedControl::new(&labels, None).width(Some(392.0)).labels_fit(&Kit::neutral(true)));
+    let mut rt = Runtime::new(1usize, translated_default, (600.0, 100.0), Env::new(true, 1.0));
+    for _ in 0..60 { rt.frame(1.0 / 60.0); }
+    let widths: Vec<f32> = (0..3).map(|i| rect(&rt, &format!("segment{i}"))[2]).collect();
+    assert!(widths.iter().all(|w| (w - widths[0]).abs() < 0.01), "equal segments: {widths:?}");
 }

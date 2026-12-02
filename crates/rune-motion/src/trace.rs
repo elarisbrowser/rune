@@ -4,7 +4,7 @@
 
 use std::fmt::Write as _;
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::props::{NodeId, PropId, prop};
 use crate::scene::Presented;
@@ -139,25 +139,34 @@ pub struct TraceHeader {
     pub scale: f32,
 }
 
+/// Locks `m`, taking back the data a panicking writer left behind instead of panicking on it.
+/// A private two-liner rather than a Rune dependency, which `rune-motion` must not take.
+fn unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// A `Write` that keeps everything in shared memory, for tests (`trace.contents()`).
 #[derive(Clone, Default)]
 pub struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
 
 impl SharedBuffer {
     pub fn contents(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        String::from_utf8_lossy(&unpoisoned(&self.0)).into_owned()
     }
 }
 
 impl Write for SharedBuffer {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
+        unpoisoned(&self.0).extend_from_slice(buf);
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
+
+/// A traced element's name and namespace, both optional and static.
+type Described = (Option<&'static str>, Option<(&'static str, &'static str)>);
 
 /// Writes one JSONL line per frame. Only elements whose presented state changed are written;
 /// unmounted ones go in `g`.
@@ -171,7 +180,7 @@ pub struct MotionTrace {
     time_scale: f32,
     line: String,
     names: FxMap<u64, &'static str>,
-    described: FxMap<u64, (Option<&'static str>, Option<(&'static str, &'static str)>)>,
+    described: FxMap<u64, Described>,
     namespaces: FxMap<u64, (&'static str, &'static str)>,
     class: String,
     host: String,

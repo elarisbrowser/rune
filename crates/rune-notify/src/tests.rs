@@ -1,6 +1,17 @@
 #![allow(unsafe_code)]
 
 use super::*;
+use std::sync::{Arc, Mutex};
+
+/// The handler is process-wide, so tests that install one take turns and leave none behind.
+fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn clear() {
+    *handler().lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
 
 /// Not on Linux, where a desktop's notification server would take the post.
 #[cfg(not(target_os = "linux"))]
@@ -10,6 +21,41 @@ fn a_bare_test_binary_cannot_post() {
     assert!(!available());
     assert!(!post(&Notification::new("n-1", "Response ready").body("Fix the build")));
     remove(&["n-1"]);
+}
+
+/// A handler that panics is logged and the click dropped: it must not unwind through the
+/// platform callback (`extern "C"` on macOS, `extern "system"` on Windows) that delivered it.
+#[test]
+fn a_panicking_handler_does_not_unwind_out_of_deliver() {
+    let _exclusive = exclusive();
+    on_click(|_| panic!("a handler's panic must not reach the platform callback"));
+    deliver(Click { id: "n-1".into(), info: Vec::new() });
+    clear();
+}
+
+/// A handler that reaches for the same state it is called under would self-deadlock if `deliver`
+/// kept the lock: it installs a replacement, which then takes the next click.
+#[test]
+fn a_handler_that_installs_another_completes_and_installs_it() {
+    let _exclusive = exclusive();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    on_click(move |_| {
+        // A `Fn`, so each call hands the new handler its own handle.
+        let sink = sink.clone();
+        on_click(move |c| sink.lock().unwrap_or_else(|e| e.into_inner()).push(c.id));
+    });
+    // A hang is the failure mode, so the click runs on a thread the test can time out on.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        deliver(Click { id: "n-1".into(), info: Vec::new() });
+        tx.send(()).ok();
+    });
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok(), "deliver deadlocked on the handler lock");
+
+    deliver(Click { id: "n-2".into(), info: Vec::new() });
+    assert_eq!(*seen.lock().unwrap_or_else(|e| e.into_inner()), ["n-2".to_owned()]);
+    clear();
 }
 
 #[test]
@@ -28,6 +74,42 @@ fn notification_sound_defaults_false_and_can_opt_in() {
     assert!(!loud.sound(false).sound);
 }
 
+#[test]
+fn permission_is_allowed_covers_allowed_and_provisional() {
+    assert!(Permission::Allowed.is_allowed());
+    assert!(Permission::Provisional.is_allowed());
+    assert!(!Permission::NotDetermined.is_allowed());
+    assert!(!Permission::Denied.is_allowed());
+    assert!(!Permission::Unavailable.is_allowed());
+}
+
+#[test]
+fn un_authorization_status_maps_to_permission() {
+    assert_eq!(permission_from_un_authorization_status(0), Permission::NotDetermined);
+    assert_eq!(permission_from_un_authorization_status(1), Permission::Denied);
+    assert_eq!(permission_from_un_authorization_status(2), Permission::Allowed);
+    assert_eq!(permission_from_un_authorization_status(3), Permission::Provisional);
+    assert_eq!(permission_from_un_authorization_status(4), Permission::Allowed);
+    assert_eq!(permission_from_un_authorization_status(-1), Permission::Unavailable);
+    assert_eq!(permission_from_un_authorization_status(99), Permission::Unavailable);
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn unavailable_process_reports_unavailable_permission() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    permission(move |p| {
+        tx.send(p).ok();
+    });
+    assert_eq!(rx.recv(), Ok(Permission::Unavailable));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    request_permission(move |p| {
+        tx.send(p).ok();
+    });
+    assert_eq!(rx.recv(), Ok(Permission::Unavailable));
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_toast_xml_honors_sound_option() {
@@ -35,6 +117,18 @@ fn windows_toast_xml_honors_sound_option() {
     assert!(silent_xml.contains("<audio silent=\"true\"/>"));
     let sound_xml = windows::xml(&Notification::new("n-2", "Loud").body("Body").sound(true), None);
     assert!(!sound_xml.contains("<audio silent=\"true\"/>"));
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_notification_setting_maps_to_permission() {
+    use ::windows::UI::Notifications::NotificationSetting;
+    assert_eq!(windows::permission_from_setting(NotificationSetting::Enabled), Permission::Allowed);
+    assert_eq!(windows::permission_from_setting(NotificationSetting::DisabledForApplication), Permission::Denied);
+    assert_eq!(windows::permission_from_setting(NotificationSetting::DisabledForUser), Permission::Denied);
+    assert_eq!(windows::permission_from_setting(NotificationSetting::DisabledByGroupPolicy), Permission::Denied);
+    assert_eq!(windows::permission_from_setting(NotificationSetting::DisabledByManifest), Permission::Denied);
+    assert_eq!(windows::permission_from_setting(NotificationSetting(99)), Permission::Unavailable);
 }
 
 #[cfg(target_os = "macos")]
@@ -52,8 +146,8 @@ fn macos_auth_options_include_sound_only_when_requested() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_click_reaches_the_handler_and_completes() {
+    let _exclusive = exclusive();
     use block2::RcBlock;
-    use std::sync::{Arc, Mutex};
     use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
     use objc2::{class, msg_send, sel};
 
@@ -89,7 +183,7 @@ fn a_click_reaches_the_handler_and_completes() {
 
     let got = Arc::new(Mutex::new(Vec::new()));
     let sink = got.clone();
-    *handler().lock().unwrap() = Some(Box::new(move |c| sink.lock().unwrap().push(c)));
+    on_click(move |c| sink.lock().unwrap().push(c));
     let completed = Arc::new(Mutex::new(false));
     let flag = completed.clone();
     let done = RcBlock::new(move || *flag.lock().unwrap() = true);
@@ -106,7 +200,7 @@ fn a_click_reaches_the_handler_and_completes() {
             withCompletionHandler: &*done
         ];
     });
-    *handler().lock().unwrap() = None;
+    clear();
 
     let got = got.lock().unwrap();
     assert_eq!(got.len(), 1);
@@ -126,7 +220,6 @@ fn authorization_requests_alert_and_badge_without_sound() {
     use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
     use objc2::{class, msg_send, sel};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::Arc;
 
     static SEEN: AtomicUsize = AtomicUsize::new(0);
 
@@ -163,7 +256,7 @@ fn authorization_requests_alert_and_badge_without_sound() {
     // valid ObjC completion block invoked synchronously inside this autorelease pool.
     objc2::rc::autoreleasepool(|_| unsafe {
         let center: *mut AnyObject = msg_send![fake, new];
-        mac::request_authorization(center, &*done);
+        mac::request_authorization(center, &done);
     });
 
     const UN_AUTH_BADGE: usize = 1 << 0;
@@ -175,4 +268,128 @@ fn authorization_requests_alert_and_badge_without_sound() {
     assert_ne!(options & UN_AUTH_ALERT, 0, "must request UNAuthorizationOptionAlert for banners");
     assert_eq!(options & UN_AUTH_SOUND, 0, "must stay silent and omit UNAuthorizationOptionSound");
     assert_eq!(options, UN_AUTH_BADGE | UN_AUTH_ALERT);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_permission_reads_authorization_status_from_center() {
+    use block2::Block;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
+    use objc2::{class, msg_send, sel};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+
+    static STATUS: AtomicIsize = AtomicIsize::new(0);
+    static PASS_NULL: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn authorization_status(_this: *mut AnyObject, _cmd: Sel) -> isize {
+        STATUS.load(Ordering::SeqCst)
+    }
+
+    let _ = AnyClass::get(c"RuneMacFakeNotificationSettings").unwrap_or_else(|| {
+        let mut b = ClassBuilder::new(c"RuneMacFakeNotificationSettings", class!(NSObject)).unwrap();
+        // SAFETY: `authorization_status` matches `- (UNAuthorizationStatus)authorizationStatus`.
+        unsafe {
+            b.add_method(sel!(authorizationStatus), authorization_status as extern "C" fn(_, _) -> _);
+        }
+        b.register()
+    });
+
+    extern "C" fn get_settings(_this: *mut AnyObject, _cmd: Sel, done: &Block<dyn Fn(*mut AnyObject)>) {
+        if PASS_NULL.load(Ordering::SeqCst) {
+            done.call((std::ptr::null_mut(),));
+            return;
+        }
+        let cls = AnyClass::get(c"RuneMacFakeNotificationSettings").unwrap();
+        // SAFETY: `cls` is a registered `NSObject` subclass; `new` returns a retained object.
+        let settings: Retained<AnyObject> = unsafe { msg_send![cls, new] };
+        done.call((Retained::as_ptr(&settings).cast_mut(),));
+    }
+
+    let center_cls = AnyClass::get(c"RuneMacFakeSettingsCenter").unwrap_or_else(|| {
+        let mut b = ClassBuilder::new(c"RuneMacFakeSettingsCenter", class!(NSObject)).unwrap();
+        // SAFETY: `get_settings` matches `getNotificationSettingsWithCompletionHandler:`.
+        unsafe {
+            b.add_method(
+                sel!(getNotificationSettingsWithCompletionHandler:),
+                get_settings as extern "C" fn(_, _, _),
+            );
+        }
+        b.register()
+    });
+
+    let cases = [
+        (0, false, Permission::NotDetermined),
+        (1, false, Permission::Denied),
+        (2, false, Permission::Allowed),
+        (3, false, Permission::Provisional),
+        (4, false, Permission::Allowed),
+        (0, true, Permission::Unavailable),
+    ];
+    for (raw, pass_null, expected) in cases {
+        STATUS.store(raw, Ordering::SeqCst);
+        PASS_NULL.store(pass_null, Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        // SAFETY: `center_cls` is a registered `NSObject` subclass implementing
+        // `getNotificationSettingsWithCompletionHandler:`.
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let center: Retained<AnyObject> = msg_send![center_cls, new];
+            mac::permission_on(Retained::as_ptr(&center).cast_mut(), move |p| {
+                tx.send(p).ok();
+            });
+        });
+        assert_eq!(rx.recv(), Ok(expected));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_request_permission_requests_alert_and_badge_and_maps_result() {
+    use block2::Block;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
+    use objc2::{class, msg_send, sel};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    static SEEN_OPTIONS: AtomicUsize = AtomicUsize::new(0);
+    static GRANT: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn request_auth(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        options: usize,
+        done: &Block<dyn Fn(Bool, *mut AnyObject)>,
+    ) {
+        SEEN_OPTIONS.store(options, Ordering::SeqCst);
+        let granted = if GRANT.load(Ordering::SeqCst) { Bool::YES } else { Bool::NO };
+        done.call((granted, std::ptr::null_mut()));
+    }
+
+    let center_cls = AnyClass::get(c"RuneMacFakeRequestPermCenter").unwrap_or_else(|| {
+        let mut b = ClassBuilder::new(c"RuneMacFakeRequestPermCenter", class!(NSObject)).unwrap();
+        // SAFETY: `request_auth` matches `requestAuthorizationWithOptions:completionHandler:`.
+        unsafe {
+            b.add_method(
+                sel!(requestAuthorizationWithOptions:completionHandler:),
+                request_auth as extern "C" fn(_, _, _, _),
+            );
+        }
+        b.register()
+    });
+
+    for (grant, expected) in [(true, Permission::Allowed), (false, Permission::Denied)] {
+        SEEN_OPTIONS.store(0, Ordering::SeqCst);
+        GRANT.store(grant, Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        // SAFETY: `center_cls` is a registered `NSObject` subclass implementing
+        // `requestAuthorizationWithOptions:completionHandler:`.
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let center: Retained<AnyObject> = msg_send![center_cls, new];
+            mac::request_permission_on(Retained::as_ptr(&center).cast_mut(), move |p| {
+                tx.send(p).ok();
+            });
+        });
+        assert_eq!(rx.recv(), Ok(expected));
+        assert_eq!(SEEN_OPTIONS.load(Ordering::SeqCst), mac::auth_options(false));
+    }
 }

@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
 use std::sync::mpsc;
@@ -9,44 +9,8 @@ use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
 
 use crate::el::Align;
 use crate::overlay::{Placement, ScreenEdge};
+use crate::platform::wayland::wire_test_support::{host_read_once, push_str, push_u32, send_msg, u32_at};
 use crate::OverlayOptions;
-
-fn push_u32(buf: &mut Vec<u8>, v: u32) {
-    buf.extend_from_slice(&v.to_ne_bytes());
-}
-
-fn push_str(buf: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
-    push_u32(buf, (bytes.len() + 1) as u32);
-    buf.extend_from_slice(bytes);
-    buf.push(0);
-    while buf.len() % 4 != 0 {
-        buf.push(0);
-    }
-}
-
-fn send_msg(stream: &mut UnixStream, sender_id: u32, opcode: u16, payload: &[u8]) -> std::io::Result<()> {
-    let total = 8 + payload.len();
-    let mut msg = Vec::with_capacity(total);
-    push_u32(&mut msg, sender_id);
-    push_u32(&mut msg, ((total as u32) << 16) | u32::from(opcode));
-    msg.extend_from_slice(payload);
-    stream.write_all(&msg)
-}
-
-fn u32_at(buf: &[u8], offset: usize) -> u32 {
-    u32::from_ne_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]])
-}
-
-fn host_read_once(host: &Connection) {
-    let guard = host.prepare_read().or_else(|| {
-        host.backend().dispatch_inner_queue().ok();
-        host.prepare_read()
-    });
-    if let Some(guard) = guard {
-        guard.read().ok();
-    }
-}
 
 #[derive(Debug)]
 enum ServerMsg {
@@ -86,11 +50,11 @@ fn spawn_deferred_compositor(
                     push_u32(&mut p, name);
                     push_str(&mut p, iface);
                     push_u32(&mut p, ver);
-                    if send_msg(&mut server, registry_id, 0, &p).is_err() { return; }
+                    send_msg(&mut server, registry_id, 0, &p).ok();
                 }
             } else if sender_id == 1 && opcode == 0 && payload.len() >= 4 {
                 let cb_id = u32_at(&payload, 0);
-                if send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).is_err() { break; }
+                send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).ok();
             } else if sender_id == registry_id && registry_id != 0 && opcode == 0 && payload.len() >= 8 {
                 let name = u32_at(&payload, 0);
                 let str_len = u32_at(&payload, 4) as usize;
@@ -103,10 +67,10 @@ fn spawn_deferred_compositor(
                 // Intentionally withhold `configure` so any blocking wait inside
                 // `LayerSurface::new` would stall or fail.
                 layer_id = u32_at(&payload, 0);
-                let _ = tx.send(ServerMsg::LayerCreated { registry_id, layer_id });
+                tx.send(ServerMsg::LayerCreated { registry_id, layer_id }).ok();
             } else if sender_id == layer_id && layer_id != 0 && opcode == 6 && payload.len() >= 4 {
                 // zwlr_layer_surface_v1.ack_configure (opcode 6)
-                let _ = tx.send(ServerMsg::AckConfigure(u32_at(&payload, 0)));
+                tx.send(ServerMsg::AckConfigure(u32_at(&payload, 0))).ok();
             }
         }
     });
@@ -148,7 +112,7 @@ fn a_layer_surface_is_made_without_waiting_and_takes_a_buffer_once_its_first_con
     let before_cfg = layer.dispatch();
     assert_eq!(before_cfg.closed, None);
     assert_eq!(before_cfg.size, None);
-    assert_eq!(before_cfg.scale, Some(2));
+    assert_eq!(before_cfg.scale, Some(crate::platform::layer_shell_machine::scale::SurfaceScale::Integer(2)));
     assert!(!layer.is_configured(), "scale alone must not configure the surface");
     assert!(layer.is_live());
 

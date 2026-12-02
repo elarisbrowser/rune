@@ -1,0 +1,284 @@
+use super::super::*;
+use crate::{Color, Cx, El, Env, LoopSpec, Runtime, TextMark, col, el, text};
+
+struct State { mark: Option<String> }
+
+/// Rows of text, one marked, each under two nested opacity scopes that fold into their one
+/// primitive, beside a spinner that keeps frames coming so paint keep stays on.
+fn view(s: &State, cx: &mut Cx<State>) -> El {
+    if let Some(path) = &s.mark {
+        cx.mark_texts([TextMark::new(path.clone(), 0..4, "row2")]);
+    }
+    let rows = (0..6).map(|i| {
+        let folded = el().key(format!("outer-{i}")).opacity(0.5)
+            .child(el().key(format!("inner-{i}")).opacity(0.8).child(el().key(format!("dot-{i}")).size(8.0, 8.0).fill(Color::WHITE)));
+        col().key(format!("row-{i}")).gap(2.0).child(folded).child(text(format!("row{i} text")).key(format!("t{i}")).size(120.0, 18.0).selectable(true))
+    });
+    col().w_full().h_full().padding(8.0)
+        .child(el().key("spinner").size(16.0, 16.0).fill(Color::WHITE).looping(LoopSpec::rotation(1.0)))
+        .child(col().key("rows").gap(4.0).children(rows))
+}
+
+fn make(mark: bool) -> Runtime<State> {
+    let mut rt = Runtime::new(State { mark: None }, view, (320.0, 320.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    if mark {
+        rt.state.mark = Some(rt.core().tree.nodes[idx(&rt, "t2")].path.clone());
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+    }
+    rt
+}
+
+fn idx(rt: &Runtime<State>, key: &str) -> usize {
+    rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap()
+}
+
+fn assert_same(copy: &Runtime<State>, fresh: &Runtime<State>, label: &str) {
+    assert_eq!(bytemuck::cast_slice::<Instance, u8>(&copy.core().instances), bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances), "{label}: instances differ");
+    assert_eq!(copy.core().marks, fresh.core().marks, "{label}: marks differ");
+    assert_eq!(copy.core().hit.hits, fresh.core().hit.hits, "{label}: hits differ");
+    assert_eq!(copy.core().paint.drawn, fresh.core().paint.drawn, "{label}: drawn rects differ");
+}
+
+#[test]
+fn marked_and_selected_text_is_never_copied_and_copies_match_fresh() {
+    let dt = 1.0 / 60.0;
+    let mut rt = make(true);
+    rt.set_paint_keep_strict(true);
+    for _ in 0..3 { rt.frame(dt); }
+    assert!(rt.core().paint.keep.on, "paint keep is on while the spinner turns");
+    let recs = |rt: &Runtime<State>, key: &str| rt.core().paint.keep.recs[idx(rt, key)];
+    assert!(!rt.core().mark_ranges().is_empty(), "the mark resolves");
+    assert!(!recs(&rt, "t2").keep, "marked text is never copied");
+    assert!(recs(&rt, "t4").keep, "unmarked text is copied");
+    assert!(recs(&rt, "row-4").keep && !recs(&rt, "row-2").keep, "a marked row isn't copied whole");
+    assert!(rt.core().paint.keep.unmarked > 0, "the nested scopes folded and moved later records down");
+
+    // Select inside t4: it stops being copied with its row, while t2 stays marked.
+    let d = rt.core().paint.drawn[idx(&rt, "t4")];
+    let y = d[1] + d[3] / 2.0;
+    rt.pointer_move(d[0] + 1.0, y);
+    rt.pointer_down(d[0] + 1.0, y);
+    rt.frame(dt);
+    rt.pointer_move(d[0] + 40.0, y);
+    rt.frame(dt);
+    rt.frame(dt);
+    rt.pointer_up(d[0] + 40.0, y);
+    rt.frame(dt);
+    rt.frame(dt);
+    assert!(rt.selected_text().is_some_and(|t| !t.is_empty()), "the drag selected text in t4 at {d:?}");
+    assert!(rt.core().selection_ranges().iter().any(|r| r.0 == idx(&rt, "t4")));
+    assert!(rt.core().paint.keep.on);
+    assert!(!recs(&rt, "t4").keep && !recs(&rt, "row-4").keep, "selected text is never copied");
+    assert!(!recs(&rt, "t2").keep && recs(&rt, "t5").keep);
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+
+    // Release-like copies match a full paint byte for byte, frame after frame.
+    let (mut copy, mut fresh) = (make(true), make(true));
+    copy.core_mut().paint.keep.force_copy = true;
+    for f in 0..8 {
+        copy.frame(dt);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(dt);
+        assert_same(&copy, &fresh, &format!("frame {f}"));
+    }
+    assert!(copy.core().paint.keep.last_kept > 0, "copies happened");
+}
+
+#[test]
+fn records_after_a_folded_scope_shift_only_inside_the_subtree() {
+    let dt = 1.0 / 60.0;
+    let mut rt = make(false);
+    for _ in 0..3 { rt.frame(dt); }
+    let k = &rt.core().paint.keep;
+    // Each row's records sit after the rows before it: one instance range per row, in order,
+    // with no record reaching into the next row's after the folds moved markers out.
+    let mut last = 0;
+    for i in 0..6 {
+        let r = k.recs[idx(&rt, &format!("row-{i}"))];
+        assert!(r.inst[0] >= last && r.inst[1] >= r.inst[0], "row {i}: {:?} after {last}", r.inst);
+        for key in [format!("outer-{i}"), format!("inner-{i}"), format!("dot-{i}"), format!("t{i}")] {
+            let c = k.recs[idx(&rt, &key)];
+            assert!(c.inst[0] >= r.inst[0] && c.inst[1] <= r.inst[1], "{key}: {:?} outside row {:?}", c.inst, r.inst);
+        }
+        last = r.inst[1];
+    }
+    assert!(last as usize <= rt.core().instances.len());
+}
+
+#[test]
+fn scroll_svg_icon_under_group_opacity_folded_layer_matches_fresh() {
+    use crate::{Icon, ScrollSpec, icon, row};
+    static LINK: Icon = Icon {
+        name: "link-folded-keep-repro",
+        view: 16.0,
+        body: r#"<path d="M3 8h10M8 3l5 5-5 5" stroke="currentColor" stroke-width="1.5" fill="none"/>"#,
+    };
+    let view = |_: &(), _: &mut Cx<()>| {
+        col().key("scroll").size(400.0, 260.0).scroll(ScrollSpec { stick_bottom: false }).children(
+            (0..12).map(|i| {
+                let action = row()
+                    .size(24.0, 24.0)
+                    .center()
+                    .radius(4.0)
+                    .hover(Color::WHITE.alpha(0.08))
+                    .child(icon(&LINK, 14.0).key("icon").color(Color::WHITE))
+                    .group_opacity(0.48, 1.0);
+                col().key(format!("a1:{i}")).w_full().h(56.0).hover_group()
+                    .child(text(format!("Message {i}")).h(24.0))
+                    .child(row().h(24.0).child(action))
+            }),
+        )
+    };
+    for scale in [1.0f32, 1.25, 4.0 / 3.0, 1.5, 2.0] {
+        let dt = 1.0 / 60.0;
+        let mut strict = Runtime::new((), view, (400.0, 260.0), Env::new(true, scale));
+        #[cfg(debug_assertions)]
+        strict.set_paint_keep_strict(true);
+        let mut copy = Runtime::new((), view, (400.0, 260.0), Env::new(true, scale));
+        let mut fresh = Runtime::new((), view, (400.0, 260.0), Env::new(true, scale));
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.frame(0.0);
+            r.frame(dt);
+        }
+        copy.core_mut().paint.keep.force_copy = true;
+        for (step, &(px, py, dy)) in [
+            (120.0f32, 80.0f32, -48.0f32),
+            (120.0, 80.0, 48.0),
+            (180.0, 120.0, -48.0),
+            (20.0, 120.0, -48.0),
+            (20.0, 120.0, 48.0),
+            (220.0, 140.0, -72.0),
+        ].iter().enumerate() {
+            for r in [&mut strict, &mut copy, &mut fresh] {
+                r.pointer_move(px, py);
+                r.wheel(px, py, dy);
+            }
+            for sub in 0..4 {
+                strict.frame(dt);
+                copy.frame(dt);
+                fresh.core_mut().paint.keep.off_once = true;
+                fresh.frame(dt);
+                assert_eq!(
+                    bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+                    bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+                    "scale={scale} step={step} sub={sub}: instances differ",
+                );
+                assert_eq!(copy.core().hit.hits, fresh.core().hit.hits, "scale={scale} step={step} sub={sub}: hits differ");
+            }
+        }
+        assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale}: strict mismatches");
+    }
+}
+
+#[test]
+fn folded_layer_descendants_never_copy_independently_while_owner_stays_keepable() {
+    use crate::{Icon, ScrollSpec, icon, memo, row};
+    static LINK: Icon = Icon {
+        name: "link-folded-keep-nested",
+        view: 16.0,
+        body: r#"<path d="M3 8h10M8 3l5 5-5 5" stroke="currentColor" stroke-width="1.5" fill="none"/>"#,
+    };
+    // 1. Unshifted rebuild of an opacity wrapper around a memo-reused SVG icon: the wrapper
+    // folds its layer into the icon on frame 1, so rebuilding the wrapper on frame 2 must not
+    // let PaintKeep copy the already-folded icon instance (which would double-apply 0.48).
+    let unshifted_view = |tick: &u32, _: &mut Cx<u32>| {
+        let leaf = memo("icon", 0u32, || icon(&LINK, 14.0).color(Color::WHITE));
+        let mut wrap = row().key("wrap").size(28.0, 28.0).center().opacity(0.48).child(leaf);
+        if *tick % 2 == 1 {
+            wrap = wrap.label("odd");
+        }
+        col().size(120.0, 60.0).child(wrap)
+    };
+    let dt = 1.0 / 60.0;
+    let mut strict = Runtime::new(0u32, unshifted_view, (120.0, 60.0), Env::new(true, 1.0));
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    let mut copy = Runtime::new(0u32, unshifted_view, (120.0, 60.0), Env::new(true, 1.0));
+    let mut fresh = Runtime::new(0u32, unshifted_view, (120.0, 60.0), Env::new(true, 1.0));
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.frame(0.0);
+        r.frame(dt);
+    }
+    let wrap_idx = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("wrap")).unwrap();
+    let icon_idx = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("icon")).unwrap();
+    assert!(strict.core().paint.keep.recs[wrap_idx].keep, "folding owner itself remains keepable");
+    assert!(!strict.core().paint.keep.recs[icon_idx].keep, "folded descendant cannot be copied independently");
+    copy.core_mut().paint.keep.force_copy = true;
+    for step in 1..=4 {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update(|t, _| *t = step);
+        }
+        strict.frame(dt);
+        copy.frame(dt);
+        fresh.core_mut().paint.keep.off_once = true;
+        fresh.frame(dt);
+        assert_eq!(
+            bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+            bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+            "unshifted step={step}: folded icon copy must match fresh paint",
+        );
+    }
+    assert_eq!(strict.paint_keep_mismatches(), 0);
+
+    // 2. Nested folded opacity scopes + virtualized hover_group rows with streaming text.
+    let nested_view = |tick: &u32, _: &mut Cx<u32>| {
+        let t = *tick;
+        col().key("scroll").size(360.0, 220.0).scroll(ScrollSpec { stick_bottom: false }).child(
+            col().key("vrows").w_full().growth(crate::GrowthSpec::default()).virtual_rows(
+                24,
+                52.0,
+                |_: &u32, i| format!("a1:{i}").into(),
+                move |_: &u32, i| {
+                    let nested = el().key("outer").opacity(0.5)
+                        .child(el().key("inner").opacity(0.8)
+                            .child(icon(&LINK, 14.0).key("icon").color(Color::WHITE)));
+                    let action = row().size(24.0, 24.0).center().group_opacity(0.48, 1.0)
+                        .child(icon(&LINK, 14.0).key("action-icon").color(Color::WHITE));
+                    col().key(format!("a1:{i}")).w_full().h(52.0).hover_group()
+                        .child(text(if i == 23 { format!("Streaming {t}") } else { format!("Msg {i}") }).h(22.0))
+                        .child(row().h(24.0).gap(4.0).child(action).child(nested))
+                },
+            ),
+        )
+    };
+    for scale in [1.0f32, 1.25, 4.0 / 3.0, 1.5] {
+        let mut strict = Runtime::new(0u32, nested_view, (360.0, 220.0), Env::new(true, scale));
+        #[cfg(debug_assertions)]
+        strict.set_paint_keep_strict(true);
+        let mut copy = Runtime::new(0u32, nested_view, (360.0, 220.0), Env::new(true, scale));
+        let mut fresh = Runtime::new(0u32, nested_view, (360.0, 220.0), Env::new(true, scale));
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.frame(0.0);
+            r.frame(dt);
+        }
+        // Verify nested folding keeps the outermost owner keepable while clearing inner and icon.
+        let outer_i = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("outer")).unwrap();
+        let inner_i = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("inner")).unwrap();
+        let icon_i = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("icon")).unwrap();
+        assert!(strict.core().paint.keep.recs[outer_i].keep, "outer folded owner stays keepable");
+        assert!(!strict.core().paint.keep.recs[inner_i].keep, "inner folded scope is not independently keepable");
+        assert!(!strict.core().paint.keep.recs[icon_i].keep, "leaf under nested fold is not independently keepable");
+        copy.core_mut().paint.keep.force_copy = true;
+        for (step, &(px, dy)) in [(90.0f32, -40.0f32), (180.0, 40.0), (240.0, -64.0), (140.0, 32.0)].iter().enumerate() {
+            for r in [&mut strict, &mut copy, &mut fresh] {
+                r.update(|t, _| *t = step as u32 + 1);
+                r.pointer_move(px, 110.0);
+                r.wheel(px, 110.0, dy);
+            }
+            for sub in 0..3 {
+                strict.frame(dt);
+                copy.frame(dt);
+                fresh.core_mut().paint.keep.off_once = true;
+                fresh.frame(dt);
+                assert_eq!(
+                    bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
+                    bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+                    "virtual nested scale={scale} step={step} sub={sub}: instances differ",
+                );
+            }
+        }
+        assert_eq!(strict.paint_keep_mismatches(), 0, "virtual nested scale={scale}: strict mismatches");
+    }
+}

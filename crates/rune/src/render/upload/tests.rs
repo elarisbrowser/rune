@@ -353,6 +353,101 @@ fn only_a_changed_params_or_length_batches_again() {
     assert_eq!(prepare(&mut renderer, &[]), (1, vec![], vec![]), "emptied");
 }
 
+/// Patching a rotating glyph's angle (`params[0]`) on a loop-only step keeps existing batches.
+#[test]
+fn patched_glyph_rotation_keeps_batches() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let mut instances = vec![
+        square(0.0, 0.0),
+        Instance { params: [0.0, KIND_GLYPH, 0.0, 1.0], uv: [0.0, 0.0, 18.0, 18.0], ..square(8.0, 8.0) },
+    ];
+    renderer.next_instances(1, None);
+    renderer.prepare(device, queue, &mut text.atlas, &instances, SIZE);
+    let runs_before = renderer.uploads.batch_runs;
+
+    instances[1].params[0] = 1.25;
+    renderer.next_instances(1, Some(vec![1]));
+    renderer.prepare(device, queue, &mut text.atlas, &instances, SIZE);
+    assert_eq!(renderer.uploads.batch_runs, runs_before, "rotation angle change must not rebatch");
+
+    instances[1].params[2] = 1.0;
+    renderer.next_instances(1, Some(vec![1]));
+    renderer.prepare(device, queue, &mut text.atlas, &instances, SIZE);
+    assert_eq!(renderer.uploads.batch_runs, runs_before + 1, "glyph atlas page change must rebatch");
+}
+
+/// Patching a rotating glyph's angle inside an open opacity layer marks that layer reached,
+/// re-plans the layer's bounds for the turned quad without rebatching, and completes a partial
+/// `arm_loop` draw.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn arm_loop_replans_rotating_glyph_inside_open_opacity_layer() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let size = (64u32, 64u32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("arm-loop-layer-target"),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let mut instances = vec![
+        Instance::begin_layer([20.0, 20.0, 16.0, 16.0], NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() }),
+        Instance { rect: [20.0, 20.0, 16.0, 16.0], fill: [0.2, 0.2, 0.2, 1.0], clip: NO_CLIP, ..Zeroable::zeroed() },
+        Instance {
+            rect: [20.0, 20.0, 16.0, 16.0],
+            fill: [1.0, 1.0, 1.0, 1.0],
+            params: [0.0, KIND_GLYPH, 0.0, 1.0],
+            uv: [0.0, 0.0, 16.0, 16.0],
+            clip: NO_CLIP,
+            ..Zeroable::zeroed()
+        },
+        Instance::end_layer(),
+    ];
+
+    // Frame 0: establish kept frame and held instances for paint 1.
+    renderer.next_instances(1, None);
+    renderer.arm_damage(device, queue, &[[0, 0, size.0, size.1]], clear, size, OFFSCREEN_FORMAT, true);
+    renderer.prepare(device, queue, &mut text.atlas, &instances, size);
+    let mut enc = device.create_command_encoder(&Default::default());
+    assert!(renderer.draw_armed(&mut enc, &view));
+    renderer.submit(queue, enc);
+    assert_eq!(renderer.damage_drawn(), Ok(damaged::KeptDraw::Whole));
+    let runs_before = renderer.uploads.batch_runs;
+    let edges_upright = renderer.layers.plan_edges(0);
+
+    // Frame 1: rotate glyph to 45 deg inside the open opacity layer via arm_loop.
+    instances[2].params[0] = std::f32::consts::FRAC_PI_4;
+    renderer.next_instances(1, Some(vec![2]));
+    let rects = renderer
+        .arm_loop(device, queue, 1, &instances, &[2], clear, size, OFFSCREEN_FORMAT, true)
+        .expect("opacity layer with rotating glyph must arm partial loop draw");
+    assert!(!rects.is_empty());
+    assert!(!renderer.cycle_leaves_layers(), "patched glyph inside layer must re-plan layers");
+    renderer.prepare(device, queue, &mut text.atlas, &instances, size);
+    assert_eq!(renderer.uploads.batch_runs, runs_before, "rotation angle patch must not rebatch");
+    let edges_turned = renderer.layers.plan_edges(0);
+    assert!(
+        edges_turned[0] < edges_upright[0] && edges_turned[2] > edges_upright[2],
+        "layer bounds must expand for rotated glyph: upright={edges_upright:?} turned={edges_turned:?}",
+    );
+    let mut enc = device.create_command_encoder(&Default::default());
+    assert!(renderer.draw_armed(&mut enc, &view));
+    renderer.submit(queue, enc);
+    assert_eq!(renderer.damage_drawn(), Ok(damaged::KeptDraw::Partial));
+}
+
 /// Idle rest (`give_back(false)`) drops GPU textures (and layer image bind groups) for image
 /// pages `ImageAtlas::rest` emptied while keeping visible pages resident; hidden/covered rest
 /// (`give_back(true)`) drops every image GPU texture, and the first drawn frame on wake
@@ -793,4 +888,62 @@ fn gpu_upload_drops_cpu_page_buffers_and_survives_growth_device_loss_and_cpu_pai
     cpu_near(20, [40, 80, 230, 255], "CPU paint mip");
     cpu_near(28, [230, 190, 20, 255], "CPU paint standalone");
     assert_eq!(images.cpu_bytes(), 0, "on-demand CPU paint does not retain page buffers on the atlas");
+}
+
+#[test]
+fn write_rows_handles_multi_aspect_format_without_panicking() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    assert_eq!(wgpu::TextureFormat::Depth24PlusStencil8.block_copy_size(None), None);
+    let staging = Staging::new(&gpu.device, &gpu.queue);
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("depth-stencil-write-rows-test"),
+        size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth24PlusStencil8,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let data = [0u8; 64];
+    Renderer::write_rows(&staging, &texture, &data, (0, 2));
+
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut atlas = Atlas::new();
+    let a = [square(0.0, 0.0), square(8.0, 0.0)];
+    let b = [square(16.0, 0.0)];
+    assert_eq!(renderer.prepare_lists(&gpu.device, &gpu.queue, &mut atlas, &[&a, &b], SIZE), vec![0..2, 2..3]);
+    let ptr = renderer.uploads.lists.as_ptr();
+    let cap = renderer.uploads.lists.capacity();
+    assert!(cap >= 3);
+    assert_eq!(renderer.prepare_lists(&gpu.device, &gpu.queue, &mut atlas, &[&b, &a], SIZE), vec![0..1, 1..3]);
+    assert_eq!(renderer.uploads.lists.as_ptr(), ptr, "prepare_lists reuses concatenated scratch allocation");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        renderer.uploads.give_back_rect();
+        assert_eq!(renderer.uploads.lists.capacity(), 0);
+    }
+}
+
+#[test]
+fn upload_images_reads_shared_pixels_arc_with_zero_cpu_atlas_copy() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let shared: std::sync::Arc<[u8]> = std::sync::Arc::from([200u8, 40, 20, 255].repeat(16 * 16));
+    let px = crate::Pixels::from_shared(16, 16, std::sync::Arc::clone(&shared));
+    let mut images = crate::pixels::ImageAtlas::default();
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    images.set_backing(crate::pixels::Backing::Gpu);
+    assert!(images.place(&px, [16.0, 16.0]).is_some());
+    assert_eq!(images.cpu_bytes(), 0);
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    assert_eq!(images.cpu_bytes(), 0);
+    assert_eq!(std::sync::Arc::strong_count(&shared), 2, "renderer retains no extra Arc clone after GPU upload");
+    // Swapping to a new shared buffer drops the old one and uploads without CPU shadow pages.
+    let next: std::sync::Arc<[u8]> = std::sync::Arc::from([10u8, 220, 30, 255].repeat(16 * 16));
+    px.set_shared(16, 16, std::sync::Arc::clone(&next));
+    assert_eq!(std::sync::Arc::strong_count(&shared), 1);
+    assert!(images.place(&px, [16.0, 16.0]).is_some());
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    assert_eq!(images.cpu_bytes(), 0);
+    assert_eq!(std::sync::Arc::strong_count(&next), 2);
 }

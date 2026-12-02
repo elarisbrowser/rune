@@ -38,9 +38,10 @@
 //! pixels. The gap rounds by size, not position, so the same control draws alike wherever it
 //! sits. It is decided at rest, so a glide eases into and out of it.
 
-use std::collections::HashMap;
 
 use rune_motion::{NodeId, Presented, Rect};
+
+use crate::runtime::HashMap;
 
 /// How far each edge of a moving node is from where it comes to rest (device px), and that
 /// resting rect (points), which keys its glide.
@@ -63,6 +64,22 @@ pub(in crate::runtime) fn motion(p: &Presented, rest: Option<Rect>, s: f32, anch
         by[3] = by[1];
     }
     Some(Motion { by, rest: b, k: 1.0 })
+}
+
+/// Like [`motion`], built from pre-snapped current and resting device-pixel edges (`r_now`,
+/// `r_rest`) so `r_now - by == r_rest` bit-for-bit without ±1/64 px quantization drift when
+/// paint-only offset snapping (`off_d_rest`) shifts the exact rect before 1/64 px quantization.
+pub(in crate::runtime) fn motion_from_px(
+    r_now: [f32; 4],
+    r_rest: [f32; 4],
+    rest_key: Rect,
+    growth_row: bool,
+) -> Motion {
+    let mut by: [f32; 4] = core::array::from_fn(|k| r_now[k] - r_rest[k]);
+    if growth_row {
+        by[3] = by[1];
+    }
+    Motion { by, rest: rest_key.edges(), k: 1.0 }
 }
 
 /// Adds an animating `El::press_offset` residual `by_pt` (`current - target`, in points) onto `m`
@@ -114,6 +131,11 @@ struct Glide {
     to: [f32; 4],
     span: [f32; 4],
     seen: u32,
+    /// The `paint_contained_self` resting origin (device px) this glide was computed against,
+    /// or `[0.0; 2]` outside a `paint_contained_self` subtree.
+    self_origin: [f32; 2],
+    /// Paint-only whole-pixel offset snap delta (device px) this glide was computed against.
+    off_d: [f32; 2],
     /// The parent's glide left and resting edges last frame, which edges with no span follow.
     follow: [f32; 4],
     parent: [f32; 4],
@@ -171,10 +193,67 @@ impl Parent {
     }
 }
 
+/// Rigid pixel-snap context (device px) passed to [`Glides::snapped`] and [`Glides::glide`].
+#[derive(Clone, Copy, Default)]
+pub(in crate::runtime) struct RigidSnap {
+    pub(in crate::runtime) rigid: [f32; 2],
+    pub(in crate::runtime) self_origin: [f32; 2],
+    pub(in crate::runtime) self_delta: [f32; 2],
+    pub(in crate::runtime) off_d_rest: [f32; 2],
+    pub(in crate::runtime) off_d_now: [f32; 2],
+    pub(in crate::runtime) parent_off_shift: [f32; 2],
+}
+
+impl RigidSnap {
+    #[inline]
+    pub(in crate::runtime) fn rigid_only(rigid: [f32; 2]) -> Self {
+        Self { rigid, ..Self::default() }
+    }
+}
+
+/// Paint-only whole-pixel snap delta (device px) for a single `El::offset` / `El::live_offset`
+/// axis `v` (points) at `scale`: `round(v * scale) - v * scale`, or `0.0` for zero/non-finite.
+#[inline]
+pub(in crate::runtime) fn offset_delta_px(v: f32, scale: f32) -> f32 {
+    if v == 0.0 || !v.is_finite() || scale <= 0.0 || !scale.is_finite() {
+        0.0
+    } else {
+        round(v * scale) - v * scale
+    }
+}
+
+/// Applies a paint-only offset snap delta `d_rest` (device px) to exact unquantized edges
+/// `exact_edges` (points) before 1/64 px quantization, keeping `(y_base + off) * s + d_rest`
+/// free of `snap_rect(y_base + off)`'s ±0.5/64 quantization wobble across fractional offsets.
+#[inline]
+pub(in crate::runtime) fn offset_snap_rect(
+    exact_edges: [f32; 4],
+    d_rest: [f32; 2],
+    local_size: [f32; 2],
+    scale: f32,
+) -> [f32; 4] {
+    let mut px = [
+        quantize_px(exact_edges[0] * scale + d_rest[0]),
+        quantize_px(exact_edges[1] * scale + d_rest[1]),
+        quantize_px(exact_edges[2] * scale + d_rest[0]),
+        quantize_px(exact_edges[3] * scale + d_rest[1]),
+    ];
+    for (axis, target) in local_size.into_iter().enumerate() {
+        let target_px = quantize_px(target * scale);
+        if ((px[axis + 2] - px[axis]) - target_px).abs() < 1.0 / 32.0 {
+            px[axis + 2] = px[axis] + target_px;
+        }
+    }
+    px
+}
+
 /// The glides of the nodes moving now and the scaled layers, owned by the runtime.
 #[derive(Default)]
 pub(in crate::runtime) struct Glides {
     glides: HashMap<NodeId, Glide>,
+    /// One bit per [`glide_bit`] of each node in `glides` since its last prune: a node at rest
+    /// whose bit is clear has no glide to let go of, so it skips the lookup.
+    gliding: u64,
     layers: HashMap<NodeId, Layer>,
     /// This frame's layers, which `Inherit::layer` indexes from 1.
     now: Vec<LayerSnap>,
@@ -265,6 +344,7 @@ impl Glides {
         let frame = self.frame;
         if !self.glides.is_empty() {
             self.glides.retain(|_, g| frame.wrapping_sub(g.seen) < KEEP);
+            self.gliding = self.glides.keys().fold(0, |bits, &id| bits | glide_bit(id));
         }
         if !self.layers.is_empty() {
             self.layers.retain(|_, l| frame.wrapping_sub(l.seen) < KEEP);
@@ -329,10 +409,10 @@ impl Glides {
         // Centred in a parent that still glides, it goes with the parent's glide.
         let gliding = |p: &Parent| p.left != [0.0; 4] && (0..2).any(|a| resting(p.rest, a, (r[a] - rigid[a], r[a + 2] - rigid[a])).is_some());
         if let Some(p) = parent.filter(gliding) {
-            let (out, parent) = self.glide(id, Motion { by: [0.0; 4], rest: r, k: 1.0 }, r, rigid, Some(p));
+            let (out, parent) = self.glide(id, Motion { by: [0.0; 4], rest: r, k: 1.0 }, r, RigidSnap::rigid_only(rigid), Some(p));
             return (out, Some(parent));
         }
-        if !self.glides.is_empty() {
+        if self.gliding & glide_bit(id) != 0 {
             self.glides.remove(&id);
         }
         let (out, rest) = snap(r, [0.0; 4], rigid, parent.map(|p| p.rest), |_, c| c);
@@ -343,7 +423,8 @@ impl Glides {
     /// the scales on it and above it, `motion` from [`motion`], and `rigid` and `parent` as in
     /// [`Self::at_rest`]. `layer` is `Inherit::layer` and `sc` the node's scale. Its resting
     /// edges come back only where it snaps on the plain grid.
-    pub(in crate::runtime) fn snapped(&mut self, id: NodeId, motion: Option<Motion>, (r, unscaled): ([f32; 4], [f32; 4]), rigid: [f32; 2], (layer, sc): (u32, f32), parent: Option<Parent>) -> ([f32; 4], Option<Parent>) {
+    pub(in crate::runtime) fn snapped(&mut self, id: NodeId, motion: Option<Motion>, (r, unscaled): ([f32; 4], [f32; 4]), snap_ctx: RigidSnap, (layer, sc): (u32, f32), parent: Option<Parent>) -> ([f32; 4], Option<Parent>) {
+        let rigid = snap_ctx.rigid;
         // Snapping to the unscaled grid fades in over the last pixel scaling moves the edges, so
         // a scale settling at 1 lands on the grid without a jump. In a layer that is how far
         // its scale moves the layer's edges, the same for every box in it.
@@ -357,7 +438,7 @@ impl Glides {
             let (snapped, at) = match motion {
                 None => self.at_rest(id, unscaled, rigid, parent),
                 Some(m) if l.to == 0.0 => {
-                    let (out, at) = self.glide(id, m, unscaled, rigid, parent);
+                    let (out, at) = self.glide(id, m, unscaled, snap_ctx, parent);
                     (out, Some(at))
                 }
                 Some(m) => (snap(unscaled, m.by, rigid, None, |_, c| c).0, None),
@@ -392,7 +473,7 @@ impl Glides {
             }
         }
         let at = match motion {
-            Some(m) if l.to > 0.0 => self.glide(id, Motion { by: m.by.map(|v| v * sc), k: sc, ..m }, r, rigid, None).0,
+            Some(m) if l.to > 0.0 => self.glide(id, Motion { by: m.by.map(|v| v * sc), k: sc, ..m }, r, RigidSnap::rigid_only(rigid), None).0,
             _ if l.to > 0.0 => self.at_rest(id, r, rigid, None).0,
             // Moving: where holding still would take it, to know if it has anywhere to go.
             _ => snap(r, [0.0; 4], rigid, None, |_, c| c).0,
@@ -408,11 +489,12 @@ impl Glides {
         (out, None)
     }
 
-    fn glide(&mut self, id: NodeId, m: Motion, r: [f32; 4], rigid: [f32; 2], parent: Option<Parent>) -> ([f32; 4], Parent) {
+    fn glide(&mut self, id: NodeId, m: Motion, r: [f32; 4], snap_ctx: RigidSnap, parent: Option<Parent>) -> ([f32; 4], Parent) {
+        let RigidSnap { rigid, self_origin, self_delta, off_d_rest, off_d_now, parent_off_shift } = snap_ctx;
         let free: [f32; 4] = core::array::from_fn(|k| r[k] - rigid[k % 2]);
         let (follow, parent_rest) = parent.map_or(([0.0; 4], [0.0; 4]), |p| (p.left, p.rest.exact));
         let mut g = match self.glides.get(&id) {
-            Some(g) if g.rest == m.rest && g.k == m.k => {
+            Some(g) if g.rest == m.rest && g.k == m.k && g.self_origin == self_origin && g.off_d == off_d_rest => {
                 let mut g = *g;
                 if g.parent != parent_rest {
                     // The parent retargets and starts its glide over: an edge that follows it
@@ -424,13 +506,54 @@ impl Glides {
                 g
             }
             prev => {
-                // A new rest: start from the correction drawn with now, so nothing jumps.
+                // Only rebase across a `paint_contained_self` origin change (`self_origin` or
+                // `self_delta` non-zero); ordinary scroll/growth glides keep `r_prev == rigid`.
+                let r_prev = match prev {
+                    Some(g) if g.self_origin != self_origin => [
+                        rigid[0] + (g.self_origin[0] - self_origin[0]),
+                        rigid[1] + (g.self_origin[1] - self_origin[1]),
+                    ],
+                    None if self_delta != [0.0; 2] => [rigid[0] + self_delta[0], rigid[1] + self_delta[1]],
+                    _ => rigid,
+                };
+                let shift: [f32; 2] = if r_prev == rigid {
+                    [0.0; 2]
+                } else {
+                    core::array::from_fn(|a| (round(r_prev[a]) - r_prev[a]) - (round(rigid[a]) - rigid[a]))
+                };
                 let from = match prev {
-                    Some(g) => core::array::from_fn(|k| g.at(k, g.to[k], free[k] - g.rest_px[k], g.follow[k])),
-                    None => start(r, rigid, parent.map(|p| p.now)),
+                    Some(g) => {
+                        let off_shift = [quantize_px(g.off_d[0] - off_d_rest[0]), quantize_px(g.off_d[1] - off_d_rest[1])];
+                        core::array::from_fn(|k| {
+                            g.at(k, g.to[k], (r[k] + off_shift[k % 2] - r_prev[k % 2]) - g.rest_px[k], g.follow[k])
+                                + shift[k % 2]
+                                + off_shift[k % 2]
+                        })
+                    }
+                    None => {
+                        let off_shift = [quantize_px(off_d_now[0] - off_d_rest[0]), quantize_px(off_d_now[1] - off_d_rest[1])];
+                        let p_off_shift = [quantize_px(parent_off_shift[0]), quantize_px(parent_off_shift[1])];
+                        let r_start = if off_shift == [0.0; 2] {
+                            r
+                        } else {
+                            [r[0] + off_shift[0], r[1] + off_shift[1], r[2] + off_shift[0], r[3] + off_shift[1]]
+                        };
+                        let p_now = parent.map(|p| {
+                            if r_prev == rigid && p_off_shift == [0.0; 2] {
+                                p.now
+                            } else {
+                                Rest {
+                                    exact: core::array::from_fn(|k| p.now.exact[k] + (rigid[k % 2] - r_prev[k % 2]) + p_off_shift[k % 2]),
+                                    at: core::array::from_fn(|k| p.now.at[k] + (round(rigid[k % 2]) - round(r_prev[k % 2]))),
+                                }
+                            }
+                        });
+                        let c = start(r_start, r_prev, p_now);
+                        core::array::from_fn(|k| c[k] + shift[k % 2] + off_shift[k % 2])
+                    }
                 };
                 let rest_px = core::array::from_fn(|k| free[k] - m.by[k]);
-                Glide { rest: m.rest, k: m.k, rest_px, from, to: from, span: m.by, seen: 0, follow, parent: parent_rest }
+                Glide { rest: m.rest, k: m.k, rest_px, from, to: from, span: m.by, seen: 0, self_origin, off_d: off_d_rest, follow, parent: parent_rest }
             }
         };
         let (out, rest) = snap(r, m.by, rigid, parent.map(|p| p.rest), |k, c| {
@@ -439,14 +562,28 @@ impl Glides {
         });
         (g.seen, g.follow, g.parent) = (self.frame, follow, parent_rest);
         self.glides.insert(id, g);
+        self.gliding |= glide_bit(id);
         let now = Rest { exact: free, at: core::array::from_fn(|k| out[k] - round(rigid[k % 2])) };
         (out, Parent { rest, now, left: core::array::from_fn(|k| g.left(k, m.by[k], follow[k])) })
     }
 }
 
+/// Node `id`'s bit in `Glides::gliding`.
+#[inline(always)]
+fn glide_bit(id: NodeId) -> u64 {
+    1 << (id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58)
+}
+
 /// Rounds half up on the device grid, the same way at every position.
 fn round(v: f32) -> f32 {
     (v + 0.5).floor()
+}
+
+/// Quantizes a device-pixel offset onto the 1/64 px grid so adding it to a snapped integer
+/// coordinate and translating by an integer scroll shift stays bit-exact across `f32` binades.
+#[inline(always)]
+pub(in crate::runtime) fn quantize_px(v: f32) -> f32 {
+    if v.abs() < 131_072.0 { (v * 64.0).round() / 64.0 + 0.0 } else { v }
 }
 
 /// `r` (device px edges, `x0, y0, x1, y1`) snapped, and its resting edges. `motion` is how far
@@ -463,6 +600,7 @@ pub(in crate::runtime) fn snap(r: [f32; 4], motion: [f32; 4], rigid: [f32; 2], p
     // holds still against the scroll. Back on the grid it holds, and an edge resting on a half
     // pixel rounds the same way every frame instead of flickering a pixel.
     let grid = |v: f32| (v * 64.0).round() / 64.0;
+    #[allow(clippy::needless_range_loop, reason = "axis pairs the box's two edges with the same axis's rigid offset")]
     for axis in 0..2 {
         let (a, b) = (axis, axis + 2);
         let (rest_a, rest_b) = (grid(r[a] - motion[a] - rigid[axis]), grid(r[b] - motion[b] - rigid[axis]));
@@ -498,7 +636,7 @@ pub(in crate::runtime) fn snap(r: [f32; 4], motion: [f32; 4], rigid: [f32; 2], p
 pub(in crate::runtime) fn hairline(mut r: [f32; 4], exact: [f32; 4]) -> ([f32; 4], f32) {
     let (ew, eh) = ((exact[2] - exact[0]).max(0.0), (exact[3] - exact[1]).max(0.0));
     let axis = usize::from(eh <= ew);
-    let extent = if axis == 1 { eh } else { ew };
+    let extent = quantize_px(if axis == 1 { eh } else { ew });
     let h = round(extent).max(1.0);
     let lo = r[axis];
     if 0.5 * h < 1.0 {
@@ -506,7 +644,7 @@ pub(in crate::runtime) fn hairline(mut r: [f32; 4], exact: [f32; 4]) -> ([f32; 4
         r[axis + 2] = lo + 1.0;
         return (r, 0.5 * h);
     }
-    let pad = 0.25 * extent;
+    let pad = quantize_px(0.25 * extent);
     r[axis] = lo + pad;
     r[axis + 2] = lo + 0.5 * h + pad;
     (r, 1.0)
@@ -543,6 +681,7 @@ fn start(r: [f32; 4], rigid: [f32; 2], parent: Option<Rest>) -> [f32; 4] {
         c
     });
     let Some(p) = parent else { return now };
+    #[allow(clippy::needless_range_loop, reason = "axis pairs the box's two edges with the same axis's rigid offset")]
     for axis in 0..2 {
         let (a, b) = (axis, axis + 2);
         let (ra, rb) = (r[a] - rigid[axis], r[b] - rigid[axis]);
@@ -602,5 +741,37 @@ mod layer_tests {
         assert!(to > 0.0 && to < 1.0, "easing in: {to}");
         assert_eq!(paint(&mut g, frame + 2.0 * SETTLE, b).1, 1.0);
         assert_eq!(g.layers[&id].outs[0].1, 0.0, "the old rest let go once settled");
+    }
+
+    #[test]
+    fn a_node_at_rest_lets_go_of_its_glide_and_others_keep_theirs() {
+        let (a, b, size) = (NodeId(7), NodeId(8), [800.0, 600.0]);
+        let r = [10.3, 10.3, 50.3, 50.3];
+        let m = Motion { by: [4.0, 0.0, 4.0, 0.0], rest: [12.3, 10.3, 52.3, 50.3], k: 1.0 };
+        let still = snap(r, [0.0; 4], [0.0; 2], None, |_, c| c).0;
+        let mut g = Glides::default();
+        g.begin_frame(0.0, size);
+        assert_eq!(g.at_rest(a, r, [0.0; 2], None).0, still);
+        assert!(g.glides.is_empty() && g.gliding == 0, "nothing glides: at rest records nothing");
+
+        g.begin_frame(1.0 / 60.0, size);
+        g.glide(a, m, r, RigidSnap::rigid_only([0.0; 2]), None);
+        assert!(g.glides.contains_key(&a) && g.gliding & glide_bit(a) != 0);
+        assert_eq!(g.at_rest(b, r, [0.0; 2], None).0, still);
+        assert!(g.glides.contains_key(&a) && !g.glides.contains_key(&b), "another node at rest leaves a's glide");
+
+        g.begin_frame(2.0 / 60.0, size);
+        assert_eq!(g.at_rest(a, r, [0.0; 2], None).0, still);
+        assert!(!g.glides.contains_key(&a), "a at rest lets go of its glide");
+
+        // Gliding again starts over from where it draws at rest, as a node that never glided.
+        let mut fresh = Glides::default();
+        fresh.begin_frame(3.0 / 60.0, size);
+        g.begin_frame(3.0 / 60.0, size);
+        assert_eq!(g.glide(a, m, r, RigidSnap::rigid_only([0.0; 2]), None).0, fresh.glide(a, m, r, RigidSnap::rigid_only([0.0; 2]), None).0);
+
+        // Unseen for KEEP frames, a glide goes and its bit with it.
+        for f in 0..KEEP { g.begin_frame(4.0 / 60.0 + f as f64 / 60.0, size); }
+        assert!(g.glides.is_empty() && g.gliding == 0);
     }
 }

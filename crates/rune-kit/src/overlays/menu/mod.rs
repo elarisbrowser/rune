@@ -144,7 +144,11 @@ pub struct Menu {
     focus_return: Option<String>,
     /// A context menu: its trigger is the area it opens over, not a button that opens it.
     context: bool,
+    modal_wheel_outside: bool,
     dismiss: Option<Dismiss>,
+    /// Override for `El::modal_secondary_repost` when the menu's modal closes on an outside
+    /// secondary press (`None` keeps Rune's per-OS policy).
+    secondary_repost: Option<bool>,
     /// Overrides of the appearance's padding, separator spacing and inner border.
     look: Look,
     /// Keys given to separators, by entry index; the rest are keyed `sep{index}`.
@@ -183,7 +187,9 @@ impl Menu {
             anchor_rect: None,
             focus_return: None,
             context: false,
+            modal_wheel_outside: false,
             dismiss: None,
+            secondary_repost: None,
             look: Look::default(),
             sep_keys: Vec::new(),
         }
@@ -197,8 +203,7 @@ impl Menu {
     /// let _menu = Menu::new("file").label("File actions");
     /// ```
     pub fn label(mut self, l: impl Into<String>) -> Self {
-        let l = l.into();
-        self.label = (!l.trim().is_empty()).then_some(l);
+        self.label = crate::nonblank(l);
         self
     }
     pub fn trigger(mut self, t: El) -> Self {
@@ -357,6 +362,42 @@ impl Menu {
         }));
         self
     }
+    /// Override whether a secondary press (right-click) outside this open menu reposts to what
+    /// lies beneath once the menu closes ([`El::modal_secondary_repost`](rune::El::modal_secondary_repost)).
+    ///
+    /// When unset (the default), Rune follows the host platform's policy (dismiss and repost on
+    /// Windows; dismiss and swallow on macOS, Linux and web). Pass `true` for single-click
+    /// context-menu retargeting on Linux, macOS and web, or `false` to suppress reposting even on
+    /// Windows. Requires [`Self::on_close`] or [`Self::on_close_tx`].
+    ///
+    /// ```
+    /// use rune_kit::Menu;
+    ///
+    /// struct App { open: bool }
+    /// let _menu = Menu::new("ctx")
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .modal_secondary_repost(true);
+    /// ```
+    pub fn modal_secondary_repost(mut self, repost: bool) -> Self {
+        self.secondary_repost = Some(repost);
+        self
+    }
+    /// Dismisses the menu on a non-momentum wheel event outside its surface (and open submenus)
+    /// and forwards that wheel to what lies beneath ([`El::modal_wheel_outside`](rune::El::modal_wheel_outside)).
+    ///
+    /// Off by default (`false`). Requires [`Self::on_close`] or [`Self::on_close_tx`] (in any order).
+    ///
+    /// ```
+    /// # use rune_kit::Menu;
+    /// # struct App { open: bool }
+    /// let _menu = Menu::new("ctx")
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .modal_wheel_outside(true);
+    /// ```
+    pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
+        self.modal_wheel_outside = enabled;
+        self
+    }
     pub(super) fn with_anchor_rect(mut self, rect: [f32; 4]) -> Self {
         self.anchor_rect = Some(rect);
         self
@@ -474,10 +515,19 @@ impl Menu {
         let mut open_subs = Vec::new();
         open_submenus(&self.entries, &mut open_subs);
         let tree: Closers = open_subs.into();
-        let dismiss = self.dismiss.take().map(|d| d(tree.clone()));
+        let secondary_repost = self.secondary_repost;
+        let dismiss = self.dismiss.take().map(|d| {
+            let (scrim, modal) = d(tree.clone());
+            let modal: Modal = match secondary_repost {
+                Some(repost) => Box::new(move |e| modal(e).modal_secondary_repost(repost)),
+                None => modal,
+            };
+            (scrim, modal)
+        });
         let return_to = self.focus_return.take().unwrap_or(anchor_key);
+        let wheel_outside = self.modal_wheel_outside;
         let surface = self.surface(k, &tree, &mut subs).focus_return(return_to);
-        push_anchored_modal(k, layer, dismiss, surface, &key, placement, gutter);
+        push_anchored_modal(k, layer, dismiss, surface, &key, placement, gutter, wheel_outside);
         layer.extend(subs);
         trigger
     }

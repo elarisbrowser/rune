@@ -22,6 +22,9 @@ pub struct Args {
     pub fps: f64,
     pub out: Option<PathBuf>,
     pub tree: Option<PathBuf>,
+    /// `--tree-at T1,T2,...`: additional virtual times (seconds or `mark:NAME±S`) to write
+    /// `<tree>.<i>.json` at in one run.
+    pub(crate) tree_at: Vec<TreeTime>,
     pub trace: Option<PathBuf>,
     /// Trace the native window's submission clock instead of a virtual headless clock.
     pub native: bool,
@@ -94,6 +97,12 @@ pub(crate) enum Length {
     Seconds(f64),
     /// To the script's `end` mark, or one second after its last event.
     Auto,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum TreeTime {
+    Seconds(f64),
+    Mark(String),
 }
 
 /// Retain the whole expression until the script is loaded: a mark's name can end in `-1`.
@@ -247,6 +256,7 @@ impl Args {
                 Some(FlagId::Pointer) => a.pointer = true,
                 Some(FlagId::Desktop) => a.desktop = Some(val(&mut i).into()),
                 Some(FlagId::Tree) => a.tree = Some(val(&mut i).into()),
+                Some(FlagId::TreeAt) => a.tree_at = parse_tree_at(&val(&mut i)).unwrap_or_else(|e| die(&e)),
                 Some(FlagId::Html) => a.html = Some(val(&mut i).into()),
                 Some(FlagId::HtmlTemplate) => a.html_template = Some(val(&mut i).into()),
                 Some(FlagId::HtmlWidths) => {
@@ -301,6 +311,7 @@ impl Args {
         if self.crop_key.is_some() && self.snap.is_none() { return Err("--crop KEY needs --snap"); }
         if self.whole_window && (self.playground.is_none() || self.snap.is_none()) { return Err("--whole-window needs --playground and --snap"); }
         if self.settle && self.snap.is_none() && self.tree.is_none() { return Err("--settle needs --snap or --tree"); }
+        if !self.tree_at.is_empty() && self.tree.is_none() { return Err("--tree-at needs --tree"); }
         if self.cpu_boot.is_some() && self.snap.is_none() { return Err("--cpu-boot needs --snap"); }
         if self.window_script.is_some() && self.headless() { return Err("--window-script replays in a real window: it does not combine with a headless run (--script, --snap, --tree, ...)"); }
         Ok(())
@@ -381,7 +392,8 @@ pub(super) const HELP: &str = "usage: <app> [window]
                         registered global shortcut handler, never on_key;
                         an object adds \"displays\" and \"pointer\" for place() (rune-placed, --tree)
                         menu-pick with an \"id\" and menu-cancel answer a pop-up menu;
-                        file-dialog with a \"path\" and file-dialog-cancel a file dialog
+                        file-dialog with a \"path\" and file-dialog-cancel a file dialog;
+                        {\"window\":\"KEY\"} switches the active script window (or targets one event)
   --frames N --fps 60 --start S --out DIR     dump N frames from S seconds
   --video out.mp4       stream frames into ffmpeg (.mp4 H.264, .mov ProRes 4444, .webm VP9);
                         --frames N or --duration SECONDS|auto long (default auto: to the
@@ -398,6 +410,8 @@ pub(super) const HELP: &str = "usage: <app> [window]
   --strip out.png --crop x,y,w,h --every K    tile dumped frames into one image
                         (repeat --crop to stack several regions per frame; --cols N per row)
   --tree out.json       element tree with animated values
+  --tree-at T1,T2,...   also write the element tree at each time (seconds or mark:NAME[+-S])
+                        to <tree>.<i>.json in one run (needs --tree)
   --html out.html       the page as static HTML and CSS, at rest, for a web app's first paint
                         (no GPU); --html-widths 360,640,1000 lays it out at each width and
                         folds them into @media rules; --html-template FILE fills
@@ -421,7 +435,7 @@ pub(super) const HELP: &str = "usage: <app> [window]
                         the low-level mouse hook and press_point, or an engine's native windows
                         (its dialogs, DevTools)
   --first-pixels        report when the first GPU-complete offscreen pixels are readable
-  --window KEY         select a window for headless tools (run_windows, App::window)
+  --window KEY         select a window for headless tools (run_windows, App::window, open_window)
   --list-windows       list window keys using a deterministic virtual display
   --chrome              draw where macOS puts the traffic lights; list elements overlapping them
   --cpu-boot DIR        also paint the --snap frame on the CPU, as a window's first frame before
@@ -440,6 +454,31 @@ pub(crate) fn num(s: &str) -> f64 {
 
 fn positive(s: &str) -> Option<f32> {
     s.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)
+}
+
+/// `--tree-at T1,T2,...`, non-negative seconds or `mark:NAME[+-S]`.
+pub(crate) fn parse_tree_at(v: &str) -> Result<Vec<TreeTime>, String> {
+    let mut out = Vec::new();
+    for raw in v.split(',') {
+        let part = raw.trim();
+        if part.is_empty() {
+            return Err(format!("--tree-at needs comma-separated times or mark:NAME[+-S]: {v}"));
+        }
+        if let Some(mark) = mark_time(part) {
+            if mark.is_empty() {
+                return Err(format!("--tree-at mark needs a name: {v}"));
+            }
+            out.push(TreeTime::Mark(mark));
+        } else {
+            let t = part
+                .parse::<f64>()
+                .ok()
+                .filter(|t| t.is_finite() && *t >= 0.0)
+                .ok_or_else(|| format!("--tree-at times must be non-negative seconds or mark:NAME[+-S]: {v}"))?;
+            out.push(TreeTime::Seconds(t));
+        }
+    }
+    Ok(out)
 }
 
 /// `--size WxH`, in points.

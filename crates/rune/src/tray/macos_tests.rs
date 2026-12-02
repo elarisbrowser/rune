@@ -11,6 +11,7 @@ struct FakeStatusItem {
     rect: Cell<Option<[i32; 4]>>,
     popped_menus: RefCell<Vec<Retained<NSMenu>>>,
     removed: Cell<bool>,
+    #[allow(clippy::type_complexity)]
     on_pop_up: RefCell<Option<Box<dyn Fn(&NSMenu)>>>,
 }
 
@@ -181,8 +182,10 @@ fn event_action_classifies_synthetic_nsevent_clicks() {
 }
 
 #[test]
-fn fake_host_lifecycle_menu_tooltip_clicks_and_drop() {
-    let Some(mtm) = MainThreadMarker::new() else { return };
+fn fake_host_lifecycle_menu_tooltip_clicks_and_drop() { crate::testing::on_main(); }
+
+/// AppKit requires the main thread; `on_main` runs this body on it.
+fn fake_host_lifecycle_menu_tooltip_clicks_and_drop_on_main(mtm: MainThreadMarker) {
     let events: Arc<Mutex<Vec<TrayEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
     let spec = TraySpec::new("dev.rune.test", "Test Tray", TrayIcon::rgba(32, 32, vec![255; 32 * 32 * 4]).template(true))
@@ -277,8 +280,9 @@ fn fake_host_lifecycle_menu_tooltip_clicks_and_drop() {
 }
 
 #[test]
-fn callback_panic_is_caught_and_reentrant_menu_click_is_ignored() {
-    let Some(mtm) = MainThreadMarker::new() else { return };
+fn callback_panic_is_caught_and_reentrant_menu_click_is_ignored() { crate::testing::on_main(); }
+
+fn callback_panic_is_caught_and_reentrant_menu_click_is_ignored_on_main(mtm: MainThreadMarker) {
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     let spec = TraySpec::new("dev.rune.panic", "Panic", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]))
@@ -304,8 +308,9 @@ fn callback_panic_is_caught_and_reentrant_menu_click_is_ignored() {
 }
 
 #[test]
-fn fake_host_set_icon_set_title_rect_and_check_menu_items() {
-    let Some(mtm) = MainThreadMarker::new() else { return };
+fn fake_host_set_icon_set_title_rect_and_check_menu_items() { crate::testing::on_main(); }
+
+fn fake_host_set_icon_set_title_rect_and_check_menu_items_on_main(mtm: MainThreadMarker) {
     let events: Arc<Mutex<Vec<TrayEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
     let spec = TraySpec::new(
@@ -340,7 +345,7 @@ fn fake_host_set_icon_set_title_rect_and_check_menu_items() {
     native.set_icon_name("ignored-symbolic".into());
 
     // set_icon swaps the NSImage (updating size/template while preserving accessibility label).
-    let wide_alert = TrayIcon::rgba(48, 24, vec![255, 64, 64, 255].repeat(48 * 24));
+    let wide_alert = TrayIcon::rgba(48, 24, [255, 64, 64, 255].repeat(48 * 24));
     native.set_icon(wide_alert).unwrap();
     let img = fake.image.borrow().clone().expect("updated image");
     assert_eq!(img.size(), NSSize::new(44.0, 22.0));
@@ -398,8 +403,9 @@ fn fake_host_set_icon_set_title_rect_and_check_menu_items() {
 }
 
 #[test]
-fn set_highlighted_survives_icon_title_and_menu_updates() {
-    let Some(mtm) = MainThreadMarker::new() else { return };
+fn set_highlighted_survives_icon_title_and_menu_updates() { crate::testing::on_main(); }
+
+fn set_highlighted_survives_icon_title_and_menu_updates_on_main(mtm: MainThreadMarker) {
     let spec = TraySpec::new("dev.rune.pill", "Pill", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]))
         .menu(vec![TrayItem::action("a", "A")]);
     let (native, fake, target) = new_with_fake(mtm, spec, 22.0, |_| {}).unwrap();
@@ -466,4 +472,97 @@ fn set_highlighted_survives_icon_title_and_menu_updates() {
     assert_eq!(fake.drain_main(), 0);
     assert!(fake.highlights.borrow().is_empty());
     drop(native);
+}
+
+/// A main-thread value a tray callback reads; callbacks must be `Send + Sync`.
+struct OnMain<T>(T);
+// SAFETY: these tests create, read and drop it only on the main thread.
+unsafe impl<T> Send for OnMain<T> {}
+// SAFETY: as above.
+unsafe impl<T> Sync for OnMain<T> {}
+
+type Slot<T> = Arc<Mutex<Option<T>>>;
+
+/// A callback that drops the tray, then records whether the object `watch` points at is alive.
+fn drop_tray_then_check<T: Message + 'static>(
+    tray: &Slot<Native>,
+    watch: &Slot<OnMain<objc2::rc::Weak<T>>>,
+    seen: &Arc<Mutex<Vec<bool>>>,
+) -> impl Fn(TrayEvent) + Send + Sync + 'static {
+    let (tray, watch, seen) = (tray.clone(), watch.clone(), seen.clone());
+    move |_| {
+        // Copied out first: the closure itself is freed with its target when the bug fires.
+        let (tray, watch, seen) = (tray.clone(), watch.clone(), seen.clone());
+        let native = tray.lock().unwrap().take();
+        let id = native.as_ref().map(|n| n.id);
+        drop(native);
+        // Off the main thread `Drop` leaves the removal to the main queue; do it now, as on it.
+        if let Some(id) = id {
+            remove_item(id);
+        }
+        let alive = watch.lock().unwrap().as_ref().is_some_and(|w| w.0.load().is_some());
+        seen.lock().unwrap().push(alive);
+    }
+}
+
+#[test]
+fn tray_dropped_in_its_activate_callback_keeps_the_button_target_until_the_click_returns() { crate::testing::on_main(); }
+
+fn tray_dropped_in_its_activate_callback_keeps_the_button_target_until_the_click_returns_on_main(mtm: MainThreadMarker) {
+    let (tray, watch, seen): (Slot<Native>, Slot<_>, Arc<Mutex<Vec<bool>>>) = Default::default();
+    let spec = TraySpec::new("dev.rune.drop-activate", "Drop", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]));
+    let on_event = drop_tray_then_check::<ButtonTarget>(&tray, &watch, &seen);
+    let (native, fake, target) = new_with_fake(mtm, spec, 22.0, on_event).unwrap();
+    *watch.lock().unwrap() = Some(OnMain(objc2::rc::Weak::from_retained(&target)));
+    *tray.lock().unwrap() = Some(native);
+    // Only `ITEMS` owns the target now, as with AppKit's non-retaining button target.
+    let raw = Retained::as_ptr(&target);
+    drop(target);
+    // SAFETY: `ITEMS` keeps the target alive at least until the callback drops the tray.
+    unsafe { (*raw).handle_click(mtm, MacClickAction::Activate) };
+    assert_eq!(*seen.lock().unwrap(), [true], "the target outlives the callback that dropped the tray");
+    assert!(fake.removed.get());
+    let freed = watch.lock().unwrap().take().is_some_and(|w| w.0.load().is_none());
+    assert!(freed, "the target is released once the click returns");
+}
+
+#[test]
+fn tray_dropped_in_its_menu_callback_keeps_the_menu_target_until_the_pick_returns() { crate::testing::on_main(); }
+
+fn tray_dropped_in_its_menu_callback_keeps_the_menu_target_until_the_pick_returns_on_main(mtm: MainThreadMarker) {
+    let (tray, watch, seen): (Slot<Native>, Slot<_>, Arc<Mutex<Vec<bool>>>) = Default::default();
+    let spec = TraySpec::new("dev.rune.drop-menu", "Drop", TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]))
+        .menu(vec![TrayItem::action("a", "A")]);
+    let on_event = drop_tray_then_check::<MenuTarget>(&tray, &watch, &seen);
+    let (native, fake, target) = new_with_fake(mtm, spec, 22.0, on_event).unwrap();
+    *tray.lock().unwrap() = Some(native);
+    let watch_menu = watch.clone();
+    *fake.on_pop_up.borrow_mut() = Some(Box::new(move |menu: &NSMenu| {
+        let item = menu.itemAtIndex(0).unwrap();
+        // In a pool of its own, so the getter's autoreleased reference goes with it.
+        let raw = objc2::rc::autoreleasepool(|_| {
+            // SAFETY: the item's target is the `MenuTarget` `build_menu` installed.
+            let held: Retained<MenuTarget> = unsafe { Retained::cast_unchecked(item.target().unwrap()) };
+            *watch_menu.lock().unwrap() = Some(OnMain(objc2::rc::Weak::from_retained(&held)));
+            Retained::as_ptr(&held)
+        });
+        // Only `last_menu` owns the menu target now, as while AppKit tracks the menu.
+        // SAFETY: `last_menu` keeps the target alive at least until the callback drops the tray.
+        unsafe { let _: () = msg_send![&*raw, runeTrayMenuPick: &*item]; }
+    }));
+    target.handle_click(mtm, MacClickAction::ShowMenu);
+    assert_eq!(*seen.lock().unwrap(), [true], "the menu target outlives the callback that dropped the tray");
+    assert!(fake.removed.get());
+    let freed = watch.lock().unwrap().take().is_some_and(|w| w.0.load().is_none());
+    assert!(freed, "the menu target is released once the pick returns");
+    assert!(target.ivars().last_menu.borrow().is_none());
+}
+
+crate::testing::register_main_thread_tests! {
+    fake_host_lifecycle_menu_tooltip_clicks_and_drop => fake_host_lifecycle_menu_tooltip_clicks_and_drop_on_main,
+    callback_panic_is_caught_and_reentrant_menu_click_is_ignored => callback_panic_is_caught_and_reentrant_menu_click_is_ignored_on_main,
+    fake_host_set_icon_set_title_rect_and_check_menu_items => fake_host_set_icon_set_title_rect_and_check_menu_items_on_main,
+    set_highlighted_survives_icon_title_and_menu_updates => set_highlighted_survives_icon_title_and_menu_updates_on_main,
+    tray_dropped_in_its_activate_callback_keeps_the_button_target_until_the_click_returns => tray_dropped_in_its_activate_callback_keeps_the_button_target_until_the_click_returns_on_main,
+    tray_dropped_in_its_menu_callback_keeps_the_menu_target_until_the_pick_returns => tray_dropped_in_its_menu_callback_keeps_the_menu_target_until_the_pick_returns_on_main,
 }

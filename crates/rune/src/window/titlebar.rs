@@ -15,7 +15,9 @@ mod caption;
 #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
 pub(crate) mod linux;
 
-pub(crate) use caption::{BUTTONS_KEY, EDGES_KEY, FRAME_KEY, frame};
+#[cfg(test)]
+pub(crate) use caption::SERVER_EDGES_KEY;
+pub(crate) use caption::{BUTTONS_KEY, EDGES_KEY, FRAME_KEY, frame, resize_edges_frame};
 
 /// The app draws its own titlebar across the top of the window, `height` points tall
 /// (`App::titlebar`, `WindowSpec::titlebar`). Plain data, the same on every platform:
@@ -179,8 +181,9 @@ mod set_tests {
 
 /// What the window's own controls take of the app's titlebar, in points
 /// (`Cx::chrome_insets`). The view re-runs when it changes: entering or leaving full screen,
-/// a scale change, `Cx::titlebar_height`, `Cx::set_titlebar`. Memos rebuild with it too, so a
-/// `memo` closure that reads it needs nothing in its version.
+/// revealing or hiding the macOS full-screen menu bar and titlebar, a scale change,
+/// `Cx::titlebar_height`, `Cx::set_titlebar`. Memos rebuild with it too, so a `memo` closure
+/// that reads it needs nothing in its version.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct ChromeInsets {
@@ -198,21 +201,37 @@ pub struct ChromeInsets {
     /// the native titlebar, 0 where the native frame stays (no `App::titlebar`, X11 and Wayland
     /// compositors that draw the frame themselves, a borderless window).
     pub height: f32,
+    /// Height in points that the revealed macOS full-screen menu bar and titlebar cover at the
+    /// top of the window's content (`Cx::full_screen_top_inset`): 0 while hidden, outside full
+    /// screen, or on other platforms.
+    pub top: f32,
 }
 
 impl ChromeInsets {
     pub(crate) fn new(leading: f32, trailing: f32, height: f32) -> Self {
-        Self { leading, trailing, height }
+        Self { leading, trailing, height, top: 0.0 }
+    }
+
+    /// Returns a copy with [`Self::top`] set to `top` (negative and non-finite values clamp to
+    /// `0.0`).
+    pub fn with_top(mut self, top: f32) -> Self {
+        self.top = if top.is_finite() { top.max(0.0) } else { 0.0 };
+        self
     }
 
     /// The insets, in window points, in the points of a view zoomed `k` times (`Cx::zoom`).
     pub(crate) fn zoomed(self, k: f32) -> Self {
-        Self { leading: self.leading / k, trailing: self.trailing / k, height: self.height / k }
+        Self {
+            leading: self.leading / k,
+            trailing: self.trailing / k,
+            height: self.height / k,
+            top: self.top / k,
+        }
     }
 
     /// The bits a memo scope hashes, so memos rebuild when the insets change.
-    pub(crate) fn bits(&self) -> [u32; 3] {
-        [self.leading, self.trailing, self.height].map(f32::to_bits)
+    pub(crate) fn bits(&self) -> [u32; 4] {
+        [self.leading, self.trailing, self.height, self.top].map(f32::to_bits)
     }
 }
 

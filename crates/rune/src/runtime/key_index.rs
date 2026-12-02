@@ -117,15 +117,34 @@ impl KeyIndex {
 
     /// The first node `selector` picks (see [`crate::flight::selects`]).
     pub(super) fn first(&self, nodes: &[Node], selector: &str) -> Option<usize> {
+        self.first_in(nodes, None, selector)
+    }
+
+    /// The first node `selector` picks inside optional ancestor `scope`
+    /// (see [`crate::flight::selects`]).
+    pub(super) fn first_in(&self, nodes: &[Node], scope: Option<&str>, selector: &str) -> Option<usize> {
         tails(selector).filter_map(|key| {
             let mut i = *self.keys.get(&hash(key))?;
             while i != NONE {
-                let n = &nodes[i as usize];
-                if crate::flight::selects(selector, &n.path, n.key.as_deref()) { return Some(i as usize); }
-                i = self.next_key[i as usize];
+                let idx = i as usize;
+                let n = &nodes[idx];
+                if crate::flight::selects(selector, &n.path, n.key.as_deref())
+                    && node_in_scope(nodes, idx, scope)
+                {
+                    return Some(idx);
+                }
+                i = self.next_key[idx];
             }
             None
         }).min()
+    }
+
+    /// The nodes keyed exactly `key`, in order.
+    pub(super) fn keyed<'a>(&'a self, nodes: &'a [Node], key: &'a str) -> impl Iterator<Item = usize> + 'a {
+        let first = self.keys.get(&hash(key)).copied().filter(|&i| i != NONE);
+        std::iter::successors(first, |&i| Some(self.next_key[i as usize]).filter(|&n| n != NONE))
+            .map(|i| i as usize)
+            .filter(move |&i| nodes[i].key.as_deref() == Some(key))
     }
 
     /// The nodes holding a highlight `selector` may pick, in order. Each still needs checking.
@@ -146,10 +165,26 @@ impl KeyIndex {
     }
 }
 
+/// Whether node `i` sits inside an element keyed `scope` (always when `scope` is `None`).
+pub(super) fn node_in_scope(nodes: &[Node], i: usize, scope: Option<&str>) -> bool {
+    match scope {
+        None => true,
+        Some(scope) => nodes[i].parent.is_some_and(|p| super::in_scope(&nodes[p].path, Some(scope))),
+    }
+}
+
 /// The first node `selector` picks, by scanning `nodes`.
 pub(super) fn scan_first(nodes: &[Node], selector: &str) -> Option<usize> {
-    nodes.iter().position(|n| n.key.as_deref().is_some_and(|key| tails(selector).any(|t| t == key))
-        && crate::flight::selects(selector, &n.path, n.key.as_deref()))
+    scan_first_in(nodes, None, selector)
+}
+
+/// The first node `selector` picks inside optional ancestor `scope`, by scanning `nodes`.
+pub(super) fn scan_first_in(nodes: &[Node], scope: Option<&str>, selector: &str) -> Option<usize> {
+    nodes.iter().enumerate().position(|(i, n)| {
+        n.key.as_deref().is_some_and(|key| tails(selector).any(|t| t == key))
+            && crate::flight::selects(selector, &n.path, n.key.as_deref())
+            && node_in_scope(nodes, i, scope)
+    })
 }
 
 impl RuntimeCore {

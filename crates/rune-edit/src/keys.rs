@@ -11,6 +11,8 @@ pub const ALT: u8 = 4;
 pub const SHIFT: u8 = 8;
 #[doc(hidden)]
 pub const SUPER: u8 = 16;
+#[doc(hidden)]
+pub const HYPER: u8 = 32;
 
 /// The platform whose keyboard conventions a chord resolves and draws with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -20,7 +22,7 @@ pub enum KeyPlatform {
     /// Ctrl is the primary modifier. Word labels: "Ctrl+Shift+T", the logo key is "Win".
     Windows,
     /// Ctrl is the primary modifier. Word labels, the logo key is "Super". The web uses this
-    /// in a browser that isn't on an Apple device.
+    /// in a browser that isn't on an Apple or Windows device.
     Linux,
 }
 
@@ -33,20 +35,63 @@ impl KeyPlatform {
         Self::Linux
     }
 
-    /// The platform the browser runs on: `Mac` when `navigator.platform` names an Apple
-    /// device (as the browser's own shortcuts do), else `Linux`.
+    /// The platform the browser runs on: `Mac` on Apple devices, `Windows` on Windows, else
+    /// `Linux`, reading `navigator.userAgentData.platform` before falling back to
+    /// `navigator.platform`.
     #[cfg(target_arch = "wasm32")]
     pub fn current() -> Self {
         static PLATFORM: std::sync::OnceLock<KeyPlatform> = std::sync::OnceLock::new();
         *PLATFORM.get_or_init(|| {
-            let platform = js_sys::Reflect::get(&js_sys::global(), &"navigator".into())
-                .and_then(|navigator| js_sys::Reflect::get(&navigator, &"platform".into()))
-                .ok().and_then(|p| p.as_string()).unwrap_or_default();
-            if ["Mac", "iPod", "iPhone", "iPad"].iter().any(|apple| platform.contains(apple)) { Self::Mac } else { Self::Linux }
+            let (uad, platform) = browser_platform_strings();
+            Self::from_browser_platform(uad.as_deref(), platform.as_deref())
         })
     }
 
+    /// Resolves a browser's `navigator.userAgentData.platform` (preferred) and
+    /// `navigator.platform` (fallback) into a [`KeyPlatform`], following `rune-text`'s
+    /// `browser_platform.js` / `coretext_match` convention.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn from_browser_platform(
+        user_agent_data_platform: Option<&str>,
+        navigator_platform: Option<&str>,
+    ) -> Self {
+        let raw = user_agent_data_platform
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+            .or_else(|| navigator_platform.map(str::trim).filter(|s| !s.is_empty()))
+            .unwrap_or("");
+        if ["mac", "iphone", "ipad", "ipod", "ios"]
+            .iter()
+            .any(|p| raw.get(..p.len()).is_some_and(|q| q.eq_ignore_ascii_case(p)))
+        {
+            Self::Mac
+        } else if raw.get(..3).is_some_and(|w| w.eq_ignore_ascii_case("win")) {
+            Self::Windows
+        } else {
+            Self::Linux
+        }
+    }
+
     fn mac(self) -> bool { matches!(self, Self::Mac) }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn browser_platform_strings() -> (Option<String>, Option<String>) {
+    let Ok(navigator) = js_sys::Reflect::get(&js_sys::global(), &"navigator".into()) else {
+        return (None, None);
+    };
+    if !navigator.is_object() {
+        return (None, None);
+    }
+    let uad = js_sys::Reflect::get(&navigator, &"userAgentData".into())
+        .ok()
+        .filter(|v| v.is_object())
+        .and_then(|v| js_sys::Reflect::get(&v, &"platform".into()).ok())
+        .and_then(|p| p.as_string());
+    let platform = js_sys::Reflect::get(&navigator, &"platform".into())
+        .ok()
+        .and_then(|p| p.as_string());
+    (uad, platform)
 }
 
 /// The modifiers held with a key. `shift`, `alt`, `ctrl` and `logo` are keys; `cmd` is the
@@ -69,6 +114,97 @@ pub struct Mods {
 impl Mods {
     /// Whether the platform's primary shortcut modifier is held: `cmd`.
     pub fn primary(self) -> bool { self.cmd }
+}
+
+/// Extended modifier and lock key state queried through `Tx::key_modifier_state`.
+///
+/// Kept separate from [`Mods`] so active lock keys (such as Caps Lock or Num Lock) never disturb
+/// chord matching or `Mods` equality checks. All flags default to `false`.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct KeyModifierState {
+    bits: u16,
+}
+
+impl KeyModifierState {
+    const CAPS_LOCK: u16 = 1 << 0;
+    const NUM_LOCK: u16 = 1 << 1;
+    const SCROLL_LOCK: u16 = 1 << 2;
+    const ALT_GRAPH: u16 = 1 << 3;
+    const HYPER: u16 = 1 << 4;
+    const XKB_META: u16 = 1 << 5;
+
+    #[inline]
+    const fn set_bit(self, mask: u16, active: bool) -> Self {
+        Self { bits: if active { self.bits | mask } else { self.bits & !mask } }
+    }
+
+    /// Whether Caps Lock is currently active (toggled on).
+    #[inline]
+    pub const fn caps_lock(self) -> bool { self.bits & Self::CAPS_LOCK != 0 }
+
+    /// Whether Num Lock is currently active (toggled on).
+    #[inline]
+    pub const fn num_lock(self) -> bool { self.bits & Self::NUM_LOCK != 0 }
+
+    /// Whether Scroll Lock is currently active (toggled on).
+    #[inline]
+    pub const fn scroll_lock(self) -> bool { self.bits & Self::SCROLL_LOCK != 0 }
+
+    /// Whether AltGr (`ISO_Level3_Shift` / W3C `"AltGraph"`) is currently active.
+    #[inline]
+    pub const fn alt_graph(self) -> bool { self.bits & Self::ALT_GRAPH != 0 }
+
+    /// Whether the Hyper modifier is currently active (e.g., Linux XKB virtual `Hyper` on
+    /// `Mod3` or `Mod4`, distinct from `Super` / [`Mods::logo`], or browser DOM `"Hyper"`).
+    #[inline]
+    pub const fn hyper(self) -> bool { self.bits & Self::HYPER != 0 }
+
+    /// Whether Linux XKB's virtual `Meta` modifier is currently active on a modifier bit
+    /// distinct from `Alt` and `Super` (e.g., `altwin:meta_win` mapping `Meta` to `Mod4`).
+    /// Always `false` when XKB aliases `Meta` onto `Alt`'s `Mod1` bit or on non-XKB hosts.
+    #[inline]
+    pub const fn xkb_meta(self) -> bool { self.bits & Self::XKB_META != 0 }
+
+    /// Returns a copy with [`Self::caps_lock`] set to `active`.
+    #[inline]
+    pub const fn with_caps_lock(self, active: bool) -> Self { self.set_bit(Self::CAPS_LOCK, active) }
+
+    /// Returns a copy with [`Self::num_lock`] set to `active`.
+    #[inline]
+    pub const fn with_num_lock(self, active: bool) -> Self { self.set_bit(Self::NUM_LOCK, active) }
+
+    /// Returns a copy with [`Self::scroll_lock`] set to `active`.
+    #[inline]
+    pub const fn with_scroll_lock(self, active: bool) -> Self { self.set_bit(Self::SCROLL_LOCK, active) }
+
+    /// Returns a copy with [`Self::alt_graph`] set to `active`.
+    #[inline]
+    pub const fn with_alt_graph(self, active: bool) -> Self { self.set_bit(Self::ALT_GRAPH, active) }
+
+    /// Returns a copy with [`Self::hyper`] set to `active`.
+    #[inline]
+    pub const fn with_hyper(self, active: bool) -> Self { self.set_bit(Self::HYPER, active) }
+
+    /// Returns a copy with [`Self::xkb_meta`] set to `active`.
+    #[inline]
+    pub const fn with_xkb_meta(self, active: bool) -> Self { self.set_bit(Self::XKB_META, active) }
+
+    /// Whether no extended modifier or lock flags are set.
+    #[inline]
+    pub const fn is_empty(self) -> bool { self.bits == 0 }
+}
+
+impl std::fmt::Debug for KeyModifierState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyModifierState")
+            .field("caps_lock", &self.caps_lock())
+            .field("num_lock", &self.num_lock())
+            .field("scroll_lock", &self.scroll_lock())
+            .field("alt_graph", &self.alt_graph())
+            .field("hyper", &self.hyper())
+            .field("xkb_meta", &self.xkb_meta())
+            .finish()
+    }
 }
 
 /// `bits` with the modifiers that are one key on `platform` merged: Ctrl into the primary
@@ -135,8 +271,18 @@ pub enum Key {
     /// Print Screen (SysRq). Text fields ignore it; apps can bind it. Windows sends it only
     /// on release, so its press and release arrive together.
     PrintScreen,
+    /// Caps Lock. Text fields ignore it; apps can bind it.
+    CapsLock,
+    /// Num Lock. Text fields ignore it; apps can bind it.
+    NumLock,
     /// Scroll Lock. Text fields ignore it; apps can bind it.
     ScrollLock,
+    /// Mode change / layout mode switch (`Mode_switch`, DOM `"ModeChange"`). Text fields ignore it;
+    /// apps can bind it.
+    ModeChange,
+    /// Next keyboard layout group (`ISO_Next_Group`, DOM `"GroupNext"`). Text fields ignore it;
+    /// apps can bind it.
+    GroupNext,
     /// Pause (Break). Text fields ignore it; apps can bind it.
     Pause,
     Escape,
@@ -160,7 +306,9 @@ pub enum Key {
     /// with `App::modifier_keys` (or `Runtime::set_modifier_keys`). `mods` holds the modifiers
     /// after the change, as AppKit's flagsChanged does: Shift's press has `shift` set and its
     /// release doesn't, unless the other Shift is still down. A held modifier never repeats.
-    /// Text fields, selection, focus traversal and shortcuts ignore it.
+    /// `Tx::key_inferred` is true when Rune inferred a release from a modifier-state change or
+    /// focus loss rather than from a physical key-up. Text fields, selection, focus traversal
+    /// and shortcuts ignore it.
     Modifier { modifier: Modifier, pressed: bool },
     /// A hardware media transport key (`PlayPause`, `Next`, `Previous`, ...), sent only where
     /// the app opts in with `App::media_keys` (or `WindowSpec::media_keys`,
@@ -229,6 +377,19 @@ pub enum Modifier {
     /// Fn, or Globe on recent Mac keyboards. Other platforms rarely report it: their keyboards
     /// handle Fn in firmware.
     Fn,
+    /// AltGr (`ISO_Level3_Shift` / W3C `"AltGraph"`), emitted when the layout maps a physical key
+    /// (typically Right Alt) to third-level shift rather than plain Right Alt.
+    AltGraph,
+    /// Left Hyper (`Hyper_L` / W3C `"Hyper"`), distinct from `SuperLeft`.
+    HyperLeft,
+    /// Right Hyper (`Hyper_R`), distinct from `SuperRight`.
+    HyperRight,
+    /// Left XKB Meta (`Meta_L`), emitted when the layout maps a key directly to Meta rather than
+    /// shifted Alt.
+    MetaLeft,
+    /// Right XKB Meta (`Meta_R`), emitted when the layout maps a key directly to Meta rather than
+    /// shifted Alt.
+    MetaRight,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -238,13 +399,13 @@ pub enum KeySide {
 }
 
 impl Modifier {
-    /// Which side of the keyboard the key is on; None for Fn.
+    /// Which side of the keyboard the key is on; `None` for `Fn` and `AltGraph`.
     pub fn side(self) -> Option<KeySide> {
         use Modifier::*;
         match self {
-            ShiftLeft | ControlLeft | AltLeft | SuperLeft => Some(KeySide::Left),
-            ShiftRight | ControlRight | AltRight | SuperRight => Some(KeySide::Right),
-            Fn => None,
+            ShiftLeft | ControlLeft | AltLeft | SuperLeft | HyperLeft | MetaLeft => Some(KeySide::Left),
+            ShiftRight | ControlRight | AltRight | SuperRight | HyperRight | MetaRight => Some(KeySide::Right),
+            Fn | AltGraph => None,
         }
     }
 }

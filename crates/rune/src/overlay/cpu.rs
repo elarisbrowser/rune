@@ -13,6 +13,8 @@ use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene, Target};
 #[cfg(any(target_os = "windows", test))]
 use crate::runtime::RuntimeCore;
 use crate::RendererKind;
+#[cfg(target_os = "windows")]
+use crate::window::DriverBridge;
 
 #[cfg(target_os = "windows")]
 use crate::platform::win32::layered::{self, LayeredPresenter, LayeredSeam, RealLayeredSeam};
@@ -291,7 +293,7 @@ impl<S: LayeredSeam> CpuPaintEngine<S> {
                 self.painter.forget();
             }
             let mut target = Target::with_stride(pixels, size.0, size.1, stride);
-            match self.painter.paint(&scene, &mut target) {
+            let res = match self.painter.paint(&scene, &mut target) {
                 Ok(painted) => Ok((painted, None, None)),
                 Err(why) => match classify_needs_gpu(why, has_presented) {
                     NeedsGpuAction::DegradedPaint(reason) => {
@@ -311,7 +313,21 @@ impl<S: LayeredSeam> CpuPaintEngine<S> {
                     NeedsGpuAction::HoldPreviousFrame(reason)
                     | NeedsGpuAction::UnavailableFrameOne(reason) => Err(reason),
                 },
+            };
+            if res.is_ok() {
+                let captures = rt.take_frame_captures();
+                if !captures.is_empty() {
+                    crate::frame::capture::capture_cpu_buffer(
+                        pixels,
+                        size,
+                        stride,
+                        rt.env.scale,
+                        captures,
+                        &mut |id, r| rt.answer_frame_capture(id, r),
+                    );
+                }
             }
+            res
         };
         let (painted, degraded, newly_logged) = match paint_step {
             Ok(ok) => ok,
@@ -409,23 +425,15 @@ impl super::OverlayCore {
         event_loop: &winit::event_loop::ActiveEventLoop,
         showing: bool,
     ) -> bool {
-        use winit::dpi::LogicalSize;
         use winit::platform::windows::WindowAttributesExtWindows;
-        use winit::window::{Window, WindowLevel};
 
         if self.cpu.is_some() || (!showing && self.defers_gpu()) { return true; }
         self.fit_for_show_in(app, Some(event_loop));
         self.resolve_size(event_loop);
         let flags = layered::window_attrs_for_cpu_layered();
-        let mut attrs = Window::default_attributes()
-            .with_title(self.name)
-            .with_inner_size(LogicalSize::new(self.at.size.0 as f64, self.at.size.1 as f64))
-            .with_decorations(false)
-            .with_resizable(false)
-            .with_transparent(flags.transparent)
-            .with_active(false)
+        let mut attrs = self
+            .base_window_attributes(flags.transparent)
             .with_visible(false)
-            .with_window_level(WindowLevel::AlwaysOnTop)
             .with_skip_taskbar(true)
             .with_undecorated_shadow(false)
             .with_no_redirection_bitmap(flags.no_redirection_bitmap);
@@ -451,7 +459,7 @@ impl super::OverlayCore {
         window
             .set_cursor_hittest(self.options.input.resolved(self.interactive) == crate::OverlayInput::All)
             .ok();
-        let wake = self.shared.wake.lock().unwrap().clone();
+        let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
         let native = match crate::platform::win32::OverlayWindow::new_layered_cpu(
             &window,
             self.interactive,
@@ -476,7 +484,7 @@ impl super::OverlayCore {
             self.fallback_from_cpu_layered(app, event_loop, showing, error);
             return false;
         }
-        self.shared.native.lock().unwrap().1 = crate::OverlayCapabilities::placed(
+        crate::sync::lock_unpoisoned(&self.shared.native).1 = crate::OverlayCapabilities::placed(
             native.capture_exclusion(),
             super::keys::keys_support(self.options.keys, true),
             crate::OverlaySupport::Supported,
@@ -491,7 +499,7 @@ impl super::OverlayCore {
             #[cfg(feature = "windows-system-material")]
             rt.paint.set_windows_acrylic_materials(false);
         }
-        *self.shared.surface.lock().unwrap() = Some(format_surface_description(None));
+        *crate::sync::lock_unpoisoned(&self.shared.surface) = Some(format_surface_description(None));
         self.place_window(app.rt_mut(), event_loop, &window);
         self.cpu = Some(CpuOverlay {
             a11y,
@@ -503,23 +511,23 @@ impl super::OverlayCore {
             size,
         });
         self.sync_window_backdrop(app.rt_mut(), false);
-        self.shared.failure.lock().unwrap().take();
+        crate::sync::lock_unpoisoned(&self.shared.failure).take();
         self.set_availability_notify(app, super::Availability::Available);
         if !self.animate_reveal {
-            app.rt_mut().settle_all();
+            app.rt_mut().settle_reveal();
         }
         self.dirty = true;
         self.idle = true;
         if self.options.prewarm && !(showing && self.defers_gpu()) {
             app.frame(0.0);
-            app.rt_mut().settle_all();
+            app.rt_mut().settle_reveal();
             app.frame(0.0);
             self.clock.hold(crate::time::now());
             self.publish_regions(app.rt());
         }
         if !self.surface.announced() && let Some(created) = &mut self.on_created {
             self.surface.announce();
-            let (window_number, capabilities) = *self.shared.native.lock().unwrap();
+            let (window_number, capabilities) = *crate::sync::lock_unpoisoned(&self.shared.native);
             created(crate::OverlayCreated { window_number, capabilities });
         }
         true
@@ -539,9 +547,7 @@ impl super::OverlayCore {
         );
         self.cpu_layered_failed = true;
         self.release_cpu();
-        let rt = app.rt_mut();
-        rt.set_renderer_kind(RendererKind::Gpu);
-        rt.images.set_backing(crate::pixels::Backing::Gpu);
+        app.rt_mut().set_renderer_kind(RendererKind::Gpu);
         self.prepare(app, event_loop, showing);
     }
 
@@ -587,7 +593,7 @@ impl super::OverlayCore {
         };
         match outcome {
             CpuPaintOutcome::Presented { degraded, .. } | CpuPaintOutcome::Unchanged { degraded } => {
-                *self.shared.surface.lock().unwrap() = Some(format_surface_description(degraded));
+                *crate::sync::lock_unpoisoned(&self.shared.surface) = Some(format_surface_description(degraded));
             }
             CpuPaintOutcome::HeldPreviousFrame { .. } => {}
             CpuPaintOutcome::FrameOneUnavailable { message, .. } => {
@@ -649,6 +655,7 @@ impl super::OverlayCore {
         app.rt_mut().set_viewport(self.at.size, scale);
         self.publish_screen_transform(app.rt());
         self.dirty = true;
+        self.release_frame_hold();
     }
 
     /// Resizes a live CPU overlay window and refreshes placement/origin/scale.
@@ -670,7 +677,7 @@ impl super::OverlayCore {
             self.native.take();
             self.backdrop_tracker = Default::default();
             drop(window);
-            *self.shared.surface.lock().unwrap() = None;
+            *crate::sync::lock_unpoisoned(&self.shared.surface) = None;
         }
     }
 
@@ -723,11 +730,13 @@ impl super::OverlayCore {
         }
         self.apply_input(app.rt());
         if self.cpu.is_none() { return false; }
+        self.tick_frame_hold(now);
         let gate = super::frame::Gate {
             prewarm: false, occluded: false, awaiting_frame: false,
             dirty: self.dirty || app.rt().has_input_waiting(),
             idle: self.idle, retry: self.backoff.deadline(),
             missed_this_turn: self.turn_frame.missed(),
+            held: self.frame_hold.is_holding(),
         };
         if !matches!(super::frame::turn(gate, crate::time::now), super::frame::Turn::Draw) {
             self.open_popup(app);
@@ -737,6 +746,8 @@ impl super::OverlayCore {
         self.meter.redraw(true);
         let frame_now = crate::time::now();
         let (animating, _dt) = super::frame::step(app, &mut self.clock, frame_now, false);
+        let _ = app.rt_mut().take_hold_frame();
+        self.reset_frame_hold();
         if let Some(next) = self.take_live_fit_resize(app.rt_mut()) {
             self.apply_content_resize_cpu(app, event_loop, next);
         }
@@ -762,13 +773,13 @@ impl super::OverlayCore {
             CpuPaintOutcome::Presented { degraded, .. } => {
                 presented = true;
                 if degraded != prev_degraded {
-                    *self.shared.surface.lock().unwrap() = Some(format_surface_description(degraded));
+                    *crate::sync::lock_unpoisoned(&self.shared.surface) = Some(format_surface_description(degraded));
                 }
                 super::frame::record_presented(false);
             }
             CpuPaintOutcome::Unchanged { degraded } => {
                 if degraded != prev_degraded {
-                    *self.shared.surface.lock().unwrap() = Some(format_surface_description(degraded));
+                    *crate::sync::lock_unpoisoned(&self.shared.surface) = Some(format_surface_description(degraded));
                 }
             }
             CpuPaintOutcome::HeldPreviousFrame { .. } => {}
@@ -784,6 +795,22 @@ impl super::OverlayCore {
         if presented {
             self.meter.presented();
             self.note_presented(submitted);
+            if app.rt().has_pending_subtree_captures() {
+                let rt = app.rt_mut();
+                let requests = rt.take_subtree_captures();
+                if let Some(cpu) = self.cpu.as_mut() {
+                    for (id, key) in requests {
+                        let res = cpu.engine.painter.capture_subtree_core(rt, &key);
+                        rt.resolve_subtree_capture(id, res);
+                    }
+                } else {
+                    for (id, key) in requests {
+                        let res = rt.capture_subtree_pixels_core(&key);
+                        rt.resolve_subtree_capture(id, res);
+                    }
+                }
+                self.dirty = true;
+            }
         }
         self.dirty = false;
         self.idle = super::frame::idle_after(app.rt(), animating, None);

@@ -10,7 +10,7 @@ impl BitWriter {
     fn new() -> Self { Self { bytes: Vec::new(), bit_pos: 0 } }
 
     fn push_bit(&mut self, bit: bool) {
-        if self.bit_pos % 8 == 0 { self.bytes.push(0); }
+        if self.bit_pos.is_multiple_of(8) { self.bytes.push(0); }
         if bit {
             let idx = self.bit_pos / 8;
             self.bytes[idx] |= 1 << (7 - (self.bit_pos % 8));
@@ -135,11 +135,14 @@ fn full_box(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
     bmff_box(kind, &full)
 }
 
+/// An alpha item: its optional `ispe` and its bytes.
+type AlphaItem<'a> = Option<(Option<(u32, u32)>, &'a [u8])>;
+
 /// Builds a minimal ISO-BMFF AVIF container with optional `ispe` and optional alpha item.
 fn build_avif(
     ispe: Option<(u32, u32)>,
     primary_av1: &[u8],
-    alpha: Option<(Option<(u32, u32)>, &[u8])>,
+    alpha: AlphaItem<'_>,
 ) -> Vec<u8> {
     let ftyp = bmff_box(b"ftyp", b"avif\0\0\0\0mif1avif");
     let pitm = full_box(b"pitm", 0, 0, &1u16.to_be_bytes());
@@ -712,4 +715,58 @@ fn avif_rgba_decodes_real_alpha_plane_and_enforces_budget_on_alpha_too() {
     // Tighter pixel budget rejects the alpha AVIF inside rav1d too.
     let too_tight = ImageLimits::new().with_max_pixels(u64::from(w) * u64::from(h) - 1);
     assert_eq!(super::codec::decode_avif(&with_alpha, too_tight), Err(too_large()));
+}
+
+#[test]
+fn avif_brand_sniffing_includes_compatible_brands() {
+    // The AVIF spec names the format by major or compatible brand, and Chrome's sniffer reads
+    // the first 32 compatible brands; a `mif1` major with `avif` compatible is a still AVIF.
+    let small = seq_hdr_reduced(16, 16, false, false);
+    let avif = build_avif(Some((16, 16)), &small, None);
+    let mut compatible_major = avif.clone();
+    compatible_major[8..12].copy_from_slice(b"mif1");
+    assert!(is_avif(&compatible_major), "a compatible avif brand is still AVIF");
+    let mut compatible_major_avis = avif.clone();
+    compatible_major_avis[8..12].copy_from_slice(b"mif1");
+    compatible_major_avis[16..20].copy_from_slice(b"avis");
+    assert!(is_avif(&compatible_major_avis));
+
+    // Brand 33 is past Chromium's 32-brand window, and brands past the box's declared size are
+    // not part of the box at all.
+    let mut body = b"mif1".to_vec();
+    body.extend_from_slice(&[0, 0, 0, 0]);
+    body.extend_from_slice(&b"mif1".repeat(32));
+    body.extend_from_slice(b"avif");
+    let mut beyond = bmff_box(b"ftyp", &body);
+    assert!(!is_avif(&beyond));
+    beyond[0..4].copy_from_slice(&(8u32 + 8 + 32 * 4).to_be_bytes());
+    assert!(!is_avif(&beyond), "the ftyp's declared size bounds its brands");
+
+    // `avis` wins over `avif`: an image sequence is not a still.
+    let sequence = bmff_box(b"ftyp", b"mif1\0\0\0\0avifavis");
+    assert!(is_avif(&sequence));
+    assert!(check_limits(&sequence).is_err(), "an image sequence stays refused");
+}
+
+#[test]
+fn rejects_high_bit_depth_alpha_budgeted_by_the_planes_it_allocates() {
+    // An alpha item is coded monochrome, but a malformed one can declare 4:2:0/4:2:2/4:4:4:
+    // rav1d then allocates three 16-bit planes (6 B/px), not the 2 B/px its samples suggest.
+    // 8192x8192 passes at the RGBA budget (4 B/px) and at 2 B/px, but not at 6 B/px.
+    let primary = seq_hdr_reduced(8192, 8192, false, false);
+    let alpha_444 = seq_hdr_reduced(8192, 8192, true, false);
+    let oversized = build_avif(Some((8192, 8192)), &primary, Some((Some((8192, 8192)), &alpha_444)));
+    assert_eq!(check_limits(&oversized), Err(too_large()));
+
+    // The same alpha at a size whose three planes fit stays accepted.
+    let primary = seq_hdr_reduced(4096, 4096, false, false);
+    let alpha_444 = seq_hdr_reduced(4096, 4096, true, false);
+    let fits = build_avif(Some((4096, 4096)), &primary, Some((Some((4096, 4096)), &alpha_444)));
+    assert_eq!(check_limits(&fits), Ok(()));
+
+    // A monochrome alpha plane is one sample a pixel, so the full size still fits.
+    let primary = seq_hdr_reduced(8192, 8192, false, false);
+    let alpha_mono = seq_hdr_reduced(8192, 8192, false, true);
+    let mono = build_avif(Some((8192, 8192)), &primary, Some((Some((8192, 8192)), &alpha_mono)));
+    assert_eq!(check_limits(&mono), Ok(()));
 }

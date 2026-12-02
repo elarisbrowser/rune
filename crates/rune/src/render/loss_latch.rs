@@ -9,11 +9,16 @@
 //! device loss.
 
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, Weak,
     atomic::{AtomicBool, Ordering},
 };
 
 use crate::machine::Effects;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod terminal;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use terminal::TerminalLoss;
 
 /// Maximum UTF-8 byte length stored for a latched GPU failure reason so an unbounded driver or
 /// validation message cannot grow memory.
@@ -34,10 +39,11 @@ pub(crate) const MAX_REASON_BYTES: usize = 512;
 ///
 /// - Commands already handed to `wgpu::Queue::submit` or `wgpu::Queue::present` cannot be
 ///   recalled from the driver.
-/// - On macOS, Rune's default native Metal backend implements `Device::set_device_lost_callback`
-///   (failed command buffers and `Device::destroy`), while `Device::on_uncaptured_error` is a
-///   no-op; apps relying on uncaptured validation/OOM errors on macOS should opt into
-///   [`App::gpu_backend`](crate::App::gpu_backend)`(`[`GpuBackend::Wgpu`](crate::GpuBackend::Wgpu)`)`.
+/// - On macOS, Rune's default native Metal backend reports losses through
+///   `Device::set_device_lost_callback` (failed command buffers and `Device::destroy`) and
+///   errors through `Device::on_uncaptured_error`: shader and pipeline errors and the calls it
+///   doesn't implement. It validates far less than wgpu does, so most misuse wgpu would report
+///   isn't an error there.
 /// - On `wasm32`, [`GpuLossPolicy::Terminal`] skips CPU canvas fallback and WebGL2 context
 ///   restoration (`event.preventDefault()` is omitted on `webglcontextlost`).
 /// - Windows only in this step: overlays share the process GPU pool; when a `Terminal` window
@@ -312,6 +318,35 @@ pub(crate) fn truncate_reason(message: &str, kind: GpuFailureKind) -> String {
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 type WakeHook = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Identifier for a wake hook registered on [`GpuLossLatch`]. `WakeId(0)` represents a hook that
+/// fired immediately because the latch was already failed and was never stored.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct WakeId(u64);
+
+/// RAII guard that unregisters its wake hook from [`GpuLossLatch`] when dropped.
+#[must_use = "dropping the WakeGuard unregisters the wake hook"]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) struct WakeGuard {
+    latch: Weak<GpuLossLatch>,
+    id: WakeId,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+impl Drop for WakeGuard {
+    fn drop(&mut self) {
+        if let Some(latch) = self.latch.upgrade() {
+            latch.remove_wake(self.id);
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct WakeList {
+    next_id: u64,
+    hooks: Vec<(u64, WakeHook)>,
+}
+
 /// Thread-safe, shareable terminal GPU failure latch stored in `GpuCallbacks`, the window host,
 /// and owned overlays.
 ///
@@ -323,7 +358,7 @@ type WakeHook = Arc<dyn Fn(&str) + Send + Sync>;
 pub(crate) struct GpuLossLatch {
     failed: AtomicBool,
     state: Mutex<LatchState>,
-    wakes: Mutex<Vec<WakeHook>>,
+    wakes: Mutex<WakeList>,
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -332,19 +367,70 @@ impl GpuLossLatch {
         Arc::new(Self {
             failed: AtomicBool::new(false),
             state: Mutex::new(LatchState::Armed),
-            wakes: Mutex::new(Vec::new()),
+            wakes: Mutex::new(WakeList {
+                next_id: 1,
+                hooks: Vec::new(),
+            }),
         })
     }
 
     /// Registers a one-shot hook called with the first failure reason when the latch trips
     /// (publishes `SharedCore::window_error` and sends `WakeEvent::App`, or wakes owned overlays).
-    /// If the latch is already failed when registered, invokes `wake` immediately once.
-    pub(crate) fn add_wake(&self, wake: WakeHook) {
-        if let Some(reason) = self.reason() {
-            wake(&reason);
-            return;
+    /// If the latch is already failed when registered, invokes `wake` immediately once without
+    /// retaining it and returns `WakeId(0)`.
+    pub(crate) fn add_wake(&self, wake: WakeHook) -> WakeId {
+        let registered = {
+            let mut wakes = self.wakes.lock().unwrap_or_else(|e| e.into_inner());
+            if self.is_failed() {
+                Err(wake)
+            } else {
+                let id = wakes.next_id;
+                wakes.next_id = wakes.next_id.wrapping_add(1).max(1);
+                wakes.hooks.push((id, wake));
+                Ok(WakeId(id))
+            }
+        };
+        match registered {
+            Ok(id) => id,
+            Err(wake) => {
+                if let Some(reason) = self.reason() {
+                    wake(&reason);
+                }
+                WakeId(0)
+            }
         }
-        self.wakes.lock().unwrap_or_else(|e| e.into_inner()).push(wake);
+    }
+
+    /// Registers a one-shot hook and returns a [`WakeGuard`] that removes it on drop.
+    pub(crate) fn add_wake_guard(self: &Arc<Self>, wake: WakeHook) -> WakeGuard {
+        let id = self.add_wake(wake);
+        WakeGuard {
+            latch: if id.0 == 0 { Weak::new() } else { Arc::downgrade(self) },
+            id,
+        }
+    }
+
+    /// Removes a previously registered wake hook by [`WakeId`]. Returns `true` if a matching hook
+    /// was present and removed. Drops the hook outside the lock.
+    pub(crate) fn remove_wake(&self, id: WakeId) -> bool {
+        if id.0 == 0 {
+            return false;
+        }
+        let removed = {
+            let mut wakes = self.wakes.lock().unwrap_or_else(|e| e.into_inner());
+            wakes
+                .hooks
+                .iter()
+                .position(|(entry_id, _)| *entry_id == id.0)
+                .map(|idx| wakes.hooks.remove(idx))
+        };
+        removed.is_some()
+    }
+
+    /// Number of wake hooks currently retained on this latch.
+    #[cfg(test)]
+    pub(crate) fn wake_count(&self) -> usize {
+        self.wakes.lock().unwrap_or_else(|e| e.into_inner()).hooks.len()
     }
 
     /// Lock-free fast check: true once any terminal failure has latched.
@@ -423,8 +509,10 @@ impl GpuLossLatch {
             match effect {
                 LatchEffect::Wake => {
                     if let Some(reason) = failed_reason.as_deref() {
-                        let wakes = self.wakes.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                        for wake in wakes {
+                        let wakes = std::mem::take(
+                            &mut self.wakes.lock().unwrap_or_else(|e| e.into_inner()).hooks,
+                        );
+                        for (_, wake) in wakes {
                             wake(reason);
                         }
                     }
@@ -471,9 +559,11 @@ impl<S: 'static> crate::App<S> {
                         .gpu_loss_latch
                         .get_or_insert_with(|| {
                             let latch = GpuLossLatch::new();
-                            let shared = Arc::clone(&self.shared.core);
+                            let shared = Arc::downgrade(&self.shared.core);
                             latch.add_wake(Arc::new(move |reason| {
-                                shared.set_window_error(Some(reason.to_owned()));
+                                if let Some(shared) = shared.upgrade() {
+                                    shared.set_window_error(Some(reason.to_owned()));
+                                }
                             }));
                             latch
                         })

@@ -3,10 +3,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rune::{Align, TextStyle};
+use rune::Align;
 
 use super::date::{self, DAY, Span, Step};
-use super::{axis_x, ink, soft, strong};
+use super::{axis_x, bold, ink, small, soft, strong};
 use crate::canvas::{Canvas, Measured, Scene, measure, measure_wrap, over_color, room, rounded_rect};
 use crate::error::{ParseFail, Skipped, SourceLine};
 use crate::{DiagramStyle, clean, clean_quoted, oklab_mix, statements};
@@ -247,15 +247,13 @@ fn skip_excluded(start: f64, mut end: f64, excludes: &Excludes) -> f64 {
     if !excludes.any() {
         return end;
     }
-    let mut day = (start / DAY).floor() as i64;
-    for _ in 0..3660 {
+    for day in ((start / DAY).floor() as i64..).take(3660) {
         if day as f64 * DAY >= end {
             break;
         }
         if excludes.has(day) {
             end += DAY;
         }
-        day += 1;
     }
     end
 }
@@ -272,8 +270,8 @@ const BAR: f32 = 22.0;
 const PITCH: f32 = 28.0;
 
 pub(crate) fn draw(g: &Gantt, paint: &DiagramStyle) -> Option<Scene> {
-    let small = TextStyle { size: paint.font.size - 1.0, line_height: paint.font.line_height - 2.0, ..paint.font };
-    let bold = TextStyle { weight: 600.0, ..small };
+    let small = small(paint);
+    let bold = bold(small);
     let w = room(paint);
     let rows: Vec<&Task> = g.tasks.iter().filter(|t| !t.tags.vert).collect();
     let marks: Vec<&Task> = g.tasks.iter().filter(|t| t.tags.vert).collect();

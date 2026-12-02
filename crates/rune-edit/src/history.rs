@@ -156,13 +156,15 @@ impl Change {
     /// the bytes the step wrote there.
     fn leads_to(&self, text: &str, after: bool) -> bool {
         let (len, there) = if after { (self.lens[1], &self.inserted) } else { (self.lens[0], &self.removed) };
-        text.len() == len && text.get(self.at..self.at + there.len()) == Some(there.as_str())
+        text.len() == len
+            && self.at.checked_add(there.len()).is_some_and(|end| text.get(self.at..end) == Some(there.as_str()))
     }
 
     /// The bytes of the document between this step and `next` that joining them reads: those
     /// either step touched, and any between.
     fn window(&self, next: &Change) -> (usize, usize) {
-        (self.at.min(next.at), (self.at + self.inserted.len()).max(next.at + next.removed.len()))
+        let end = |at: usize, len: usize| at.saturating_add(len);
+        (self.at.min(next.at), end(self.at, self.inserted.len()).max(end(next.at, next.removed.len())))
     }
 
     /// `next`, from this step's document after, folded into this step: one step from this one's
@@ -223,17 +225,14 @@ fn push_change(history: &mut Arc<History>, rich: bool, change: Change, prior: Pr
 /// bytes of each follow before what they share at the end.
 fn diff(a: &str, b: &str) -> (usize, usize, usize) {
     let (x, y) = (a.as_bytes(), b.as_bytes());
-    let n = x.len().min(y.len());
-    // In blocks first: a long document's comparison is a few memcmps.
-    let mut pre = 0;
-    while pre + 4096 <= n && x[pre..pre + 4096] == y[pre..pre + 4096] { pre += 4096; }
-    while pre < n && x[pre] == y[pre] { pre += 1; }
-    while !a.is_char_boundary(pre) { pre -= 1; }
-    let room = n - pre;
-    let mut suf = 0;
-    while suf + 4096 <= room && x[x.len() - suf - 4096..x.len() - suf] == y[y.len() - suf - 4096..y.len() - suf] { suf += 4096; }
-    while suf < room && x[x.len() - 1 - suf] == y[y.len() - 1 - suf] { suf += 1; }
-    while !a.is_char_boundary(x.len() - suf) || !b.is_char_boundary(y.len() - suf) { suf -= 1; }
+    let mut pre = rune_text::common_start(x, y);
+    while !a.is_char_boundary(pre) || !b.is_char_boundary(pre) {
+        pre -= 1;
+    }
+    let mut suf = rune_text::common_end(&x[pre..], &y[pre..]);
+    while !a.is_char_boundary(x.len() - suf) || !b.is_char_boundary(y.len() - suf) {
+        suf -= 1;
+    }
     (pre, x.len() - pre - suf, y.len() - pre - suf)
 }
 
@@ -398,16 +397,11 @@ impl TextEdit {
             return;
         }
         // The bytes the replacement really changed, as a diff of the two documents finds them.
-        let (x, y) = (r.removed.as_bytes(), inserted.as_bytes());
-        let mut p = rune_text::common_start(x, y);
-        while !r.removed.is_char_boundary(p) || !inserted.is_char_boundary(p) { p -= 1; }
-        let room = x.len().min(y.len()) - p;
-        let mut q = rune_text::common_end(x, y).min(room);
-        while !r.removed.is_char_boundary(x.len() - q) || !inserted.is_char_boundary(y.len() - q) { q -= 1; }
+        let (p, removed_len, inserted_len) = diff(r.removed.as_str(), inserted);
         let change = Change {
             at: r.at + p,
-            removed: shared(&r.removed[p..x.len() - q]),
-            inserted: shared(&inserted[p..y.len() - q]),
+            removed: shared(&r.removed[p..p + removed_len]),
+            inserted: shared(&inserted[p..p + inserted_len]),
             lens: [r.len, self.text.len()],
             before: r.meta,
             after,
@@ -661,7 +655,7 @@ fn change_json(c: &Change) -> serde_json::Value {
 }
 
 fn change_from(v: &serde_json::Value) -> Option<Change> {
-    let n = |k: &str| v[k].as_u64().map(|n| n as usize);
+    let n = |k: &str| v[k].as_u64().and_then(|n| usize::try_from(n).ok());
     Some(Change {
         at: n("at")?,
         removed: shared(v["r"].as_str()?),
@@ -697,8 +691,10 @@ fn meta_json(m: &Meta) -> serde_json::Value {
             Block::Paragraph => serde_json::json!("p"),
             Block::Quote => serde_json::json!("q"),
             Block::Code => serde_json::json!("c"),
+            Block::Rule => serde_json::json!("r"),
             Block::Bullet(l) => serde_json::json!(["b", l]),
             Block::Numbered(l) => serde_json::json!(["n", l]),
+            Block::Heading(l) => serde_json::json!(["h", l]),
         })
         .collect();
     let mut out = serde_json::json!({ "a": m.anchor, "f": m.focus, "m": marks, "k": blocks, "s": m.soft_breaks });
@@ -711,7 +707,7 @@ fn meta_json(m: &Meta) -> serde_json::Value {
 /// A stored document's selection, marks, blocks and soft breaks, as numbers: `meta_holds`
 /// checks them against the text they're for.
 fn meta_from(v: &serde_json::Value) -> Option<Meta> {
-    let n = |n: &serde_json::Value| n.as_u64().map(|n| n as usize);
+    let n = |n: &serde_json::Value| n.as_u64().and_then(|n| usize::try_from(n).ok());
     let marks = v["m"]
         .as_array()?
         .iter()
@@ -738,12 +734,14 @@ fn meta_from(v: &serde_json::Value) -> Option<Meta> {
             (Some("p"), ..) => Some(Block::Paragraph),
             (Some("q"), ..) => Some(Block::Quote),
             (Some("c"), ..) => Some(Block::Code),
+            (Some("r"), ..) => Some(Block::Rule),
             (_, Some("b"), Some(l)) => Some(Block::Bullet((l as u8).min(MAX_LIST_LEVEL))),
             (_, Some("n"), Some(l)) => Some(Block::Numbered((l as u8).min(MAX_LIST_LEVEL))),
+            (_, Some("h"), Some(l)) => Some(Block::Heading((l as u8).clamp(1, MAX_HEADING_LEVEL))),
             _ => None,
         })
         .collect::<Option<Vec<_>>>()?;
-    let soft_breaks = v["s"].as_array()?.iter().map(|n| n.as_u64().map(|n| n as u32)).collect::<Option<Vec<_>>>()?;
+    let soft_breaks = v["s"].as_array()?.iter().map(|n| n.as_u64().and_then(|n| u32::try_from(n).ok())).collect::<Option<Vec<_>>>()?;
     let secondary = match v.get("sc") {
         None | Some(serde_json::Value::Null) => Vec::new(),
         Some(sc) => sc

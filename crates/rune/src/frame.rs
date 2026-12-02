@@ -1,4 +1,6 @@
+pub(crate) mod capture;
 pub(crate) mod clock;
+pub(crate) mod compositor;
 pub(crate) mod encoded;
 pub(crate) mod host_clock;
 pub(crate) mod host_step;

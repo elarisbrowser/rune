@@ -101,6 +101,7 @@ impl TextEdit {
             let added = count_newlines(s.as_bytes());
             self.text.replace_range(a..b, s);
             self.blocks.resize(self.blocks.len() + added - removed, Block::Paragraph);
+            self.shift_display_transforms_for_replace(a, b, ins_len);
             self.anchor = a + ins_len;
             self.focus = self.anchor;
             self.cancel_composition();
@@ -223,6 +224,7 @@ impl TextEdit {
         }
         self.marks = updated_marks;
         self.text.replace_range(a..b, s);
+        self.shift_display_transforms_for_replace(a, b, ins_len);
         self.anchor = a + ins_len;
         self.focus = self.anchor;
         self.cancel_composition();
@@ -230,9 +232,77 @@ impl TextEdit {
         self.mark_edited();
     }
 
+    /// Marks inherited by non-empty text replacing byte range `a..b`.
+    pub(crate) fn replacement_marks(&self, a: usize, b: usize) -> Vec<Mark> {
+        if a < b {
+            // Replacing a selection inherits marks that covered the first character of the selection.
+            let line_idx = self.line_of_byte(a);
+            if matches!(self.blocks.get(line_idx), Some(Block::Code | Block::Rule)) {
+                Vec::new()
+            } else {
+                self.marks
+                    .iter()
+                    .filter(|m| m.start <= a && a < m.end)
+                    .map(|m| m.mark.clone())
+                    .collect()
+            }
+        } else {
+            self.inherited_marks_at(a)
+        }
+    }
+
+    /// Mirrors the field's `El::max_len` (the runtime sets it as it does `single_line`):
+    /// the most characters, Unicode scalar values as PDF's `MaxLen` and most limits count, the
+    /// text may hold. `None` has no limit.
+    #[doc(hidden)]
+    pub fn set_max_len(&mut self, max: Option<usize>) {
+        self.max_len = max;
+    }
+
+    pub fn max_len(&self) -> Option<usize> {
+        self.max_len
+    }
+
+    /// `s` cut to what fits in place of `a..b` under `max_len`, at a grapheme's edge (a
+    /// character and its combining marks, an emoji sequence, go whole or not at all). Every edit
+    /// a person makes comes through `replace` (typing, a paste, an input method's commit, an
+    /// app's `insert`), so the field itself keeps the limit; a composition still shows in full
+    /// while it's composed, as a browser's `maxlength` field lets it, and only what's committed
+    /// is cut. Text already longer (set by the app) isn't cut, only kept from growing.
+    fn fit<'s>(&self, a: usize, b: usize, s: &'s str) -> std::borrow::Cow<'s, str> {
+        use unicode_segmentation::UnicodeSegmentation;
+        let Some(max) = self.max_len else { return s.into() };
+        if s.is_empty() || a.saturating_add(self.text.len() - b).saturating_add(s.len()) <= max {
+            return s.into();
+        }
+        let kept = self.text[..a].chars().count() + self.text[b..].chars().count();
+        let room = max.saturating_sub(kept);
+        if s.chars().count() <= room {
+            return s.into();
+        }
+        let mut used = 0;
+        let end = s
+            .grapheme_indices(true)
+            .take_while(|(_, g)| {
+                used += g.chars().count();
+                used <= room
+            })
+            .last()
+            .map_or(0, |(i, g)| i + g.len());
+        s[..end].to_string().into()
+    }
+
     pub(crate) fn replace(&mut self, (mut a, mut b): (usize, usize), s: &str, kind: EditKind) {
         if self.is_hidden_multiline() && self.is_pristine() {
             (a, b) = (0, self.text.len());
+        }
+        let inserting = !s.is_empty();
+        let fitted = self.fit(a, b, s);
+        let s: &str = &fitted;
+        // Full: a key or paste cut to nothing changes nothing (a selection stays), and one that
+        // adds nothing over no selection is no edit.
+        if s.is_empty() && (inserting || a == b) && self.max_len.is_some() {
+            return;
         }
         if self.secure {
             let mut next = String::with_capacity(self.text.len() - (b - a) + s.len());
@@ -266,20 +336,8 @@ impl TextEdit {
             Vec::new()
         } else if let Some(p) = self.typing.take_at((self.anchor, self.focus)) {
             p
-        } else if a < b {
-            // Replacing a selection inherits marks that covered the first character of the selection.
-            let line_idx = self.line_of_byte(a);
-            if self.blocks.get(line_idx) == Some(&Block::Code) {
-                Vec::new()
-            } else {
-                self.marks
-                    .iter()
-                    .filter(|m| m.start <= a && a < m.end)
-                    .map(|m| m.mark.clone())
-                    .collect()
-            }
         } else {
-            self.inherited_marks_at(a)
+            self.replacement_marks(a, b)
         };
 
         self.apply_text_and_attr_replace((a, b), s, &inserted_marks, None, false);

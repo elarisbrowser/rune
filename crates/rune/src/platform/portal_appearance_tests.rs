@@ -392,3 +392,84 @@ fn reads_text_scale_however_deeply_the_portal_wraps_it() {
     assert_eq!(dbus::f64_value(&Value::Value(Box::new(Value::Value(Box::new(Value::I32(2)))))), Some(2.0));
     assert_eq!(dbus::f64_value(&Value::Str("1.5".into())), None);
 }
+
+#[test]
+fn portal_cursor_blink_and_fallback_precedence() {
+    use crate::platform::caret_blink::{CaretBlinkTiming, PortalCaretBlink};
+    let slot = PortalCaretBlink::new();
+
+    assert_eq!(slot.resolved(), None);
+    assert!(!slot.has_portal_on() && !slot.has_portal_time());
+
+    // Fallback sets 1200 ms cycle -> 0.6 s on / 0.6 s off.
+    assert!(slot.record_fallback_time(1200));
+    assert_eq!(slot.resolved(), Some(Some(CaretBlinkTiming { on: 0.6, off: 0.6 })));
+
+    // Portal disables cursor-blink -> solid (None) and blocks fallback overrides.
+    assert!(slot.record_portal_on(false));
+    assert!(slot.has_portal_on());
+    assert_eq!(slot.resolved(), Some(None));
+    assert!(!slot.record_fallback_on(true));
+    assert_eq!(slot.resolved(), Some(None));
+
+    // Portal re-enables cursor-blink and updates cycle to 1060 ms -> 0.53 s on / 0.53 s off.
+    assert!(slot.record_portal_on(true));
+    assert!(slot.record_portal_time(1060));
+    assert!(slot.has_portal_time());
+    assert_eq!(slot.resolved(), Some(Some(CaretBlinkTiming { on: 0.53, off: 0.53 })));
+    assert!(!slot.record_fallback_time(800));
+    assert_eq!(slot.resolved(), Some(Some(CaretBlinkTiming { on: 0.53, off: 0.53 })));
+}
+
+#[test]
+fn leave_preferences_to_app_skips_portal_start_until_desktop_setting() {
+    use std::sync::atomic::AtomicUsize;
+
+    let watch = OnceLock::new();
+    let starts = AtomicUsize::new(0);
+    let bump = || { starts.fetch_add(1, Ordering::SeqCst); };
+
+    {
+        let _leave = crate::platform::preferences::test_overrides::set_left_to_app(true);
+        // Event loop begin() and preference first_answer() must not start the portal worker.
+        assert!(!start_worker_once(&watch, false, bump));
+        assert!(!start_worker_once(&watch, false, bump));
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        assert!(watch.get().is_none());
+
+        // An explicit rune::desktop_setting call starts the worker lazily once.
+        assert!(start_worker_once(&watch, true, bump));
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert!(watch.get().is_some());
+        assert!(!start_worker_once(&watch, true, bump));
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+    }
+
+    // Without leave_preferences_to_app(), normal preference startup starts the worker immediately.
+    let normal_watch = OnceLock::new();
+    let normal_starts = AtomicUsize::new(0);
+    assert!(start_worker_once(&normal_watch, false, || { normal_starts.fetch_add(1, Ordering::SeqCst); }));
+    assert_eq!(normal_starts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn portal_rune_keys_are_disabled_when_preferences_left_to_app() {
+    let keys = [
+        (APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY, PortalKey::ColorScheme),
+        (APPEARANCE_NAMESPACE, CONTRAST_KEY, PortalKey::Contrast),
+        (APPEARANCE_NAMESPACE, REDUCED_MOTION_KEY, PortalKey::ReducedMotion),
+        (GNOME_INTERFACE_NAMESPACE, ENABLE_ANIMATIONS_KEY, PortalKey::EnableAnimations),
+        (GNOME_INTERFACE_NAMESPACE, TEXT_SCALING_FACTOR_KEY, PortalKey::TextScalingFactor),
+        (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_KEY, PortalKey::CursorBlink),
+        (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_TIME_KEY, PortalKey::CursorBlinkTime),
+        (MOUSE_NAMESPACE, DOUBLE_CLICK_KEY, PortalKey::DoubleClick),
+        (WM_NAMESPACE, BUTTON_LAYOUT_KEY, PortalKey::ButtonLayout),
+    ];
+
+    for (namespace, key, expected) in keys {
+        assert_eq!(rune_key(namespace, key, false), Some(expected));
+        assert_eq!(rune_key(namespace, key, true), None);
+    }
+    assert_eq!(rune_key(GNOME_INTERFACE_NAMESPACE, "font-name", false), None);
+    assert_eq!(rune_key(GNOME_INTERFACE_NAMESPACE, "font-name", true), None);
+}

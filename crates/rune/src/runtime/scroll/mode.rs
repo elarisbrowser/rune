@@ -5,7 +5,7 @@
 //! combinations that mean nothing.
 use super::*;
 use crate::machine::Effects;
-use super::scroll_wheel::WheelCurve;
+use super::scroll_wheel::WheelEase;
 
 /// What moves a viewport's vertical offset, one motion at a time, so it can't follow its
 /// bottom while it glides, or coast while a glide carries it, with the hand latches that belong
@@ -19,9 +19,10 @@ pub(in crate::runtime) enum ScrollMode {
     /// Coasting from a fling, keys or wheel momentum at `v` points a second, decaying.
     Momentum { v: f32, hand: Hand },
     /// Gliding on a spring (`ScrollState::glide_spring`) at `v` points a second.
-    Glide { v: f32, to: GlideTo, hand: Hand },
+    /// `direct` is true for hand-driven glides (`Tx::scroll_to_with_hand`).
+    Glide { v: f32, to: GlideTo, direct: bool, hand: Hand },
     /// Easing to where a notched mouse wheel sent it (`runtime/scroll/wheel.rs`).
-    Wheel { curve: WheelCurve, hand: Hand },
+    Wheel { curve: WheelEase, hand: Hand },
 }
 
 /// The hand latches a mode carries from frame to frame, whatever moves the offset.
@@ -125,20 +126,26 @@ impl ScrollMode {
         ScrollMode::Momentum { v, hand: self.hand() }
     }
 
-    /// The same mode gliding at `v` toward `to`, keeping the hand's latches.
+    /// The same mode gliding programmatically at `v` toward `to`, keeping the hand's latches.
     pub(in crate::runtime) fn to_glide(self, v: f32, to: GlideTo) -> Self {
+        self.to_glide_with(v, to, false)
+    }
+
+    /// The same mode gliding at `v` toward `to`, `direct` when driven as a hand scroll
+    /// (`Tx::scroll_to_with_hand`), keeping the hand's latches.
+    pub(in crate::runtime) fn to_glide_with(self, v: f32, to: GlideTo, direct: bool) -> Self {
         #[cfg(test)]
         note_write();
-        ScrollMode::Glide { v, to, hand: self.hand() }
+        ScrollMode::Glide { v, to, direct, hand: self.hand() }
     }
 
     /// The same mode easing on a wheel's `curve`, keeping the hand's latches.
-    pub(in crate::runtime) fn to_wheel(self, curve: WheelCurve) -> Self {
+    pub(in crate::runtime) fn to_wheel(self, curve: WheelEase) -> Self {
         ScrollMode::Wheel { curve, hand: self.hand() }
     }
 
     /// The wheel's ease, while one runs.
-    pub(in crate::runtime) fn wheel(self) -> Option<WheelCurve> {
+    pub(in crate::runtime) fn wheel(self) -> Option<WheelEase> {
         match self {
             ScrollMode::Wheel { curve, .. } => Some(curve),
             _ => None,
@@ -265,6 +272,69 @@ pub(in crate::runtime) fn step(mode: &mut ScrollMode, event: Event) -> Effects<E
         Event::Rest => *mode = mode.to_rest(),
     }
     Effects::none()
+}
+
+/// What a frame's horizontal step reads besides the axis: the glide's spring
+/// (`ScrollState::glide_spring`, `None` for the default), the frame's time, whether a wheel's
+/// ease catches up or lands at once, and the device scale its offset rests on.
+#[derive(Clone, Copy)]
+pub(in crate::runtime) struct XFrame {
+    pub(in crate::runtime) spring: Option<rune_motion::Spring>,
+    pub(in crate::runtime) dt: f32,
+    pub(in crate::runtime) catch_up: bool,
+    pub(in crate::runtime) scale: f64,
+    pub(in crate::runtime) land_wheel: bool,
+}
+
+/// What a horizontal step did: whether it keeps moving, the cause to note when it moved the
+/// offset, and whether a hand's motion (wheel ease or hand glide) stepped it.
+pub(in crate::runtime) struct XStepped {
+    pub(in crate::runtime) moving: bool,
+    pub(in crate::runtime) source: Option<crate::ScrollSource>,
+    pub(in crate::runtime) by_hand: bool,
+}
+
+impl XMotion {
+    /// Steps the horizontal `offset` (limit `max`) one frame of this motion, leaving the motion
+    /// that carries on.
+    pub(in crate::runtime) fn step(&mut self, offset: &mut f64, max: f64, frame: XFrame) -> XStepped {
+        let XFrame { spring, dt, catch_up, scale, land_wheel } = frame;
+        let before = *offset;
+        let (moving, source, by_hand) = match *self {
+            XMotion::Glide { v, aim, direct } => {
+                let mut glide = Some(v);
+                let spring = spring.unwrap_or(crate::tok::motion::GLIDE);
+                let moving = scroll_offset::glide_axis(spring, offset, &mut glide, aim.min(max), dt);
+                *self = glide.map_or(XMotion::Rest, |v| XMotion::Glide { v, aim, direct });
+                let src = if direct { crate::ScrollSource::Direct } else { crate::ScrollSource::Programmatic };
+                (moving, src, direct)
+            }
+            XMotion::Momentum(v) if v.abs() > 1.0 => {
+                let decay = (-SCROLL_DECAY * dt).exp();
+                *offset += f64::from(v * (1.0 - decay) / SCROLL_DECAY);
+                let edge = *offset <= 0.0 || *offset >= max;
+                *self = if edge { XMotion::Rest } else { XMotion::Momentum(v * decay) };
+                (true, crate::ScrollSource::Momentum, false)
+            }
+            XMotion::Momentum(_) => {
+                *self = XMotion::Rest;
+                return XStepped { moving: false, source: None, by_hand: false };
+            }
+            XMotion::Wheel(mut curve) => {
+                curve.follow(*offset);
+                if curve.target() > max { curve.retarget(max, scale); }
+                if land_wheel { curve.advance(f64::INFINITY, false) } else { curve.advance(f64::from(dt), catch_up) }
+                *offset = scroll_wheel::on_grid_or_end(curve.value(), max, scale);
+                curve.applied(*offset);
+                let done = curve.done();
+                *self = if done { XMotion::Rest } else { XMotion::Wheel(curve) };
+                (!done, crate::ScrollSource::Direct, true)
+            }
+            XMotion::Rest => return XStepped { moving: false, source: None, by_hand: false },
+        };
+        let source = ((*offset - before).abs() > 1e-6).then_some(source);
+        XStepped { moving, source, by_hand }
+    }
 }
 
 #[cfg(test)]

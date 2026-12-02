@@ -51,13 +51,13 @@ impl El {
     /// jump or a prepended page doesn't lay out three viewports of text at once.
     /// Both closures get the window's state, so they capture nothing borrowed.
     ///
-    /// Everything `virtualize` does holds except [`El::reveal_selected`]: rows keep their measured
-    /// heights by key while the key stays, unvisited rows use the estimate, inserting or
-    /// prepending rows keeps the reader's row in place, and
-    /// [`Tx::scroll_into_view`](crate::Tx::scroll_into_view) reaches any row by key.
-    /// [`El::reveal_selected`] only inspects eager child rows of [`El::virtualize`] and does
-    /// nothing here (debug builds warn once per list); reveal rows from selection-moving handlers
-    /// via [`Tx::scroll_into_view`](crate::Tx::scroll_into_view) or
+    /// Everything `virtualize` does holds: rows keep their measured heights by key while the key
+    /// stays, unvisited rows use the estimate, inserting or prepending rows keeps the reader's row
+    /// in place, and [`Tx::scroll_into_view`](crate::Tx::scroll_into_view) reaches any row by key.
+    /// [`El::reveal_selected`] needs the selected row's key from
+    /// [`El::virtual_selected_row`], since rows outside the window aren't built to say they are
+    /// selected (without it, debug builds warn once per list); or reveal rows from
+    /// selection-moving handlers via [`Tx::scroll_into_view`](crate::Tx::scroll_into_view) or
     /// [`Tx::scroll_into_view_in`](crate::Tx::scroll_into_view_in) (or
     /// [`Tx::scroll_center`](crate::Tx::scroll_center) /
     /// [`Tx::scroll_key_to`](crate::Tx::scroll_key_to)). A row's key is `key(s, i)`, whatever
@@ -103,8 +103,114 @@ impl El {
         key: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
         build: impl Fn(&S, usize) -> El + 'static,
     ) -> Self {
-        self.cold_mut().virtual_rows = Some(Rc::new(RowSource::new(count, key, build)));
+        let cold = self.cold_mut();
+        cold.virtual_axis = Some(crate::el::virtual_list::VirtualAxis::Vertical);
+        cold.virtual_rows = Some(Rc::new(RowSource::new(count, key, build)));
         self.virtualize(estimated_row_height)
+    }
+
+    /// Horizontal counterpart to [`El::virtual_rows`]: windows `count` items along the X axis
+    /// inside a [`scroll_x`](El::scroll_x) or [`scroll_xy`](El::scroll_xy) viewport.
+    ///
+    /// Only items intersecting the horizontal viewport plus overscan are built and mounted,
+    /// and horizontal scrolling takes the cheap `CommitKind::Remount` fast path without
+    /// re-running `view`. Unlike vertical [`El::virtual_rows`], `.growth(GrowthSpec)` is optional
+    /// (if present, vertical growth stacking is skipped so items never stack diagonally).
+    ///
+    /// Works with [`El::virtual_rows_version`], [`El::virtual_rows_append_only`],
+    /// [`El::virtual_overscan`] and [`El::on_visible_rows`].
+    ///
+    /// ```
+    /// # use rune::{El, el, row};
+    /// # struct App { count: usize }
+    /// # let s = App { count: 10_000 };
+    /// # let _ =
+    /// row().key("strip").size(800.0, 120.0).scroll_x().child(
+    ///     row().key("cols").h_full().gap(8.0).virtual_cols(
+    ///         s.count,
+    ///         96.0,
+    ///         |_: &App, i| format!("c{i}").into(),
+    ///         |_: &App, _| el().size(96.0, 96.0),
+    ///     ),
+    /// )
+    /// # ;
+    /// ```
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn virtual_cols<S: 'static>(
+        mut self,
+        count: usize,
+        estimated_col_width: f32,
+        key: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
+        build: impl Fn(&S, usize) -> El + 'static,
+    ) -> Self {
+        if matches!(
+            self.style.flex_direction(),
+            taffy::style::FlexDirection::Column | taffy::style::FlexDirection::ColumnReverse
+        ) {
+            self.style.set_flex_direction(taffy::style::FlexDirection::Row);
+        }
+        let cold = self.cold_mut();
+        cold.virtual_axis = Some(crate::el::virtual_list::VirtualAxis::Horizontal);
+        cold.virtual_rows = Some(Rc::new(RowSource::new(count, key, build)));
+        self.virtualize(estimated_col_width)
+    }
+
+    /// Virtualized 2D wrapped grid of `count` tiles inside a vertical [`scroll`](El::scroll) or
+    /// [`scroll_xy`](El::scroll_xy) viewport.
+    ///
+    /// Each tile has width `cell_size.0` and estimated height `cell_size.1`; row and column gaps
+    /// come from this element's [`El::gap`] / [`El::gaps`]. By default the column count is
+    /// derived automatically from the container's available width and reflows on resize without
+    /// re-keying tiles (preserving tile `NodeId`s, memos, and scroll anchor); pass
+    /// [`El::virtual_grid_cols`] to lock a fixed column count.
+    ///
+    /// Only tiles belonging to grid rows in the vertical viewport plus overscan are built and
+    /// mounted, and scrolling takes the `CommitKind::Remount` fast path without re-running `view`.
+    ///
+    /// ```
+    /// # use rune::{El, ScrollSpec, col, el};
+    /// # struct App { count: usize }
+    /// # let s = App { count: 20_000 };
+    /// # let _ =
+    /// col().key("scroll").size(800.0, 600.0).scroll(ScrollSpec { stick_bottom: false }).child(
+    ///     col().key("grid").w_full().gap(8.0).virtual_grid(
+    ///         s.count,
+    ///         (96.0, 96.0),
+    ///         |_: &App, i| format!("t{i}").into(),
+    ///         |_: &App, _| el().size(96.0, 96.0),
+    ///     ),
+    /// )
+    /// # ;
+    /// ```
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn virtual_grid<S: 'static>(
+        mut self,
+        count: usize,
+        cell_size: (f32, f32),
+        key: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static,
+        build: impl Fn(&S, usize) -> El + 'static,
+    ) -> Self {
+        let cell_w = if cell_size.0.is_finite() { cell_size.0.max(1.0) } else { 1.0 };
+        let cell_h = if cell_size.1.is_finite() { cell_size.1.max(1.0) } else { 1.0 };
+        let prev_cols = self.cold.virtual_grid.and_then(|g| g.cols);
+        let cold = self.cold_mut();
+        cold.virtual_axis = Some(crate::el::virtual_list::VirtualAxis::Vertical);
+        cold.virtual_grid = Some(crate::el::virtual_list::VirtualGridSpec { cell_w, cell_h, cols: prev_cols });
+        cold.virtual_rows = Some(Rc::new(RowSource::new(count, key, build)));
+        self.virtualize(cell_h)
+    }
+
+    /// Locks an [`El::virtual_grid`] container to a fixed column count (`cols.max(1)`) instead
+    /// of deriving columns from the container's available width. May be called before or after
+    /// [`El::virtual_grid`].
+    pub fn virtual_grid_cols(mut self, cols: usize) -> Self {
+        let cols = Some(cols.max(1));
+        let cold = self.cold_mut();
+        match &mut cold.virtual_grid {
+            Some(g) => g.cols = cols,
+            None => cold.virtual_grid = Some(crate::el::virtual_list::VirtualGridSpec { cell_w: 0.0, cell_h: 0.0, cols }),
+        }
+        self
     }
 
     /// Tells [`El::virtual_rows`] its keys are those of the last commit that gave the same
@@ -185,6 +291,94 @@ impl El {
         self
     }
 
+    /// Supplies each mounted virtual row's accessibility set position without attaching
+    /// [`El::position_in_set`] to the row element itself, so [`memo`](crate::memo()) rows do not
+    /// invalidate when rows are prepended or inserted above them.
+    ///
+    /// Called only for mounted rows during accessibility passes, with the row's 0-based index in
+    /// the virtual list:
+    /// - Return `None` for non-item rows (date headers, section dividers, loaders): no
+    ///   `position_in_set` / `aria-posinset` or `size_of_set` / `aria-setsize` is emitted.
+    /// - Return `Some((pos, size))` with a 1-based `pos` and optional set `size`. Passing `None`
+    ///   for `size` indicates an unknown total: web emits `aria-setsize="-1"`, AccessKit omits
+    ///   `size_of_set`, and the container does not fall back to the loaded row count.
+    ///
+    /// An explicit [`El::position_in_set`] on a row still takes precedence over this callback.
+    ///
+    /// ```
+    /// # use rune::{GrowthSpec, ScrollSpec, col, el};
+    /// # struct Row { is_divider: bool, item_pos: usize }
+    /// # let rows: Vec<Row> = Vec::new();
+    /// # let total_items: Option<usize> = Some(0);
+    /// let positions: Vec<Option<(usize, Option<usize>)>> = rows
+    ///     .iter()
+    ///     .map(|r| (!r.is_divider).then_some((r.item_pos, total_items)))
+    ///     .collect();
+    /// let _ = col().scroll(ScrollSpec { stick_bottom: false }).grow(1.0).child(
+    ///     col().key("feed").role("feed").growth(GrowthSpec::default())
+    ///         .virtual_rows(
+    ///             rows.len(),
+    ///             48.0,
+    ///             |_: &(), i| format!("r{i}").into(),
+    ///             |_: &(), _| el().role("article").h(48.0),
+    ///         )
+    ///         .virtual_row_set_pos(move |i| positions.get(i).copied().flatten()),
+    /// );
+    /// ```
+    pub fn virtual_row_set_pos(
+        mut self,
+        f: impl Fn(usize) -> Option<(usize, Option<usize>)> + 'static,
+    ) -> Self {
+        self.cold_mut().virtual_row_set_pos = Some(RowSetPos(Rc::new(f)));
+        self
+    }
+
+    /// Marks the given 0-based row indices in a virtual list ([`El::virtual_rows`] or
+    /// [`El::virtualize`]) as sticky section headers.
+    ///
+    /// Each marked row sticks to the top of its scroll viewport across every row of its section
+    /// (up to the next marked header, or the end of the list for the last section), even after
+    /// scrolling far past the header's own index so it leaves the normal mounted window. As the
+    /// next section's header rises from below, it smoothly pushes the active header out of view,
+    /// matching iOS `UITableView` and CSS `position: sticky`.
+    ///
+    /// A marked header row automatically receives `sticky_top(0.0)` if it does not already set
+    /// one; setting [`El::sticky_top`], [`El::sticky_top_showing`], [`El::stuck_shadow`],
+    /// [`El::stuck_fade`] or [`El::stuck_reveal`] on the header row element customizes its inset
+    /// and visuals. Indices may be passed in any order; duplicates and out-of-bounds indices are
+    /// ignored.
+    ///
+    /// ```
+    /// # use rune::{GrowthSpec, ScrollSpec, col, el, text};
+    /// # struct App { count: usize }
+    /// # let s = App { count: 200 };
+    /// # let _ =
+    /// col().scroll(ScrollSpec { stick_bottom: false }).grow(1.0).child(
+    ///     col().key("list").growth(GrowthSpec::default())
+    ///         .virtual_rows(
+    ///             s.count,
+    ///             24.0,
+    ///             |_: &App, i| format!("r{i}").into(),
+    ///             |_: &App, i| {
+    ///                 if i % 50 == 0 {
+    ///                     el().h(30.0).sticky_top(0.0).child(text(format!("Section {}", i / 50)))
+    ///                 } else {
+    ///                     el().h(24.0).child(text(format!("Item {i}")))
+    ///                 }
+    ///             },
+    ///         )
+    ///         .virtual_sticky_headers([0, 50, 100, 150]),
+    /// )
+    /// # ;
+    /// ```
+    pub fn virtual_sticky_headers(mut self, headers: impl IntoIterator<Item = usize>) -> Self {
+        let mut indices: Vec<usize> = headers.into_iter().collect();
+        indices.sort_unstable();
+        indices.dedup();
+        self.cold_mut().virtual_sticky_headers = (!indices.is_empty()).then(|| Rc::from(indices));
+        self
+    }
+
     /// On a virtual list ([`El::virtualize`] or [`El::virtual_rows`]), called with the index
     /// range `start..end` of rows currently visible in its scroll viewport: on its first layout,
     /// and whenever that range or the rows change. Changes from commits, rekeys, wheel scrolls
@@ -202,6 +396,131 @@ impl El {
         #[cfg(debug_assertions)]
         { self.handlers.sites.visible_rows = Some(std::panic::Location::caller()); }
         self
+    }
+}
+
+type RowSetPosFn = dyn Fn(usize) -> Option<(usize, Option<usize>)>;
+
+/// Callback from [`El::virtual_row_set_pos`](crate::El::virtual_row_set_pos), invoked only for
+/// mounted rows during accessibility passes.
+#[derive(Clone)]
+pub(crate) struct RowSetPos(pub(crate) Rc<RowSetPosFn>);
+
+impl RowSetPos {
+    #[inline]
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, index: usize) -> Option<(usize, Option<usize>)> {
+        (self.0)(index)
+    }
+}
+
+impl std::fmt::Debug for RowSetPos {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RowSetPos(..)")
+    }
+}
+
+/// Ordered-set item ordinals computed from all eager [`El::virtualize`](crate::El::virtualize)
+/// children before windowing culls offscreen rows, matching Chromium's `ComputeSetSizePosInSet`.
+#[derive(Debug, Default)]
+pub(crate) struct EagerSetItems {
+    /// 0-based ordinal among unconditional ordered-set item roles (`article`, `listitem`,
+    /// `option`, `treeitem`, `tab`, `radio`, `menuitem*`); `None` for non-items and `Row`.
+    items: Vec<Option<usize>>,
+    item_total: usize,
+    /// When any child carries `role("row")`, 0-based ordinal counting both unconditional item
+    /// roles and `Role::Row` (used inside ordered-set containers like `treegrid` or `rowgroup`).
+    with_rows: Vec<Option<usize>>,
+    with_rows_total: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EagerRowKind {
+    None,
+    Item,
+    Row,
+}
+
+fn eager_row_kind(el: &El) -> EagerRowKind {
+    if el.cold.a11y.hidden
+        || el.vis.opacity <= 0.01
+        || el.style.display() == taffy::style::Display::None
+        || el.cold.input.is_some()
+    {
+        return EagerRowKind::None;
+    }
+    let Some(spec) = crate::a11y::roles::spec(el.role_name()) else {
+        return EagerRowKind::None;
+    };
+    let crate::a11y::roles::AkRole::Fixed(role) = spec.ak else {
+        return EagerRowKind::None;
+    };
+    if role == accesskit::Role::Row {
+        EagerRowKind::Row
+    } else if crate::a11y::roles::ordered_set_item_in(role, accesskit::Role::Window) {
+        EagerRowKind::Item
+    } else {
+        EagerRowKind::None
+    }
+}
+
+impl EagerSetItems {
+    pub(crate) fn from_children(children: &[El]) -> Self {
+        let mut items = Vec::with_capacity(children.len());
+        let mut item_total = 0usize;
+        let mut has_row = false;
+        for child in children {
+            match eager_row_kind(child) {
+                EagerRowKind::Item => {
+                    items.push(Some(item_total));
+                    item_total += 1;
+                }
+                EagerRowKind::Row => {
+                    has_row = true;
+                    items.push(None);
+                }
+                EagerRowKind::None => items.push(None),
+            }
+        }
+        let mut with_rows = Vec::new();
+        let mut with_rows_total = item_total;
+        if has_row {
+            with_rows.reserve(children.len());
+            with_rows_total = 0;
+            for child in children {
+                match eager_row_kind(child) {
+                    EagerRowKind::Item | EagerRowKind::Row => {
+                        with_rows.push(Some(with_rows_total));
+                        with_rows_total += 1;
+                    }
+                    EagerRowKind::None => with_rows.push(None),
+                }
+            }
+        }
+        Self { items, item_total, with_rows, with_rows_total }
+    }
+
+    /// 0-based `(ordinal, total)` for row `index`, or `None` if it is not an ordered-set item.
+    #[inline]
+    pub(crate) fn pos_of(&self, index: usize, container_is_ordered_set: bool) -> Option<(usize, usize)> {
+        if container_is_ordered_set && !self.with_rows.is_empty() {
+            Some((*self.with_rows.get(index)?.as_ref()?, self.with_rows_total))
+        } else {
+            Some((*self.items.get(index)?.as_ref()?, self.item_total))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn total(&self, container_is_ordered_set: bool) -> usize {
+        if container_is_ordered_set && !self.with_rows.is_empty() {
+            self.with_rows_total
+        } else {
+            self.item_total
+        }
     }
 }
 
@@ -245,6 +564,41 @@ impl RowSource {
     }
 }
 
+/// Queues a reveal when a `virtual_rows` list with `reveal_selected` names a new selected row
+/// ([`El::virtual_selected_row`]) on a pass that reveals. Without a name, debug builds warn.
+pub(crate) fn note_selected_row(v: &mut crate::el::virtual_list::VirtualList, el: &El, path: &str, reveals: bool) {
+    let Some(selected) = &el.cold.focus.selected_row else {
+        #[cfg(debug_assertions)]
+        crate::tooling::perf_warn::reveal_selected_on_virtual_rows(path, el.cold.virtual_source);
+        let _ = path;
+        return;
+    };
+    if reveals && selected.as_deref() != v.selected_row.as_deref() {
+        v.selected_row = selected.as_deref().map(str::to_owned);
+        v.reveal_selected = v.selected_row.clone();
+    }
+}
+
+/// Prepares a virtual row marked by [`El::virtual_sticky_headers`]: ensures it carries
+/// `StickyEdge::Top` (preserving any explicit `.sticky_top(inset)` / `stuck_shadow` / `stuck_fade`
+/// / `stuck_reveal` on the row), and when `pinned_out_of_window` is `Some((top, pad_left, pad_right))`,
+/// places it out of flow at its exact logical `top` inside the virtual list so `v.range` layout,
+/// `v.before` padding and flex gaps remain unchanged.
+pub(crate) fn prepare_sticky_row(row: &mut El, pinned_out_of_window: Option<(f32, f32, f32)>) {
+    let sticky = row.cold_mut().sticky.get_or_insert_with(Default::default);
+    if sticky.edge.is_none() {
+        sticky.edge = Some(crate::el::StickyEdge::Top);
+    }
+    if let Some((top, pad_left, pad_right)) = pinned_out_of_window {
+        row.set_pin(Some(pad_left), Some(top), Some(pad_right), None);
+        if (pad_left > 0.0 || pad_right > 0.0)
+            && row.style.size().width == taffy::style::Dimension::percent(1.0)
+        {
+            row.style.set_width(taffy::style::Dimension::auto());
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "virtual_rows_tests.rs"]
 mod tests;
@@ -256,3 +610,7 @@ mod append_tests;
 #[cfg(test)]
 #[path = "virtual_rows_overscan_tests.rs"]
 mod overscan_tests;
+
+#[cfg(test)]
+#[path = "virtual_rows_reveal_tests.rs"]
+mod reveal_tests;

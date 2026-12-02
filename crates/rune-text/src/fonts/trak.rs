@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use parley::fontique::Blob;
-use swash::FontRef;
+use skrifa::raw::TableProvider;
+use skrifa::{FontRef, Tag};
 
 /// A font's horizontal track-0 tracking, in font units, at each point size its table lists.
 pub(crate) struct Trak {
@@ -17,9 +18,11 @@ pub(crate) struct Trak {
 
 impl Trak {
     /// The table of a font HarfRust tracks: one with both `trak` and `STAT`.
-    pub(crate) fn of(font: FontRef<'_>) -> Option<Trak> {
-        font.table(swash::tag_from_bytes(b"STAT"))?;
-        Trak::parse(font.table(swash::tag_from_bytes(b"trak"))?, font.metrics(&[]).units_per_em)
+    pub(crate) fn of(font: &FontRef<'_>) -> Option<Trak> {
+        font.table_data(Tag::new(b"STAT"))?;
+        let trak = font.table_data(Tag::new(b"trak"))?;
+        let upem = font.head().ok()?.units_per_em();
+        Trak::parse(trak.as_bytes(), upem)
     }
 
     /// Track 0 of a `trak` table, or the interpolation between the tracks around it, read the way
@@ -48,7 +51,7 @@ impl Trak {
         let values = |i: usize| -> Vec<f32> {
             let at = u16::from_be_bytes([entry(i)[6], entry(i)[7]]) as usize;
             match bytes(at, sizes * 2) {
-                Some(b) => b.chunks_exact(2).map(|v| i16::from_be_bytes([v[0], v[1]]) as f32).collect(),
+                Some(b) => b.as_chunks::<2>().0.iter().map(|&v| i16::from_be_bytes(v) as f32).collect(),
                 None => vec![0.0; sizes],
             }
         };
@@ -64,7 +67,9 @@ impl Trak {
         let (t0, t1) = (track(i), track(j));
         let t = if i == j || (t1 - t0).abs() < f32::EPSILON { 0.0 } else { -t0 / (t1 - t0) };
         let sizes = size_values
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .zip(&a)
             .enumerate()
             .map(|(s, (size, &a))| (fixed(size), b.get(s).map_or(a, |&b| a + t * (b - a))))
@@ -105,7 +110,7 @@ pub(crate) type Traks = HashMap<(u64, u32), Option<Rc<Trak>>>;
 pub(crate) fn font_trak(traks: &mut Traks, data: &Blob<u8>, index: u32) -> Option<Rc<Trak>> {
     traks
         .entry((data.id(), index))
-        .or_insert_with(|| FontRef::from_index(data.as_ref(), index as usize).and_then(Trak::of).map(Rc::new))
+        .or_insert_with(|| FontRef::from_index(data.as_ref(), index).ok().and_then(|f| Trak::of(&f)).map(Rc::new))
         .clone()
 }
 

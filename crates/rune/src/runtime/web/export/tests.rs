@@ -1,4 +1,5 @@
 use super::*;
+use super::super::test_fixtures::{inline_bad, inline_good, link_rows};
 
 fn site(_: &(), cx: &mut Cx<()>) -> El {
     let wide = cx.layout_size("root").is_some_and(|s| s[0] >= 700.0);
@@ -95,6 +96,32 @@ fn radial_gradients_scale_with_the_box_and_soft_clips_become_masks() {
 }
 
 #[test]
+fn conic_gradient_css_export() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let red = crate::Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let blue = crate::Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
+        crate::col().key("root").w_full().role("main")
+            .child(crate::col().key("zero").w(100.0).h(100.0)
+                .conic_gradient([0.5, 0.5], 0.0, [(0.0, red), (1.0, blue)]))
+            .child(crate::col().key("rot").w(100.0).h(100.0)
+                .conic_gradient([0.25, 0.75], std::f32::consts::FRAC_PI_2, [(0.0, red), (0.5, blue), (1.0, red)]))
+    }
+    let mut rt = Runtime::new((), view, (400.0, 600.0), Env::default());
+    rt.page_mode();
+    let nodes = taken(&mut rt, 400.0);
+    let bgs: Vec<&str> = nodes
+        .iter()
+        .flat_map(|n| n.decls.iter())
+        .filter(|(k, _)| *k == "background")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(bgs, vec![
+        "conic-gradient(from 0rad at 50% 50%,#ff0000 0%,#0000ff 100%)",
+        "conic-gradient(from 1.57rad at 25% 75%,#ff0000 0%,#0000ff 50%,#ff0000 100%)",
+    ]);
+}
+
+#[test]
 fn text_that_wraps_anywhere_breaks_inside_a_long_word() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
         crate::row().key("root").w_full().role("main")
@@ -123,51 +150,13 @@ fn an_image_source_set_gets_sizes_from_every_width() {
 #[test]
 fn html_export_blocks_unsafe_hrefs_and_sanitizes_named_fonts() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
-        let bad_urls = [
-            ("bad-js", "javascript:alert(1)"),
-            ("bad-js-case", "JaVaScRiPt:alert(1)"),
-            ("bad-js-ws", "  \tjavascript:alert(1)"),
-            ("bad-js-ctrl", "\x01javascript:alert(1)"),
-            ("bad-data", "data:text/html,<script>alert(1)</script>"),
-            ("bad-data-b64", "DaTa:text/plain;base64,SGk="),
-            ("bad-vbs", "VbScript:msgbox(1)"),
-            ("bad-proto", "//evil.example/x"),
-            ("bad-ctrl-rel", "\x00/docs"),
-        ];
-        let good_urls = [
-            ("good-http", "http://example.com/a"),
-            ("good-https", "  HTTPS://example.com/b  "),
-            ("good-mail", "MAILTO:a@example.com"),
-            ("good-abs", "/docs"),
-            ("good-frag", "#install"),
-            ("good-rel", "notes/42"),
-        ];
-        let mut root = crate::col().key("root").w_full().role("main");
-        for (k, u) in bad_urls {
-            root = root.child(crate::row().key(k).href(u).child(crate::text(k).font(crate::tok::type_::BODY)));
-        }
-        for (k, u) in good_urls {
-            root = root.child(crate::row().key(k).href(u).child(crate::text(k).font(crate::tok::type_::BODY)));
-        }
-        let inline_bad = crate::rich("a b c d e f", vec![]).key("inline-bad").font(crate::tok::type_::BODY)
-            .link(crate::Link::new(0..1, "javascript:alert(1)"))
-            .link(crate::Link::new(2..3, "data:text/html,hi"))
-            .link(crate::Link::new(4..5, "VbScript:1"))
-            .link(crate::Link::new(6..7, " \tJaVaScRiPt:1"))
-            .link(crate::Link::new(8..9, "\x01javascript:1"))
-            .link(crate::Link::new(10..11, "//evil.example/x"));
-        let inline_good = crate::rich("one two three four five", vec![]).key("inline-good").font(crate::tok::type_::BODY)
-            .link(crate::Link::new(0..3, "http://example.com/1"))
-            .link(crate::Link::new(4..7, "HTTPS://example.com/2"))
-            .link(crate::Link::new(8..13, "mailto:a@example.com"))
-            .link(crate::Link::new(14..18, "/guide"))
-            .link(crate::Link::new(19..23, "#top"));
         let mut bad_font = crate::tok::type_::BODY;
         bad_font.family = crate::tok::Family::Named("Bad\";\\}\nbody{color:red}</style>");
         let mut good_font = crate::tok::type_::BODY;
         good_font.family = crate::tok::Family::Named("Inter");
-        root.child(inline_bad)
-            .child(inline_good)
+        link_rows(crate::col().key("root").w_full().role("main"))
+            .child(inline_bad())
+            .child(inline_good())
             .child(crate::text("bad font").key("bad-font").font(bad_font))
             .child(crate::text("good font").key("good-font").font(good_font))
     }
@@ -546,4 +535,89 @@ fn styled_links_inside_paragraphs_and_headings_stay_inline_while_link_containers
         body.contains("<span class=\"t ") && body.contains("With <span style=\"font-weight:700\">bold</span> copy"),
         "rich text inside standalone link container keeps its own .t scope: {body}",
     );
+}
+
+#[test]
+fn exported_text_skips_uncopied_bytes_and_says_image_labels_once() {
+    let s = "run \u{202f}\u{2066}ls\u{2069}\u{202f} now";
+    let (open, close, pad) = ("run ".len(), s.len() - " now".len(), "\u{202f}\u{2066}".len());
+    let code = crate::text(s).uncopied(open..open + pad).uncopied(close - pad..close)
+        .spans(vec![crate::Span::new(open + pad, close - pad).mono()]);
+    let html = super::css::text_html(code.text.as_deref().unwrap());
+    assert!(!html.contains('\u{2066}') && !html.contains('\u{202f}'), "{html}");
+    assert!(html.starts_with("run ") && html.ends_with(" now") && html.contains(">ls</span>"), "{html}");
+    let image = crate::InlineImage::new(crate::Pixels::new(), 14.0, 9.0, 0.5).label("e to the x");
+    // A bold span starting inside the image doesn't say its label twice.
+    let formula = crate::text("so $e^x$ grows").inline_image(3..8, image).spans(vec![crate::Span::new(5, 14).bold()]);
+    let html = super::css::text_html(formula.text.as_deref().unwrap());
+    assert_eq!(html.matches("e to the x").count(), 1, "{html}");
+    assert!(!html.contains("$e^x$"), "{html}");
+    // Plain text with a link exports as it did.
+    let plain = crate::rich("Read the docs.", vec![]).link(crate::Link::new(9..13, "https://example.com/docs"));
+    assert_eq!(super::css::text_html(plain.text.as_deref().unwrap()), "Read the <a href=\"https://example.com/docs\">docs</a>.");
+}
+
+#[test]
+fn exported_cased_text_keeps_authored_html_and_emits_css_text_transform() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let code = "see \u{202f}straße\u{202f} docs";
+        let open = "see ".len();
+        let pad = "\u{202f}".len();
+        let word_end = open + pad + "straße".len();
+        crate::col().key("root").w_full().role("main")
+            .child(
+                crate::rich(code, vec![crate::Span::new(open + pad, word_end).bold()])
+                    .key("upper")
+                    .font(crate::tok::type_::BODY)
+                    .text_case(crate::TextCase::Uppercase)
+                    .uncopied(open..open + pad)
+                    .uncopied(word_end..word_end + pad)
+                    .link(crate::Link::new(word_end + pad + 1..code.len(), "https://example.com/docs")),
+            )
+            .child(
+                crate::text("ΟΔΟΣ Ω")
+                    .key("lower")
+                    .font(crate::tok::type_::BODY)
+                    .text_case(crate::TextCase::Lowercase),
+            )
+            .child(crate::text("Plain").key("plain").font(crate::tok::type_::BODY))
+    }
+
+    let mut rt = Runtime::new((), view, (420.0, 240.0), Env::default());
+    rt.page_mode();
+    let nodes = taken(&mut rt, 420.0);
+
+    let upper = nodes.iter().find(|n| n.path.ends_with("upper")).expect("upper node");
+    assert_eq!(
+        upper.inner,
+        "see <span style=\"font-weight:600\">straße</span> <a href=\"https://example.com/docs\">docs</a>"
+    );
+    assert!(upper.decls.contains(&("text-transform", "uppercase".into())), "{:?}", upper.decls);
+
+    let lower = nodes.iter().find(|n| n.path.ends_with("lower")).expect("lower node");
+    assert_eq!(lower.inner, "ΟΔΟΣ Ω");
+    assert!(lower.decls.contains(&("text-transform", "lowercase".into())), "{:?}", lower.decls);
+
+    let plain = nodes.iter().find(|n| n.path.ends_with("plain")).expect("plain node");
+    assert_eq!(plain.inner, "Plain");
+    assert!(!plain.decls.iter().any(|d| d.0 == "text-transform"), "{:?}", plain.decls);
+}
+
+#[test]
+fn html_export_writes_grid_columns_and_places() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        crate::col().key("root").w_full().role("main").child(
+            crate::el().key("grid").w(300.0).grid_columns(&[crate::GridTrack::new(80.0, 1.0), crate::GridTrack::fixed(50.0), crate::GridTrack::new(0.0, 2.0)])
+                .child(crate::el().key("wide").h(10.0).grid_place(0, 2, 1, 3))
+                .child(crate::el().key("cols").equal_columns(3)),
+        )
+    }
+    let mut rt = Runtime::new((), view, (400.0, 200.0), Env::default());
+    rt.page_mode();
+    let nodes = taken(&mut rt, 400.0);
+    let decls = |key: &str| nodes.iter().find(|n| n.path.ends_with(key)).expect(key).decls.clone();
+    assert!(decls("grid").contains(&("grid-template-columns", "minmax(80px,1fr) 50px minmax(0,2fr)".into())), "{:?}", decls("grid"));
+    assert!(decls("wide").contains(&("grid-column", "1 / span 2".into())), "{:?}", decls("wide"));
+    assert!(decls("wide").contains(&("grid-row", "2 / span 3".into())), "{:?}", decls("wide"));
+    assert!(decls("cols").contains(&("grid-template-columns", "1fr 1fr 1fr".into())), "{:?}", decls("cols"));
 }

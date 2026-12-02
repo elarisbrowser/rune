@@ -44,6 +44,20 @@ fn markdown(_: &App, _: &mut Cx<App>) -> El {
     )
 }
 
+fn in_progress(_: &App, _: &mut Cx<App>) -> El {
+    col().w(600.0).child(Markdown::new("- [~] building\n- [x] tests pass").on_task(|s: &mut App, _, _, checked| s.on = checked).build(&kit()).key("doc"))
+}
+
+#[test]
+fn an_in_progress_task_reads_as_a_mixed_checkbox() {
+    let rt = mount(App::default(), in_progress);
+    let tree = rt.accessibility_json();
+    let tasks = with_role(&tree, "check-box");
+    assert_eq!(tasks.iter().map(|t| (said(t).1, has(t, "mixed"), has(t, "checked"))).collect::<Vec<_>>(), [("building", true, false), ("tests pass", false, true)]);
+    assert_eq!(tasks[0]["description"].as_str(), Some("In progress"));
+    assert!(can(tasks[0], "click"));
+}
+
 #[test]
 fn markdown_reads_as_a_document() {
     let mut rt = mount(App::default(), markdown);
@@ -58,7 +72,9 @@ fn markdown_reads_as_a_document() {
     assert_eq!(lists.len(), 3, "bullets, numbers and tasks are lists");
     assert_eq!(with_role(lists[0], "check-box").len(), 2, "a task list holds its checkboxes");
     let items = with_role(lists[1], "list-item");
-    assert_eq!((said(items[0]), items[0]["position"].as_u64()), (("list-item", "Faster start"), Some(1)));
+    // Read through its text, not named from it too (it takes no focus).
+    assert_eq!((said(items[0]), items[0]["position"].as_u64()), (("list-item", ""), Some(1)));
+    assert_eq!(named(items[0], "Faster start").len(), 1, "{}", items[0]);
     assert_eq!(lists[1]["setSize"], 2);
     assert!(named(&tree, "•").is_empty(), "unordered bullet markers are decoration");
     let ordered = with_role(lists[2], "list-item");
@@ -121,7 +137,8 @@ Between
     // 1. Ordered list starting at 1: numeric listStyle + list-marker "1.", "2.".
     let ord1_items = with_role(lists[0], "list-item");
     assert_eq!(ord1_items.len(), 2);
-    assert_eq!((ord1_items[0]["listStyle"].as_str(), ord1_items[0]["name"].as_str()), (Some("numeric"), Some("First")));
+    assert_eq!((ord1_items[0]["listStyle"].as_str(), ord1_items[0]["name"].as_str()), (Some("numeric"), None));
+    assert_eq!(named(ord1_items[0], "First").len(), 1, "{}", ord1_items[0]);
     assert_eq!(with_role(ord1_items[0], "list-marker")[0]["name"], "1.");
     assert_eq!(with_role(ord1_items[1], "list-marker")[0]["name"], "2.");
 

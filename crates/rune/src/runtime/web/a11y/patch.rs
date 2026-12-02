@@ -19,11 +19,11 @@ pub(super) fn clean_zero(v: f32) -> f32 {
 /// HTML tag `bridge.js` creates for `item`.
 pub(crate) fn item_tag(item: &A11yItem) -> String {
     match item.kind {
-        "group" => item.tag.unwrap_or("div").to_owned(),
+        "group" | "textbox" => item.tag.unwrap_or("div").to_owned(),
         "heading" => format!("h{}", item.level.unwrap_or(2)),
         "button" => "button".to_owned(),
         "link" => "a".to_owned(),
-        "image" | "progressbar" | "scroll_x" | "textbox" => "div".to_owned(),
+        "image" | "progressbar" | "scroll_x" => "div".to_owned(),
         _ => "p".to_owned(),
     }
 }
@@ -59,7 +59,7 @@ pub(crate) struct SentItem {
     pub pressed: Option<&'static str>,
     pub selected: Option<bool>,
     pub checked: Option<&'static str>,
-    pub set: Option<(usize, usize)>,
+    pub set: Option<(usize, Option<usize>)>,
     pub live: Option<&'static str>,
     pub range: Option<[f64; 3]>,
     pub value_text: String,
@@ -70,6 +70,8 @@ pub(crate) struct SentItem {
     pub aria: MirrorAria,
     pub dir: Option<&'static str>,
     pub custom_action: Option<String>,
+    pub test_id: Option<String>,
+    pub secure: bool,
 }
 
 impl SentItem {
@@ -109,6 +111,8 @@ impl SentItem {
             aria: item.aria.clone(),
             dir: item.dir,
             custom_action: item.custom_action.clone(),
+            test_id: item.test_id.clone(),
+            secure: item.secure,
         }
     }
 
@@ -144,6 +148,8 @@ impl SentItem {
             &self.aria,
             self.dir,
             self.custom_action.as_deref(),
+            self.test_id.as_deref(),
+            self.secure,
         ))
     }
 }
@@ -170,7 +176,7 @@ pub(super) fn item_json_fields(
     pressed: Option<&'static str>,
     selected: Option<bool>,
     checked: Option<&'static str>,
-    set: Option<(usize, usize)>,
+    set: Option<(usize, Option<usize>)>,
     live: Option<&'static str>,
     range: Option<[f64; 3]>,
     value_text: &str,
@@ -180,6 +186,8 @@ pub(super) fn item_json_fields(
     aria: &MirrorAria,
     dir: Option<&'static str>,
     custom_action: Option<&str>,
+    test_id: Option<&str>,
+    secure: bool,
 ) -> serde_json::Map<String, Value> {
     let mut obj = serde_json::Map::new();
     obj.insert("k".into(), json!(kind));
@@ -194,7 +202,12 @@ pub(super) fn item_json_fields(
     if let Some(pr) = pressed { obj.insert("pr".into(), json!(pr)); }
     if let Some(s) = selected { obj.insert("se".into(), json!(s)); }
     if let Some(c) = checked { obj.insert("c".into(), json!(c)); }
-    if let Some((pos, size)) = set { obj.insert("n".into(), json!([pos, size])); }
+    if let Some((pos, size)) = set {
+        obj.insert("n".into(), match size {
+            Some(n) => json!([pos, n]),
+            None => json!([pos, -1]),
+        });
+    }
     if let Some(lv) = live { obj.insert("lv".into(), json!(lv)); }
     if let Some([min, max, val]) = range { obj.insert("rg".into(), json!([min, max, val])); }
     if !value_text.is_empty() { obj.insert("vt".into(), json!(value_text)); }
@@ -206,7 +219,11 @@ pub(super) fn item_json_fields(
     if let Some(id) = id { obj.insert("i".into(), json!(id)); }
     if let Some(h) = href { obj.insert("h".into(), json!(h)); }
     if let Some(f) = font {
-        obj.insert("f".into(), json!([f.family, f.weight, f.line_height, f.tracking, f.italic, f.align]));
+        let arr = match f.text_transform {
+            Some(tt) => json!([f.family, f.weight, f.line_height, f.tracking, f.italic, f.align, tt]),
+            None => json!([f.family, f.weight, f.line_height, f.tracking, f.italic, f.align]),
+        };
+        obj.insert("f".into(), arr);
     }
     if selectable { obj.insert("e".into(), json!(true)); }
     if let Some([sx, sy]) = scroll {
@@ -236,6 +253,12 @@ pub(super) fn item_json_fields(
     if let Some(ca) = custom_action {
         obj.insert("ca".into(), json!(ca));
     }
+    if let Some(ti) = test_id {
+        obj.insert("ti".into(), json!(ti));
+    }
+    if secure {
+        obj.insert("sec".into(), json!(true));
+    }
     if !runs.is_empty() {
         let out: Vec<Value> = runs.iter().map(|r| {
             let mut ro = serde_json::Map::new();
@@ -244,6 +267,7 @@ pub(super) fn item_json_fields(
             if let Some(p) = &r.path { ro.insert("p".into(), json!(p)); }
             if let Some(i) = r.link { ro.insert("i".into(), json!(i)); }
             if let Some(d) = &r.description { ro.insert("d".into(), json!(d)); }
+            if let Some(rect) = r.rect { ro.insert("r".into(), json!(rect)); }
             Value::Object(ro)
         }).collect();
         obj.insert("u".into(), Value::Array(out));

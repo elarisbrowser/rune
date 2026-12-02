@@ -4356,6 +4356,27 @@ test('syncA11y and focusA11y expose role="feed" and aria-posinset/aria-setsize o
         assert.equal(proxy.getAttribute('aria-label'), 'Row 11');
         assert.equal(proxy.getAttribute('aria-posinset'), '12');
         assert.equal(proxy.getAttribute('aria-setsize'), '400');
+
+        // Unknown set size (-1 or null) maps to aria-setsize="-1" on mirror nodes and focus proxy.
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', p: '#0/rows', r: [0, 0, 400, 240], g: 'div', o: 'feed', t: 'Activity', i: 'rows' },
+            { k: 'group', p: '#0/rows/row-11', r: [0, 40, 400, 40], g: 'article', a: 0, t: 'Row 11', i: 'row-11', n: [12, -1] },
+        ]));
+        assert.equal(article.getAttribute('aria-posinset'), '12');
+        assert.equal(article.getAttribute('aria-setsize'), '-1');
+
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', p: '#0/rows', r: [0, 0, 400, 240], g: 'div', o: 'feed', t: 'Activity', i: 'rows' },
+            { k: 'group', p: '#0/rows/row-11', r: [0, 40, 400, 40], g: 'article', a: 0, t: 'Row 11', i: 'row-11', n: [12, null] },
+        ]));
+        assert.equal(article.getAttribute('aria-posinset'), '12');
+        assert.equal(article.getAttribute('aria-setsize'), '-1');
+
+        bridge.focusA11y(h, JSON.stringify({ o: 'article', t: 'Row 11', n: [12, -1] }));
+        const unknownProxy = h.focusProxies[h.focusTurn];
+        assert.equal(unknownProxy.getAttribute('role'), 'article');
+        assert.equal(unknownProxy.getAttribute('aria-posinset'), '12');
+        assert.equal(unknownProxy.getAttribute('aria-setsize'), '-1');
     } finally {
         bridge.destroy(h);
     }
@@ -4926,6 +4947,7 @@ test('openFilePicker handles open, multi-select, cancel, read, and save-download
         assert.equal(clickedInput.type, 'file');
         assert.equal(clickedInput.multiple, true);
         assert.equal(clickedInput.accept, '.csv,.tsv');
+        assert.equal(clickedInput.getAttribute('aria-label'), 'Choose files');
         assert.equal(clickedInput.parentElement, body);
 
         // Deliver two picked files and claim + read them.
@@ -5025,6 +5047,90 @@ test('openFilePicker handles open, multi-select, cancel, read, and save-download
             URL.createObjectURL = origCreateObj;
             URL.revokeObjectURL = origRevokeObj;
             h.send = origSend;
+        }
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('openFilePicker forwards MIME patterns to accept and FSA types and gives <input type="file"> an aria-label', async () => {
+    const { doc, body, events, h } = setup();
+    try {
+        let clickedInput = null;
+        const origCreate = doc.createElement;
+        doc.createElement = tag => {
+            const node = origCreate.call(doc, tag);
+            node.click = () => { clickedInput = node; };
+            return node;
+        };
+
+        // 1. MIME-only filter: FileDialogOptions::new().filter("Images", &["image/*"]) -> accept="image/*", aria-label from title.
+        const imageMime = JSON.stringify([{ name: 'Images', extensions: ['image/*'] }]);
+        bridge.openFilePicker(h, 21, 'open', false, imageMime, '', 'Pick an image');
+        assert.ok(clickedInput);
+        assert.equal(clickedInput.accept, 'image/*');
+        assert.equal(clickedInput.getAttribute('aria-label'), 'Pick an image');
+        assert.equal(clickedInput.parentElement, body);
+        clickedInput.dispatchEvent({ type: 'cancel' });
+
+        // 2. Mixed MIME patterns + extensions, case normalization, deduplication, and invalid slash rejection.
+        clickedInput = null;
+        const mixed = JSON.stringify([
+            { name: 'Images', extensions: ['IMAGE/*', 'image/*', 'png', '.jpg', '*.webp', 'image/svg+xml'] },
+            { name: 'Docs', extensions: ['application/pdf', 'image/', '/png', 'a/b/c', 'text/plain; charset=utf-8', '*', '*/*'] },
+        ]);
+        bridge.openFilePicker(h, 22, 'open', false, mixed, '', '   ');
+        assert.equal(clickedInput.accept, 'image/*,.png,.jpg,.webp,image/svg+xml,application/pdf');
+        assert.equal(clickedInput.getAttribute('aria-label'), 'Choose file', 'whitespace title falls back to singular default');
+        clickedInput.dispatchEvent({ type: 'cancel' });
+
+        // 3. Multi-select empty title falls back to plural default; wildcard/invalid-only filters omit accept.
+        clickedInput = null;
+        const invalidOnly = JSON.stringify([{ name: 'Bad', extensions: ['*', '*.*', '*/*', 'image/', '/png'] }]);
+        bridge.openFilePicker(h, 23, 'open', true, invalidOnly, '', '');
+        assert.equal(clickedInput.accept, undefined);
+        assert.equal(clickedInput.getAttribute('aria-label'), 'Choose files');
+        clickedInput.dispatchEvent({ type: 'cancel' });
+
+        // 4. Save picker (FSA) maps MIME patterns into types[].accept keys without prefixing dots.
+        const seenOpts = [];
+        globalThis.showSaveFilePicker = async (opts) => {
+            seenOpts.push(opts);
+            const e = new Error('aborted');
+            e.name = 'AbortError';
+            throw e;
+        };
+        try {
+            // MIME-only filter
+            bridge.openFilePicker(h, 24, 'save', false, imageMime, 'photo.png', 'Save image');
+            await new Promise(r => setTimeout(r, 0));
+            assert.deepEqual(seenOpts.at(-1).types, [
+                { description: 'Images', accept: { 'image/*': [] } },
+            ]);
+
+            // Mixed MIME + extensions filter
+            const mixedSave = JSON.stringify([
+                { name: 'Images', extensions: ['image/*', 'png', '.jpg'] },
+                { name: 'Photos', extensions: ['IMAGE/PNG', 'image/jpeg', 'png'] },
+                { name: 'JSON', extensions: ['json'] },
+                { name: '', extensions: ['application/pdf'] },
+            ]);
+            bridge.openFilePicker(h, 25, 'save', false, mixedSave, 'export.png', '');
+            await new Promise(r => setTimeout(r, 0));
+            assert.deepEqual(seenOpts.at(-1).types, [
+                { description: 'Images', accept: { 'image/*': ['.png', '.jpg'] } },
+                { description: 'Photos', accept: { 'image/png': ['.png'], 'image/jpeg': [] } },
+                { description: 'JSON', accept: { 'application/octet-stream': ['.json'] } },
+                { description: 'application/pdf', accept: { 'application/pdf': [] } },
+            ]);
+
+            // Wildcard/invalid-only filter omits opts.types
+            bridge.openFilePicker(h, 26, 'save', false, invalidOnly, 'any.bin', '');
+            await new Promise(r => setTimeout(r, 0));
+            assert.equal('types' in seenOpts.at(-1), false);
+            assert.equal(events.at(-1).cancel, true);
+        } finally {
+            delete globalThis.showSaveFilePicker;
         }
     } finally {
         bridge.destroy(h);
@@ -5221,3 +5327,1244 @@ test('presented hands off scroll anchor with numeric-leading id from static expo
     }
 });
 
+test('syncA11y applies, patches, and clears CSS text-transform from item.f without affecting plain 6-element fonts', () => {
+    const { h } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'text', p: '#0/plain', r: [0, 0, 120, 20], s: 14, t: 'Hello', f: ['sans', 400, 18, 0, false, 'start'] },
+            { k: 'text', p: '#0/upper', r: [0, 24, 120, 20], s: 14, t: 'Straße', f: ['sans', 500, 18, 0, false, 'start', 'uppercase'] },
+            { k: 'heading', p: '#0/lower', r: [0, 48, 120, 24], s: 18, l: 2, t: 'TITLE', f: ['sans', 600, 22, 0, false, 'start', 'lowercase'] },
+            { k: 'text', p: '#0/bad', r: [0, 76, 120, 20], s: 14, t: 'Safe', f: ['sans', 400, 18, 0, false, 'start', 'uppercase;color:red'] },
+        ]));
+        const plain = h.a11yNodes.get('p:#0/plain');
+        const upper = h.a11yNodes.get('p:#0/upper');
+        const lower = h.a11yNodes.get('h2:#0/lower');
+        const bad = h.a11yNodes.get('p:#0/bad');
+        assert.ok(!plain.style.cssText.includes('text-transform:'), `plain text must not emit text-transform: ${plain.style.cssText}`);
+        assert.match(upper.style.cssText, /text-transform:uppercase;/);
+        assert.equal(upper.textContent, 'Straße');
+        assert.match(lower.style.cssText, /text-transform:lowercase;/);
+        assert.ok(!bad.style.cssText.includes('text-transform:'), `invalid text-transform must be ignored: ${bad.style.cssText}`);
+        assert.ok(!bad.style.cssText.includes('color:red'));
+
+        // Patch uppercase -> lowercase -> cleared (6-element font array).
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                { k: 'text', p: '#0/upper', r: [0, 24, 120, 20], s: 14, t: 'Straße', f: ['sans', 500, 18, 0, false, 'start', 'lowercase'] },
+                { k: 'heading', p: '#0/lower', r: [0, 48, 120, 24], s: 18, l: 2, t: 'TITLE', f: ['sans', 600, 22, 0, false, 'start'] },
+            ],
+        }));
+        assert.match(upper.style.cssText, /text-transform:lowercase;/);
+        assert.ok(!lower.style.cssText.includes('text-transform:'), `clearing text-transform must remove it: ${lower.style.cssText}`);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('syncA11y and focusA11y mirror scrollbar range, orientation, controls, and aria-label without textContent', () => {
+    const { h } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'button', p: '#0/bar', r: [288, 0, 12, 160], o: 'scrollbar', t: 'Document position', rg: [0, 100, 25], vt: 'Line 25 of 100', or: 'vertical', ct: 'content' },
+        ]));
+        const bar = h.a11yNodes.get('button:#0/bar');
+        assert.equal(bar.getAttribute('role'), 'scrollbar');
+        assert.equal(bar.getAttribute('aria-label'), 'Document position');
+        assert.equal(bar.getAttribute('aria-valuemin'), '0');
+        assert.equal(bar.getAttribute('aria-valuemax'), '100');
+        assert.equal(bar.getAttribute('aria-valuenow'), '25');
+        assert.equal(bar.getAttribute('aria-valuetext'), 'Line 25 of 100');
+        assert.equal(bar.getAttribute('aria-orientation'), 'vertical');
+        assert.equal(bar.getAttribute('aria-controls'), 'content');
+        assert.equal(bar.textContent, '');
+
+        bridge.focusA11y(h, JSON.stringify({
+            o: 'scrollbar',
+            t: 'Code position',
+            rg: [0, 100, 25],
+            v: 'Line 25 of 100',
+            or: 'vertical',
+            ct: 'content',
+        }));
+        const proxy = h.focusProxies[h.focusTurn];
+        assert.equal(proxy.getAttribute('role'), 'scrollbar');
+        assert.equal(proxy.getAttribute('aria-label'), 'Code position');
+        assert.equal(proxy.getAttribute('aria-valuemin'), '0');
+        assert.equal(proxy.getAttribute('aria-valuemax'), '100');
+        assert.equal(proxy.getAttribute('aria-valuenow'), '25');
+        assert.equal(proxy.getAttribute('aria-valuetext'), 'Line 25 of 100');
+        assert.equal(proxy.getAttribute('aria-orientation'), 'vertical');
+        assert.equal(proxy.getAttribute('aria-controls'), 'content');
+        assert.equal(proxy.textContent, '');
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('syncA11y and focusA11y write data-testid on mirror nodes and focused text inputs without duplicating on canvas focus proxies', () => {
+    const { h } = setup();
+    try {
+        // Snapshot: plain unmirrored container div (no role) + repeated child rows + unfocused textbox.
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', g: 'div', p: '#0/pane', r: [0, 0, 320, 200], ti: 'pane-wrap' },
+            { k: 'group', g: 'div', p: '#0/pane/r0', r: [0, 0, 320, 32], a: 0, ti: 'row' },
+            { k: 'button', p: '#0/pane/r0/btn', r: [8, 4, 80, 24], a: 1, t: 'Open', ti: 'open-btn' },
+            { k: 'group', g: 'div', p: '#0/pane/r1', r: [0, 32, 320, 32], a: 0, ti: 'row' },
+            { k: 'textbox', o: 'textbox', p: '#0/email', r: [0, 80, 200, 28], t: 'Email', ti: 'email-input' },
+        ]));
+        const pane = h.a11yNodes.get('div:#0/pane');
+        assert.equal(pane.getAttribute('data-testid'), 'pane-wrap');
+        assert.equal(pane.getAttribute('role'), null);
+        const r0 = h.a11yNodes.get('div:#0/pane/r0');
+        const r1 = h.a11yNodes.get('div:#0/pane/r1');
+        assert.equal(r0.getAttribute('data-testid'), 'row');
+        assert.equal(r1.getAttribute('data-testid'), 'row');
+        assert.equal(r0.parentElement, pane);
+        assert.equal(h.a11yNodes.get('button:#0/pane/r0/btn').getAttribute('data-testid'), 'open-btn');
+        assert.equal(h.a11yNodes.get('div:#0/email').getAttribute('data-testid'), 'email-input');
+
+        // Incremental patch updates and clears data-testid cleanly.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                { k: 'group', g: 'div', p: '#0/pane', r: [0, 0, 320, 200], ti: 'pane-updated' },
+                { k: 'button', p: '#0/pane/r0/btn', r: [8, 4, 80, 24], t: 'Open' },
+            ],
+        }));
+        assert.equal(pane.getAttribute('data-testid'), 'pane-updated');
+        assert.equal(h.a11yNodes.get('button:#0/pane/r0/btn').getAttribute('data-testid'), null);
+
+        // Focused single-line <input> carries data-testid while textarea/password do not.
+        bridge.sync(h, '#0/email', 'a@b.c', 0, 5, 5, false, true, 'email', '', '', false, '', '', 'email-input');
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Email', ti: 'email-input' }));
+        assert.equal(h.input.getAttribute('data-testid'), 'email-input');
+        assert.equal(h.textarea.getAttribute('data-testid'), null);
+        assert.equal(h.password.getAttribute('data-testid'), null);
+        for (const p of h.focusProxies) assert.equal(p.getAttribute('data-testid'), null);
+
+        // Focused <textarea> moves data-testid to textarea and clears <input>.
+        bridge.sync(h, '#0/notes', 'hi', 0, 2, 2, false, false, 'text', '', '', false, '', '', 'notes-area');
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Notes', ml: true, ti: 'notes-area' }));
+        assert.equal(h.textarea.getAttribute('data-testid'), 'notes-area');
+        assert.equal(h.input.getAttribute('data-testid'), null);
+        assert.equal(h.password.getAttribute('data-testid'), null);
+
+        // Focused <input type="password"> carries data-testid and clears textarea/input.
+        bridge.sync(h, '#0/pw', '', 0, 0, 0, true, true, 'text', '', '', false, '', '', 'pw-field');
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Password', sec: true, ti: 'pw-field' }));
+        assert.equal(h.password.getAttribute('data-testid'), 'pw-field');
+        assert.equal(h.textarea.getAttribute('data-testid'), null);
+        assert.equal(h.input.getAttribute('data-testid'), null);
+
+        // Active-descendant textbox puts fti on activeText and keeps canvas focus proxy free of data-testid.
+        bridge.sync(h, '#0/pal', '', 0, 0, 0, false, true, 'text', '', '', false, '', '', 'pal-input');
+        bridge.focusA11y(h, JSON.stringify({ o: 'option', t: 'Run', f: 'Command', fti: 'pal-input', ti: 'opt-ignored' }));
+        assert.equal(h.textarea.getAttribute('data-testid'), 'pal-input');
+        for (const p of h.focusProxies) assert.equal(p.getAttribute('data-testid'), null);
+
+        // Focused non-textbox control (button) clears fields and never sets data-testid on canvas focus proxy.
+        bridge.sync(h, '', '', 0, 0, 0, false);
+        bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Open', ti: 'should-not-duplicate' }));
+        assert.equal(h.textarea.getAttribute('data-testid'), null);
+        assert.equal(h.input.getAttribute('data-testid'), null);
+        assert.equal(h.password.getAttribute('data-testid'), null);
+        for (const p of h.focusProxies) assert.equal(p.getAttribute('data-testid'), null);
+
+        // Blur clears everything.
+        bridge.focusA11y(h, '');
+        assert.equal(h.textarea.getAttribute('data-testid'), null);
+        assert.equal(h.input.getAttribute('data-testid'), null);
+        assert.equal(h.password.getAttribute('data-testid'), null);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('mount honors custom testIdAttr (normalized to lowercase) and falls back to data-testid on unsafe names', () => {
+    const ctx = setup();
+    bridge.destroy(ctx.h);
+    const hCustom = bridge.mount(ctx.canvas, () => {}, false, false, false, 'data-QA');
+    try {
+        bridge.syncA11y(hCustom, JSON.stringify([
+            { k: 'button', p: '#0/go', r: [0, 0, 80, 24], t: 'Go', ti: 'go-btn' },
+        ]));
+        const btn = hCustom.a11yNodes.get('button:#0/go');
+        assert.equal(btn.getAttribute('data-qa'), 'go-btn');
+        assert.equal(btn.getAttribute('data-testid'), null);
+
+        bridge.focusA11y(hCustom, JSON.stringify({ o: 'textbox', t: 'Search', ti: 'search-box' }));
+        assert.equal(hCustom.textarea.getAttribute('data-qa'), 'search-box');
+        assert.equal(hCustom.textarea.getAttribute('data-testid'), null);
+    } finally {
+        bridge.destroy(hCustom);
+    }
+
+    for (const bad of ['', 'onclick', 'id', 'aria-label', 'data-rune-a11y', 'bad attr']) {
+        const hBad = bridge.mount(ctx.canvas, () => {}, false, false, false, bad);
+        try {
+            assert.equal(hBad.testIdAttr, 'data-testid', `expected fallback for ${JSON.stringify(bad)}`);
+            bridge.syncA11y(hBad, JSON.stringify([
+                { k: 'group', g: 'div', p: '#0/box', r: [0, 0, 40, 20], ti: 'box' },
+            ]));
+            assert.equal(hBad.a11yNodes.get('div:#0/box').getAttribute('data-testid'), 'box');
+        } finally {
+            bridge.destroy(hBad);
+        }
+    }
+});
+
+test('syncMods forwards CapsLock, NumLock, ScrollLock, AltGraph, and Hyper from getModifierState', () => {
+    const { h, win, canvas, events } = setup();
+    try {
+        const active = new Set(['CapsLock', 'AltGraph', 'Hyper']);
+        win.dispatchEvent({
+            type: 'keydown',
+            target: canvas,
+            key: 'AltGraph',
+            shiftKey: false,
+            ctrlKey: false,
+            altKey: false,
+            metaKey: false,
+            getModifierState: name => active.has(name),
+        });
+        const mods = events.filter(e => e.kind === 'mods');
+        assert.equal(mods.length, 1);
+        assert.deepEqual(mods[0], {
+            kind: 'mods',
+            shift: false, ctrl: false, alt: false, meta: false,
+            capsLock: true, numLock: false, scrollLock: false, altGraph: true, hyper: true,
+        });
+
+        active.delete('AltGraph');
+        active.delete('Hyper');
+        active.add('NumLock');
+        active.add('ScrollLock');
+        win.dispatchEvent({
+            type: 'keyup',
+            target: canvas,
+            key: 'AltGraph',
+            shiftKey: false,
+            ctrlKey: false,
+            altKey: false,
+            metaKey: false,
+            getModifierState: name => active.has(name),
+        });
+        const next = events.filter(e => e.kind === 'mods');
+        assert.equal(next.length, 2);
+        assert.deepEqual(next[1], {
+            kind: 'mods',
+            shift: false, ctrl: false, alt: false, meta: false,
+            capsLock: true, numLock: true, scrollLock: true, altGraph: false, hyper: false,
+        });
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('syncKeepAwake acquires, stays idempotent, releases on disable, and releases on destroy', async () => {
+    const { doc, h } = setup();
+    doc.visibilityState = 'visible';
+    const requests = [];
+    const sentinels = [];
+    globalThis.navigator.wakeLock = {
+        request(kind) {
+            requests.push(kind);
+            const listeners = new Map();
+            const sentinel = {
+                released: false,
+                releaseCalls: 0,
+                addEventListener(type, fn) {
+                    if (!listeners.has(type)) listeners.set(type, []);
+                    listeners.get(type).push(fn);
+                },
+                async release() {
+                    this.releaseCalls++;
+                    this.released = true;
+                    for (const fn of listeners.get('release') ?? []) fn();
+                },
+            };
+            sentinels.push(sentinel);
+            return Promise.resolve(sentinel);
+        },
+    };
+    try {
+        bridge.syncKeepAwake(h, true);
+        // Second enable while pending is idempotent.
+        bridge.syncKeepAwake(h, true);
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.deepEqual(requests, ['screen']);
+        assert.equal(sentinels.length, 1);
+        assert.equal(sentinels[0].released, false);
+
+        // Idempotent enable while already held.
+        bridge.syncKeepAwake(h, true);
+        await Promise.resolve();
+        assert.equal(requests.length, 1);
+
+        // Disable releases cleanly.
+        bridge.syncKeepAwake(h, false);
+        assert.equal(sentinels[0].releaseCalls, 1);
+        assert.equal(sentinels[0].released, true);
+
+        // Re-enable acquires a fresh sentinel, then destroy releases it.
+        bridge.syncKeepAwake(h, true);
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(sentinels.length, 2);
+        assert.equal(sentinels[1].released, false);
+    } finally {
+        bridge.destroy(h);
+    }
+    assert.equal(sentinels[1].releaseCalls, 1);
+    assert.equal(sentinels[1].released, true);
+});
+
+test('syncKeepAwake re-acquires Screen Wake Lock on visibilitychange when visible', async () => {
+    const { doc, h } = setup();
+    doc.visibilityState = 'visible';
+    const sentinels = [];
+    globalThis.navigator.wakeLock = {
+        request() {
+            const listeners = new Map();
+            const sentinel = {
+                released: false,
+                addEventListener(type, fn) {
+                    if (!listeners.has(type)) listeners.set(type, []);
+                    listeners.get(type).push(fn);
+                },
+                simulateSystemRelease() {
+                    this.released = true;
+                    for (const fn of listeners.get('release') ?? []) fn();
+                },
+                async release() { this.released = true; },
+            };
+            sentinels.push(sentinel);
+            return Promise.resolve(sentinel);
+        },
+    };
+    try {
+        bridge.syncKeepAwake(h, true);
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(sentinels.length, 1);
+
+        // Browser auto-releases wake lock when tab hides.
+        doc.visibilityState = 'hidden';
+        sentinels[0].simulateSystemRelease();
+        doc.dispatchEvent({ type: 'visibilitychange' });
+        await Promise.resolve();
+        assert.equal(sentinels.length, 1);
+
+        // Returning to visible re-acquires automatically.
+        doc.visibilityState = 'visible';
+        doc.dispatchEvent({ type: 'visibilitychange' });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(sentinels.length, 2);
+        assert.equal(sentinels[1].released, false);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('syncKeepAwake releases late sentinel when disabled mid-request and fails soft if unsupported/denied', async () => {
+    const { doc, h } = setup();
+    doc.visibilityState = 'visible';
+    try {
+        // Unsupported navigator.wakeLock is a clean no-op.
+        delete globalThis.navigator.wakeLock;
+        bridge.syncKeepAwake(h, true);
+        bridge.syncKeepAwake(h, false);
+
+        // Rejected request fails soft without throwing.
+        globalThis.navigator.wakeLock = { request: () => Promise.reject(new Error('NotAllowedError')) };
+        bridge.syncKeepAwake(h, true);
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(h.wakeLockPending, false);
+        assert.equal(h.wakeLockSentinel, null);
+
+        // Disabling while a request is still in flight releases the resolved sentinel immediately.
+        let resolveLock;
+        globalThis.navigator.wakeLock = {
+            request: () => new Promise(res => { resolveLock = res; }),
+        };
+        bridge.syncKeepAwake(h, true);
+        await Promise.resolve();
+        bridge.syncKeepAwake(h, false);
+        let lateReleased = 0;
+        resolveLock({ released: false, async release() { lateReleased++; this.released = true; } });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(lateReleased, 1);
+        assert.equal(h.wakeLockSentinel, null);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('RUNE_AUTOMATION flag and mount automation parameter resolve cleanly with default off non-regression', () => {
+    const prev = globalThis.RUNE_AUTOMATION;
+    try {
+        delete globalThis.RUNE_AUTOMATION;
+        // Default off: mirror controls remain click-through and textbox stays a <div>.
+        const off = setup();
+        try {
+            assert.equal(off.h.automation, false);
+            bridge.syncA11y(off.h, JSON.stringify([
+                { k: 'button', p: '#0/save', r: [10, 20, 100, 36], t: 'Save' },
+                { k: 'button', p: '#0/cb', r: [10, 64, 24, 24], o: 'checkbox', t: 'Agree', c: 'false' },
+                { k: 'textbox', p: '#0/search', r: [10, 96, 200, 32], o: 'textbox', t: 'Search', v: 'abc', ti: 'search' },
+                { k: 'group', g: 'div', p: '#0/card', r: [0, 0, 300, 200], ti: 'card' },
+            ]));
+            assert.match(off.h.a11yNodes.get('button:#0/save').style.cssText, /pointer-events:none/);
+            assert.match(off.h.a11yNodes.get('button:#0/cb').style.cssText, /pointer-events:none/);
+            assert.match(off.h.a11yNodes.get('div:#0/search').style.cssText, /pointer-events:none/);
+            assert.equal(off.h.a11yNodes.get('div:#0/search').tagName, 'DIV');
+            assert.match(off.h.a11yNodes.get('div:#0/card').style.cssText, /pointer-events:none/);
+        } finally {
+            bridge.destroy(off.h);
+        }
+
+        // Truthy globalThis.RUNE_AUTOMATION variants enable automation mode; falsy strings disable even when mount arg is true.
+        for (const [val, arg, want] of [
+            [true, false, true],
+            [1, false, true],
+            ['1', false, true],
+            ['true', false, true],
+            ['on', false, true],
+            [false, true, false],
+            [0, true, false],
+            ['0', true, false],
+            ['false', true, false],
+            ['off', true, false],
+            ['', true, false],
+            [undefined, true, true],
+            [undefined, false, false],
+        ]) {
+            if (val === undefined) delete globalThis.RUNE_AUTOMATION;
+            else globalThis.RUNE_AUTOMATION = val;
+            const { doc, body } = installDom();
+            const canvas = doc.createElement('canvas');
+            body.append(canvas);
+            const h = bridge.mount(canvas, () => {}, false, false, false, 'data-testid', arg);
+            try {
+                assert.equal(h.automation, want, `RUNE_AUTOMATION=${JSON.stringify(val)}, arg=${arg}`);
+            } finally {
+                bridge.destroy(h);
+            }
+        }
+    } finally {
+        if (prev === undefined) delete globalThis.RUNE_AUTOMATION;
+        else globalThis.RUNE_AUTOMATION = prev;
+    }
+});
+
+test('RUNE_AUTOMATION makes mirror controls pointer-actionable and forwards click, dblclick, hover, and right-click without double-fire', () => {
+    const prev = globalThis.RUNE_AUTOMATION;
+    globalThis.RUNE_AUTOMATION = true;
+    const { doc, win, canvas, events, h } = setup({ platform: 'Linux x86_64' });
+    try {
+        assert.equal(h.automation, true);
+        // Mirror root stays click-through so empty canvas regions still hit the canvas directly.
+        assert.match(h.a11y.style.cssText, /pointer-events:none/);
+
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'button', p: '#0/save', r: [20, 40, 120, 36], t: 'Save', ti: 'save-btn' },
+            { k: 'button', p: '#0/save', r: [20, 40, 1, 1], t: 'Archive', ca: 'archive' },
+            { k: 'button', p: '#0/check', r: [20, 90, 100, 24], o: 'checkbox', t: 'Remember', c: 'false' },
+            { k: 'button', p: '#0/radio', r: [20, 120, 100, 24], o: 'radio', t: 'Option A', c: 'false' },
+            { k: 'textbox', g: 'input', p: '#0/name', r: [20, 160, 220, 32], o: 'textbox', t: 'Name', v: 'Ada', ti: 'name-in' },
+            { k: 'group', g: 'div', p: '#0/card', r: [10, 10, 300, 250], ti: 'card' },
+            { k: 'group', g: 'div', p: '#0/plain', r: [0, 0, 400, 300] },
+            { k: 'group', g: 'li', p: '#0/row1', r: [20, 210, 200, 28], t: 'Row 1' },
+            { k: 'image', p: '#0/img', r: [260, 20, 48, 48], t: 'Avatar' },
+            { k: 'progressbar', p: '#0/prog', r: [20, 250, 200, 8], t: 'Loading' },
+        ]));
+
+        const save = h.a11yNodes.get('button:#0/save');
+        const customAct = h.a11yNodes.get('button:#0/save\x1farchive');
+        const check = h.a11yNodes.get('button:#0/check');
+        const radio = h.a11yNodes.get('button:#0/radio');
+        const nameIn = h.a11yNodes.get('input:#0/name');
+        const card = h.a11yNodes.get('div:#0/card');
+        const plain = h.a11yNodes.get('div:#0/plain');
+        const row1 = h.a11yNodes.get('li:#0/row1');
+        const img = h.a11yNodes.get('div:#0/img');
+        const prog = h.a11yNodes.get('div:#0/prog');
+
+        // Exact layout geometry + pointer-events:auto on actionable controls and [data-testid] / li / image / progressbar.
+        for (const el of [save, check, radio, nameIn, card, row1, img, prog]) {
+            assert.match(el.style.cssText, /pointer-events:auto/, `${el.tagName} must be pointer-actionable`);
+        }
+        assert.match(save.style.cssText, /left:20px;top:40px;width:120px;height:36px;/);
+        assert.match(customAct.style.cssText, /pointer-events:none/, '1x1 custom action buttons stay click-through');
+        assert.match(plain.style.cssText, /pointer-events:none/, 'plain unlabelled non-testid groups stay click-through');
+
+        // Capture pointer events forwarded onto canvas (simulating browser capture on win for pointerup + canvas target).
+        const canvasEvents = [];
+        canvas.addEventListener('pointermove', ev => canvasEvents.push(ev));
+        canvas.addEventListener('pointerdown', ev => canvasEvents.push(ev));
+        canvas.addEventListener('pointerup', ev => canvasEvents.push(ev));
+
+        // 1. hover() over mirror control sends hover to Rune.
+        events.length = 0;
+        h.a11y.dispatchEvent({ type: 'pointermove', target: save, pointerType: 'mouse', clientX: 80, clientY: 58 });
+        assert.deepEqual(events.filter(e => e.kind === 'hover'), [{ kind: 'hover', x: 80, y: 58 }]);
+
+        // 2. Primary click() on <button> forwards pointerdown + pointerup with coordinates/modifiers and suppresses duplicate a11y_press.
+        events.length = 0;
+        canvasEvents.length = 0;
+        let downPrevented = false;
+        h.a11y.dispatchEvent({
+            type: 'pointerdown', target: save, pointerType: 'mouse', pointerId: 1, button: 0, buttons: 1,
+            clientX: 80, clientY: 58, shiftKey: true, ctrlKey: false, altKey: false, metaKey: false,
+            preventDefault() { downPrevented = true; },
+        });
+        assert.equal(downPrevented, true, 'non-textbox mirror pointerdown prevents focus steal from canvas');
+        win.dispatchEvent({
+            type: 'pointerup', target: save, pointerType: 'mouse', pointerId: 1, button: 0, buttons: 0,
+            clientX: 80, clientY: 58, shiftKey: true, ctrlKey: false, altKey: false, metaKey: false,
+        });
+        save.dispatchEvent({ type: 'click', target: save, button: 0, detail: 1, preventDefault() {} });
+
+        assert.deepEqual(canvasEvents.map(e => [e.type, e.button, e.clientX, e.clientY, e.shiftKey]), [
+            ['pointerdown', 0, 80, 58, true],
+            ['pointerup', 0, 80, 58, true],
+        ]);
+        assert.deepEqual(events.filter(e => e.kind === 'a11y_press'), [], 'pointer click must not double-fire a11y_press');
+
+        // 3. Programmatic/keyboard click (no preceding pointerdown) STILL sends a11y_press.
+        events.length = 0;
+        save.dispatchEvent({ type: 'click', target: save, button: 0, detail: 0, preventDefault() {} });
+        assert.deepEqual(events, [{ kind: 'a11y_press', path: '#0/save' }]);
+
+        // 4. dblclick() forwards both pointerdown/pointerup pairs (plus initial move when coords change) and suppresses both trailing clicks.
+        events.length = 0;
+        canvasEvents.length = 0;
+        for (const detail of [1, 2]) {
+            h.a11y.dispatchEvent({ type: 'pointerdown', target: check, pointerType: 'mouse', pointerId: 2, button: 0, buttons: 1, clientX: 50, clientY: 100, preventDefault() {} });
+            win.dispatchEvent({ type: 'pointerup', target: check, pointerType: 'mouse', pointerId: 2, button: 0, buttons: 0, clientX: 50, clientY: 100 });
+            check.dispatchEvent({ type: 'click', target: check, button: 0, detail, preventDefault() {} });
+        }
+        assert.deepEqual(canvasEvents.map(e => [e.type, e.button, e.clientX, e.clientY]), [
+            ['pointermove', -1, 50, 100],
+            ['pointerdown', 0, 50, 100],
+            ['pointerup', 0, 50, 100],
+            ['pointerdown', 0, 50, 100],
+            ['pointerup', 0, 50, 100],
+        ]);
+        assert.deepEqual(events.filter(e => e.kind === 'a11y_press'), [], 'dblclick must not double-fire a11y_press');
+
+        // 5. Right-click (button: 2) on mirror control forwards pointerdown + pointerup to canvas and routes through syncSecondary/contextmenu.
+        events.length = 0;
+        canvasEvents.length = 0;
+        // Simulate winit/Rust claiming the secondary menu on canvas pointerdown, and browser capture phase delivering forwarded pointerup to win.
+        const origDispatch = canvas.dispatchEvent.bind(canvas);
+        canvas.dispatchEvent = ev => {
+            if (ev.type === 'pointerup' && ev.button === 2) {
+                win.dispatchEvent({ ...ev, target: canvas });
+            }
+            origDispatch(ev);
+            if (ev.type === 'pointerdown' && ev.button === 2) {
+                bridge.syncSecondary(h, 'app');
+            }
+        };
+        h.a11y.dispatchEvent({ type: 'pointerdown', target: save, pointerType: 'mouse', pointerId: 3, button: 2, buttons: 2, clientX: 85, clientY: 60, shiftKey: false });
+        win.dispatchEvent({ type: 'pointerup', target: save, pointerType: 'mouse', pointerId: 3, button: 2, buttons: 0, clientX: 85, clientY: 60, shiftKey: false });
+        let ctxPrevented = false;
+        doc.dispatchEvent({ type: 'contextmenu', target: save, button: 2, preventDefault() { ctxPrevented = true; } });
+        assert.equal(ctxPrevented, true, 'Rune-claimed right-click on mirror control suppresses browser contextmenu');
+        assert.deepEqual(canvasEvents.map(e => [e.type, e.button, e.clientX, e.clientY]), [
+            ['pointermove', -1, 85, 60],
+            ['pointerdown', 2, 85, 60],
+            ['pointerup', 2, 85, 60],
+        ]);
+        assert.deepEqual(events.filter(e => e.kind === 'secondary_browser'), []);
+
+        // When Rune does NOT claim the right-click, browser contextmenu stays allowed and secondary_browser is sent.
+        events.length = 0;
+        canvas.dispatchEvent = ev => {
+            if (ev.type === 'pointerup' && ev.button === 2) {
+                win.dispatchEvent({ ...ev, target: canvas });
+            }
+            origDispatch(ev);
+            if (ev.type === 'pointerdown' && ev.button === 2) {
+                bridge.syncSecondary(h, 'text');
+            }
+        };
+        h.a11y.dispatchEvent({ type: 'pointerdown', target: save, pointerType: 'mouse', pointerId: 4, button: 2, buttons: 2, clientX: 85, clientY: 60, shiftKey: false });
+        win.dispatchEvent({ type: 'pointerup', target: save, pointerType: 'mouse', pointerId: 4, button: 2, buttons: 0, clientX: 85, clientY: 60, shiftKey: false });
+        ctxPrevented = false;
+        doc.dispatchEvent({ type: 'contextmenu', target: save, button: 2, preventDefault() { ctxPrevented = true; } });
+        assert.equal(ctxPrevented, false, 'unclaimed right-click allows browser contextmenu');
+        assert.equal(events.some(e => e.kind === 'secondary_browser'), true);
+    } finally {
+        bridge.destroy(h);
+        if (prev === undefined) delete globalThis.RUNE_AUTOMATION;
+        else globalThis.RUNE_AUTOMATION = prev;
+    }
+
+    // 6. macOS right-click & Ctrl+click on a mirror control forward pointerdown to canvas (arming on pointerdown).
+    globalThis.RUNE_AUTOMATION = true;
+    const macCtx = setup({ platform: 'MacIntel' });
+    try {
+        bridge.syncA11y(macCtx.h, JSON.stringify([
+            { k: 'button', p: '#0/item', r: [20, 20, 100, 32], t: 'Row' },
+        ]));
+        const row = macCtx.h.a11yNodes.get('button:#0/item');
+        const origDispatch = macCtx.canvas.dispatchEvent.bind(macCtx.canvas);
+        const macCanvasDowns = [];
+        macCtx.canvas.dispatchEvent = ev => {
+            if (ev.type === 'pointerdown') {
+                macCanvasDowns.push([ev.button, ev.ctrlKey, ev.clientX, ev.clientY]);
+                bridge.syncSecondary(macCtx.h, 'app');
+            }
+            origDispatch(ev);
+        };
+        macCtx.h.a11y.dispatchEvent({ type: 'pointerdown', target: row, pointerType: 'mouse', pointerId: 10, button: 0, buttons: 1, ctrlKey: true, clientX: 40, clientY: 30, shiftKey: false });
+        let prevented = false;
+        macCtx.doc.dispatchEvent({ type: 'contextmenu', target: row, button: 0, ctrlKey: true, preventDefault() { prevented = true; } });
+        assert.equal(prevented, true, 'macOS Ctrl+click on mirror control routes to canvas and suppresses browser menu when Rune claims it');
+        assert.deepEqual(macCanvasDowns, [[0, true, 40, 30]]);
+    } finally {
+        bridge.destroy(macCtx.h);
+        if (prev === undefined) delete globalThis.RUNE_AUTOMATION;
+        else globalThis.RUNE_AUTOMATION = prev;
+    }
+});
+
+test('RUNE_AUTOMATION renders real <input>/<textarea> mirror textboxes with direct fill(), password secrecy, and zero duplicate hidden fields', async () => {
+    const prev = globalThis.RUNE_AUTOMATION;
+    globalThis.RUNE_AUTOMATION = true;
+    const { doc, canvas, events, h } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'textbox', g: 'input', p: '#0/search', r: [16, 16, 240, 32], o: 'searchbox', t: 'Search', v: 'initial', ph: 'Find...', ti: 'search-in' },
+            { k: 'textbox', g: 'textarea', p: '#0/bio', r: [16, 60, 240, 80], o: 'textbox', t: 'Bio', v: 'line 1', ml: true, ph: 'About you' },
+            { k: 'textbox', g: 'input', p: '#0/pw', r: [16, 150, 240, 32], o: 'textbox', t: 'Password', sec: true, ph: 'Secret' },
+            { k: 'textbox', g: 'input', p: '#0/combo', r: [16, 190, 240, 32], o: 'combobox', t: 'Country', v: 'NZ', x: false, ac: 'list' },
+            { k: 'textbox', g: 'input', p: '#0/ro', r: [16, 230, 240, 32], o: 'textbox', t: 'Token', v: 'fixed', ro: true },
+            { k: 'textbox', g: 'input', p: '#0/dis', r: [16, 270, 240, 32], o: 'textbox', t: 'Locked', v: 'nope', dis: true },
+        ]));
+
+        const search = h.a11yNodes.get('input:#0/search');
+        const bio = h.a11yNodes.get('textarea:#0/bio');
+        const pw = h.a11yNodes.get('input:#0/pw');
+        const combo = h.a11yNodes.get('input:#0/combo');
+        const ro = h.a11yNodes.get('input:#0/ro');
+        const dis = h.a11yNodes.get('input:#0/dis');
+
+        assert.equal(search.tagName, 'INPUT');
+        assert.equal(search.type, 'search');
+        assert.equal(search.getAttribute('role'), 'searchbox');
+        assert.equal(search.getAttribute('aria-label'), 'Search');
+        assert.equal(search.getAttribute('placeholder'), 'Find...');
+        assert.equal(search.getAttribute('data-testid'), 'search-in');
+        assert.equal(search.value, 'initial');
+
+        assert.equal(bio.tagName, 'TEXTAREA');
+        assert.equal(bio.value, 'line 1');
+        assert.equal(bio.getAttribute('aria-multiline'), 'true');
+
+        assert.equal(pw.tagName, 'INPUT');
+        assert.equal(pw.type, 'password');
+        assert.equal(pw.value, '');
+
+        assert.equal(combo.tagName, 'INPUT');
+        assert.equal(combo.getAttribute('role'), 'combobox');
+        assert.equal(combo.value, 'NZ');
+
+        assert.equal(ro.readOnly, true);
+        assert.equal(dis.getAttribute('aria-disabled'), 'true');
+
+        // 1. Direct fill() on an unfocused mirror <input> without any prior canvas click sends a11y_value.
+        events.length = 0;
+        search.focus();
+        search.value = 'updated query';
+        search.dispatchEvent({ type: 'input' });
+        assert.deepEqual(events.filter(e => e.kind === 'a11y_value'), [
+            { kind: 'a11y_value', path: '#0/search', text: 'updated query' },
+        ]);
+
+        // After Rust commits focus & syncs mirror + focusA11y, hidden bridge fields stay inert with no duplicate testId/aria-label.
+        bridge.sync(h, '#0/search', 'updated query', 0, 13, 13, false, true, 'text', '', '', false, '', '', 'search-in');
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Search', ti: 'search-in' }));
+        assert.equal(h.textarea.inert, true);
+        assert.equal(h.input.inert, true);
+        assert.equal(h.password.inert, true);
+        assert.equal(h.textarea.getAttribute('data-testid'), null);
+        assert.equal(h.input.getAttribute('data-testid'), null);
+        assert.equal(doc.activeElement, search, 'DOM focus stays on the mirror <input>');
+
+        // Pointer release / activity reconciliation must NOT treat focus on the mirror <input> as lost.
+        events.length = 0;
+        globalThis.window.dispatchEvent({ type: 'pointerdown', target: search, pointerId: 20, pointerType: 'mouse', button: 0 });
+        globalThis.window.dispatchEvent({ type: 'pointerup', target: search, pointerId: 20, pointerType: 'mouse', button: 0 });
+        await Promise.resolve();
+        assert.deepEqual(events.filter(e => e.kind === 'field_blur'), [], 'mirror <input> focus must not trigger spurious field_blur');
+
+        // Repeated fill() and clear('') on focused mirror <input> work cleanly.
+        events.length = 0;
+        search.value = '';
+        search.dispatchEvent({ type: 'input' });
+        assert.deepEqual(events, [{ kind: 'a11y_value', path: '#0/search', text: '' }]);
+
+        // 2. Direct fill() on unfocused multiline <textarea> sends multiline a11y_value.
+        events.length = 0;
+        bio.value = 'first\nsecond';
+        bio.dispatchEvent({ type: 'input' });
+        assert.deepEqual(events, [{ kind: 'a11y_value', path: '#0/bio', text: 'first\nsecond' }]);
+
+        // 3. Password fill() sends a11y_value and immediately clears DOM value; single-char typing sends secure and clears DOM value.
+        events.length = 0;
+        pw.value = 's3cr3t';
+        pw.dispatchEvent({ type: 'input' });
+        assert.equal(pw.value, '', 'password mirror DOM value must clear immediately after fill');
+        assert.deepEqual(events, [{ kind: 'a11y_value', path: '#0/pw', text: 's3cr3t' }]);
+
+        events.length = 0;
+        pw.value = 'x';
+        pw.dispatchEvent({ type: 'input', inputType: 'insertText', data: 'x' });
+        assert.equal(pw.value, '', 'password mirror DOM value must clear immediately after typing');
+        assert.deepEqual(events, [
+            { kind: 'a11y_press', path: '#0/pw' },
+            { kind: 'secure', key: '#0/pw', text: 'x' },
+        ]);
+
+        // 4. Read-only and disabled mirror inputs revert unauthorized mutations and send no a11y_value.
+        events.length = 0;
+        ro.value = 'hacked';
+        ro.dispatchEvent({ type: 'input' });
+        assert.equal(ro.value, 'fixed');
+        dis.value = 'hacked';
+        dis.dispatchEvent({ type: 'input' });
+        assert.equal(dis.value, 'nope');
+        assert.deepEqual(events, []);
+
+        // 5. Enter / Escape keydown on mirror <input> forwards key to Rune; blur outside sends field_blur.
+        events.length = 0;
+        bridge.sync(h, '#0/search', 'updated query', 0, 13, 13, false, true);
+        let enterPrevented = false;
+        search.dispatchEvent({ type: 'keydown', key: 'Enter', code: 'Enter', shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, repeat: false, preventDefault() { enterPrevented = true; } });
+        assert.equal(enterPrevented, true);
+        assert.equal(events.some(e => e.kind === 'key' && e.key === 'Enter'), true);
+
+        events.length = 0;
+        search.dispatchEvent({ type: 'blur', relatedTarget: doc.body });
+        assert.deepEqual(events, [{ kind: 'field_blur', key: '#0/search' }]);
+        assert.equal(doc.activeElement, search);
+        bridge.sync(h, '', '', 0, 0, 0, false, false);
+        assert.equal(doc.activeElement, canvas, 'clearing active key returns DOM focus to canvas');
+    } finally {
+        bridge.destroy(h);
+        if (prev === undefined) delete globalThis.RUNE_AUTOMATION;
+        else globalThis.RUNE_AUTOMATION = prev;
+    }
+});
+
+test('canvas dragenter/dragover/dragleave/drop route to Rune drop targets with no text field focused and expose File bytes', async () => {
+    const ctx = setup();
+    try {
+        ctx.canvas.getBoundingClientRect = () => ({ left: 20, top: 10, width: 400, height: 300 });
+        const seen = [];
+        const claimedIds = [];
+        let effectToReturn = 'copy';
+        let claimNextDrop = true;
+        const h = bridge.mount(ctx.canvas, msg => {
+            const ev = JSON.parse(msg);
+            seen.push(ev);
+            if (ev.kind === 'file_drag_over') {
+                bridge.syncDrop(h, effectToReturn);
+            } else if (ev.kind === 'file_drop') {
+                if (claimNextDrop) {
+                    for (const f of ev.files) {
+                        assert.equal(bridge.claimPickedFile(f.id), true);
+                        claimedIds.push(f.id);
+                    }
+                    bridge.syncDropClaimed(h, true);
+                } else {
+                    bridge.syncDropClaimed(h, false);
+                }
+            }
+        }, false, false, false);
+        try {
+            // 1. dragenter & dragover with NO focused text field prevent default and apply Rune's dropEffect.
+            let enterPrevented = false;
+            const enterDt = { types: ['Files'], effectAllowed: 'copyMove', dropEffect: '' };
+            ctx.canvas.dispatchEvent({
+                type: 'dragenter',
+                clientX: 70,
+                clientY: 50,
+                shiftKey: true,
+                ctrlKey: false,
+                altKey: false,
+                metaKey: false,
+                dataTransfer: enterDt,
+                preventDefault() { enterPrevented = true; },
+            });
+            assert.equal(enterPrevented, true);
+            assert.equal(enterDt.dropEffect, 'copy');
+            assert.deepEqual(seen.at(-1), {
+                kind: 'file_drag_over',
+                x: 50,
+                y: 40,
+                shift: true,
+                ctrl: false,
+                alt: false,
+                meta: false,
+                allowed: 'copyMove',
+            });
+
+            // 2. dragover with syncDrop(h, 'move') sets dropEffect = 'move'; syncDrop(h, 'none') sets 'none'.
+            effectToReturn = 'move';
+            const moveDt = { types: ['Files'], effectAllowed: 'all', dropEffect: '' };
+            let overPrevented = false;
+            ctx.canvas.dispatchEvent({
+                type: 'dragover',
+                clientX: 120,
+                clientY: 90,
+                shiftKey: false,
+                ctrlKey: false,
+                altKey: false,
+                metaKey: false,
+                dataTransfer: moveDt,
+                preventDefault() { overPrevented = true; },
+            });
+            assert.equal(overPrevented, true);
+            assert.equal(moveDt.dropEffect, 'move');
+
+            effectToReturn = 'none';
+            const noneDt = { types: ['Files'], effectAllowed: 'all', dropEffect: '' };
+            ctx.canvas.dispatchEvent({
+                type: 'dragover',
+                clientX: 300,
+                clientY: 200,
+                dataTransfer: noneDt,
+                preventDefault() {},
+            });
+            assert.equal(noneDt.dropEffect, 'none', 'refused target without focused text field sets dropEffect none');
+
+            // 3. Moving from canvas to sibling a11y mirror does NOT send file_drag_leave; leaving to body does.
+            ctx.canvas.dispatchEvent({ type: 'dragleave', relatedTarget: h.a11y });
+            assert.equal(seen.some(e => e.kind === 'file_drag_leave'), false);
+            ctx.canvas.dispatchEvent({ type: 'dragleave', relatedTarget: ctx.doc.body });
+            assert.equal(seen.at(-1).kind, 'file_drag_leave');
+
+            // 4. Dropping files with no focused text field delivers file_drop with name/type/size and readable bytes.
+            const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
+            const filePng = {
+                name: 'photo.png',
+                type: 'image/png',
+                size: pngBytes.length,
+                async arrayBuffer() { return pngBytes.buffer.slice(0); },
+            };
+            const fileNote = {
+                name: 'note.txt',
+                type: 'text/plain',
+                size: 5,
+                async arrayBuffer() { return new TextEncoder().encode('hello').buffer; },
+            };
+            let dropPrevented = false;
+            await ctx.canvas.dispatchEvent({
+                type: 'drop',
+                clientX: 90,
+                clientY: 70,
+                dataTransfer: { types: ['Files'], effectAllowed: 'copy', files: [filePng, fileNote] },
+                preventDefault() { dropPrevented = true; },
+            });
+            assert.equal(dropPrevented, true);
+            const dropEv = seen.at(-1);
+            assert.equal(dropEv.kind, 'file_drop');
+            assert.equal(dropEv.x, 70);
+            assert.equal(dropEv.y, 60);
+            assert.equal(dropEv.files.length, 2);
+            assert.equal(dropEv.files[0].name, 'photo.png');
+            assert.equal(dropEv.files[0].type, 'image/png');
+            assert.equal(dropEv.files[0].size, pngBytes.length);
+            assert.equal(dropEv.files[1].name, 'note.txt');
+            assert.equal(dropEv.files[1].type, 'text/plain');
+            assert.equal(dropEv.files[1].size, 5);
+            assert.deepEqual(await bridge.readPickedFile(claimedIds[0]), pngBytes);
+            assert.equal(new TextDecoder().decode(await bridge.readPickedFile(claimedIds[1])), 'hello');
+            assert.equal(bridge.pickedFile(claimedIds[0]), filePng);
+            for (const id of claimedIds) bridge.releasePickedFile(id);
+            assert.equal(bridge.pickedFile(claimedIds[0]), undefined);
+            assert.equal(seen.some(e => e.kind === 'paste'), false, 'no focused field and claimed drop must not emit paste');
+        } finally {
+            bridge.destroy(h);
+        }
+    } finally {
+        bridge.destroy(ctx.h);
+    }
+});
+
+test('web drop target takes precedence over focused text field and falls back to paste only when unclaimed', async () => {
+    const ctx = setup();
+    try {
+        const seen = [];
+        let claimDrop = true;
+        let dropEffect = 'copy';
+        const h = bridge.mount(ctx.canvas, msg => {
+            const ev = JSON.parse(msg);
+            seen.push(ev);
+            if (ev.kind === 'file_drag_over') {
+                bridge.syncDrop(h, dropEffect);
+            } else if (ev.kind === 'file_drop') {
+                if (claimDrop) {
+                    for (const f of ev.files) bridge.claimPickedFile(f.id);
+                    bridge.syncDropClaimed(h, true);
+                } else {
+                    bridge.syncDropClaimed(h, false);
+                }
+            }
+        }, false, false, false);
+        try {
+            // Focus a text field inside a drop pane.
+            bridge.sync(h, 'composer', '', 0, 0, 0, false, false);
+
+            // 1. Claimed drop wins over focused text field (no paste emitted).
+            const txtFile = {
+                name: 'notes.txt',
+                type: 'text/plain',
+                size: 4,
+                async text() { return 'body'; },
+                async arrayBuffer() { return new TextEncoder().encode('body').buffer; },
+            };
+            ctx.canvas.dispatchEvent({
+                type: 'drop',
+                clientX: 40,
+                clientY: 40,
+                dataTransfer: { types: ['Files'], files: [txtFile] },
+                preventDefault() {},
+            });
+            await new Promise(r => setTimeout(r, 0));
+            const claimedDrop = seen.find(e => e.kind === 'file_drop');
+            assert.ok(claimedDrop);
+            assert.equal(seen.some(e => e.kind === 'paste'), false, 'claimed Rune drop target must not fall back to focused-field paste');
+            for (const f of claimedDrop.files) bridge.releasePickedFile(f.id);
+
+            // 2. When no drop target accepts during dragover, focused field still gets dropEffect = 'copy'.
+            seen.length = 0;
+            dropEffect = 'none';
+            const dt = { types: ['Files'], effectAllowed: 'all', dropEffect: '' };
+            ctx.canvas.dispatchEvent({
+                type: 'dragover',
+                clientX: 10,
+                clientY: 10,
+                dataTransfer: dt,
+                preventDefault() {},
+            });
+            assert.equal(dt.dropEffect, 'copy', 'focused text field keeps copy dropEffect when no drop target accepts');
+
+            // 3. Unclaimed drop settles unused picked handles and falls back to focused-field paste.
+            claimDrop = false;
+            ctx.canvas.dispatchEvent({
+                type: 'drop',
+                clientX: 10,
+                clientY: 10,
+                dataTransfer: { types: ['Files'], files: [txtFile] },
+                preventDefault() {},
+            });
+            await new Promise(r => setTimeout(r, 0));
+            const unclaimedDrop = seen.find(e => e.kind === 'file_drop');
+            assert.ok(unclaimedDrop);
+            assert.equal(bridge.pickedFile(unclaimedDrop.files[0].id), undefined, 'unclaimed drop handle must be settled immediately');
+            const fallbackPaste = seen.find(e => e.kind === 'paste');
+            assert.ok(fallbackPaste, 'unclaimed drop must fall back to focused-field paste');
+            assert.equal(fallbackPaste.text, 'body');
+            assert.equal(fallbackPaste.files.length, 1);
+            assert.equal(fallbackPaste.files[0].name, 'notes.txt');
+
+            // 4. Drop landed on mirrored a11y layer also reaches file_drop.
+            seen.length = 0;
+            claimDrop = true;
+            h.a11y.dispatchEvent({
+                type: 'drop',
+                clientX: 30,
+                clientY: 30,
+                dataTransfer: { types: ['Files'], files: [txtFile] },
+                preventDefault() {},
+            });
+            await new Promise(r => setTimeout(r, 0));
+            const a11yDrop = seen.find(e => e.kind === 'file_drop');
+            assert.ok(a11yDrop, 'drop on a11y mirror must route to file_drop');
+            for (const f of a11yDrop.files) bridge.releasePickedFile(f.id);
+        } finally {
+            bridge.destroy(h);
+        }
+    } finally {
+        bridge.destroy(ctx.h);
+    }
+});
+
+test('syncA11y renders positioned_text runs as absolutely positioned spans and links with exact textContent and caret selection', () => {
+    const { h, events } = setup();
+    let baseAndExtent = null;
+    const prevGetSelection = globalThis.getSelection;
+    globalThis.getSelection = () => ({
+        anchorNode: baseAndExtent?.[0] ?? null,
+        setBaseAndExtent(an, ao, fn, fo) { baseAndExtent = [an, ao, fn, fo]; },
+        removeAllRanges() { baseAndExtent = null; },
+    });
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            {
+                k: 'text',
+                p: '#0/pdf',
+                r: [20, 30, 600, 400],
+                s: 14,
+                f: ['sans', 400, 17.5, 0, false, 'start'],
+                e: true,
+                u: [
+                    { t: 'Header line\n', r: [10, 20, 88, 14] },
+                    { t: 'See ', r: [10, 50, 32, 14] },
+                    { t: 'docs', h: 'https://example.com/docs', p: '#0/pdf', i: 0, d: 'Open docs', r: [42, 50, 32, 14] },
+                    { t: ' now', r: [74, 50, 32, 14] },
+                ],
+            },
+        ]));
+        const p = h.a11yByPath.get('#0/pdf');
+        assert.ok(p, 'positioned_text mirror element exists');
+        assert.equal(p.tagName, 'P');
+        assert.equal(p.children.length, 4);
+        assert.equal(p.children[0].tagName, 'SPAN');
+        assert.equal(p.children[0].textContent, 'Header line\n');
+        assert.match(p.children[0].style.cssText, /position:absolute;left:10px;top:20px;width:88px;height:14px;/);
+        assert.equal(p.children[2].tagName, 'A');
+        assert.equal(p.children[2].textContent, 'docs');
+        assert.equal(p.children[2].getAttribute('aria-description'), 'Open docs');
+        assert.match(p.children[2].style.cssText, /position:absolute;left:42px;top:50px;width:32px;height:14px;/);
+        assert.equal(
+            p.children.map(c => c.textContent).join(''),
+            'Header line\nSee docs now',
+        );
+        // Attach synthetic DOM text nodes on each child (matching real browser textContent) so
+        // syncMirrorSelection walks positioned spans & links identically to browsers.
+        p.childNodes = p.children;
+        for (const child of p.children) {
+            child.childNodes = [{ nodeType: 3, nodeValue: child.textContent }];
+        }
+        bridge.focusA11y(h, JSON.stringify({
+            o: 'group',
+            t: 'Doc',
+            ro: true,
+            sel: { ap: '#0/pdf', a: 12, fp: '#0/pdf', f: 20 },
+        }));
+        assert.deepEqual(baseAndExtent, [
+            p.children[0].childNodes[0], 12,
+            p.children[2].childNodes[0], 4,
+        ]);
+        assert.equal(events.length, 0);
+    } finally {
+        globalThis.getSelection = prevGetSelection;
+        bridge.destroy(h);
+    }
+});
+
+test('multiple embedded islands on one document keep isolated a11y mirrors, focus proxies, ResizeObservers, pointer/copy routing, and clean unmount', async () => {
+    const origResizeObserver = globalThis.ResizeObserver;
+    const origRafDesc = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame');
+    const origCancelRafDesc = Object.getOwnPropertyDescriptor(globalThis, 'cancelAnimationFrame');
+    const rafQueue = [];
+    Object.defineProperty(globalThis, 'requestAnimationFrame', { value: cb => { rafQueue.push(cb); return rafQueue.length; }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'cancelAnimationFrame', { value: () => {}, configurable: true, writable: true });
+    const observers = [];
+    globalThis.ResizeObserver = class FakeResizeObserver {
+        constructor(cb) {
+            this.cb = cb;
+            this.observed = [];
+            this.disconnected = false;
+            observers.push(this);
+        }
+        observe(el) { this.observed.push(el); }
+        disconnect() { this.disconnected = true; }
+        trigger() { if (!this.disconnected) this.cb(); }
+    };
+
+    const { doc, body, win, canvas: canvasA, events: eventsA, h: hA } = setup({ embedded: true });
+    let hB = null;
+    try {
+        // Place both canvases inside one shared DOM parent at distinct offsets to prove sibling mirrors never overlap.
+        const container = doc.createElement('div');
+        body.append(container);
+        canvasA.id = 'island-list';
+        canvasA.offsetLeft = 10;
+        canvasA.offsetTop = 20;
+        canvasA.offsetWidth = 300;
+        canvasA.offsetHeight = 200;
+        canvasA.getBoundingClientRect = () => ({ left: 10, top: 20, right: 310, bottom: 220, width: 300, height: 200 });
+        container.append(canvasA);
+
+        const canvasB = doc.createElement('canvas');
+        canvasB.id = 'island-board';
+        canvasB.offsetLeft = 330;
+        canvasB.offsetTop = 20;
+        canvasB.offsetWidth = 420;
+        canvasB.offsetHeight = 260;
+        canvasB.getBoundingClientRect = () => ({ left: 330, top: 20, right: 750, bottom: 280, width: 420, height: 260 });
+        container.append(canvasB);
+
+        // Remount island A inside the shared container so its a11y mirror and ResizeObserver bind to container + canvasA.
+        bridge.destroy(hA);
+        observers.length = 0;
+        eventsA.length = 0;
+        const eventsB = [];
+        const islandA = bridge.mount(canvasA, msg => eventsA.push(JSON.parse(msg)), true, false, false);
+        hB = bridge.mount(canvasB, msg => eventsB.push(JSON.parse(msg)), true, false, false);
+
+        try {
+            // 1. Isolated [data-rune-a11y] mirrors tagged with each canvas id and positioned over each canvas's box.
+            assert.notEqual(islandA.a11y, hB.a11y);
+            assert.equal(islandA.a11y.getAttribute('data-rune-canvas-id'), 'island-list');
+            assert.equal(hB.a11y.getAttribute('data-rune-canvas-id'), 'island-board');
+            assert.equal(islandA.a11y.style.left, '10px');
+            assert.equal(islandA.a11y.style.width, '300px');
+            assert.equal(hB.a11y.style.left, '330px');
+            assert.equal(hB.a11y.style.width, '420px');
+            assert.equal(observers.length, 2, 'each embedded island registers its own ResizeObserver');
+            assert.deepEqual(observers[0].observed, [canvasA]);
+            assert.deepEqual(observers[1].observed, [canvasB]);
+
+            // Resizing canvasB updates only island B's mirror box.
+            canvasB.offsetWidth = 500;
+            canvasB.offsetHeight = 310;
+            observers[1].trigger();
+            assert.equal(hB.a11y.style.width, '500px');
+            assert.equal(hB.a11y.style.height, '310px');
+            assert.equal(islandA.a11y.style.width, '300px');
+
+            // 2. Populating mirrors keeps DOM children strictly isolated per island.
+            bridge.syncA11y(islandA, JSON.stringify([{ k: 'button', p: '#0/list-btn', r: [0, 0, 100, 32], t: 'List Item' }]));
+            bridge.syncA11y(hB, JSON.stringify([{ k: 'button', p: '#0/board-btn', r: [0, 0, 120, 32], t: 'Board Card' }]));
+            assert.equal(islandA.a11yNodes.has('button:#0/list-btn'), true);
+            assert.equal(islandA.a11yNodes.has('button:#0/board-btn'), false);
+            assert.equal(hB.a11yNodes.has('button:#0/board-btn'), true);
+            assert.equal(hB.a11yNodes.has('button:#0/list-btn'), false);
+
+            // 3. Focus proxies have unique per-island DOM IDs (no colliding rune-focus-0 across islands).
+            bridge.focusA11y(islandA, JSON.stringify({ o: 'button', t: 'List Item' }));
+            bridge.focusA11y(hB, JSON.stringify({ o: 'button', t: 'Board Card' }));
+            const activeA = canvasA.getAttribute('aria-activedescendant');
+            const activeB = canvasB.getAttribute('aria-activedescendant');
+            assert.ok(activeA && activeB);
+            assert.notEqual(activeA, activeB, 'sibling islands must not share aria-activedescendant IDs');
+
+            // 4. Independent pointer/modifier/copy routing.
+            eventsA.length = 0;
+            eventsB.length = 0;
+            win.dispatchEvent({ type: 'pointerdown', target: canvasA, pointerId: 1, pointerType: 'mouse', shiftKey: true, ctrlKey: false, altKey: false, metaKey: false });
+            win.dispatchEvent({ type: 'pointerup', target: canvasA, pointerId: 1, pointerType: 'mouse', shiftKey: true, ctrlKey: false, altKey: false, metaKey: false });
+            assert.equal(eventsA.some(e => e.kind === 'mods' && e.shift === true), true);
+            assert.equal(eventsB.length, 0, 'pointerdown on island A must not emit modifier events on island B');
+
+            // Copy only serves the focused island and never hijacks page copy when body is active.
+            bridge.syncCopy(islandA, 'from-list');
+            bridge.syncCopy(hB, 'from-board');
+            const runCopy = () => {
+                let copied = null;
+                let prevented = false;
+                doc.dispatchEvent({
+                    type: 'copy',
+                    target: doc.activeElement,
+                    preventDefault() { prevented = true; },
+                    clipboardData: { setData(_, val) { copied = val; } },
+                });
+                return { copied, prevented };
+            };
+            doc.activeElement = body;
+            assert.deepEqual(runCopy(), { copied: null, prevented: false }, 'embedded islands must not hijack page copy when body is active');
+            canvasA.focus();
+            assert.deepEqual(runCopy(), { copied: 'from-list', prevented: true });
+            canvasB.focus();
+            assert.deepEqual(runCopy(), { copied: 'from-board', prevented: true });
+
+            // 5. Focus handoff between islands: focusing island B's text field blurs island A's text field cleanly.
+            eventsA.length = 0;
+            eventsB.length = 0;
+            bridge.sync(islandA, 'field-a', 'alpha', 0, 5, 5, false);
+            bridge.activate(islandA);
+            assert.equal(doc.activeElement, islandA.textarea);
+            islandA.textarea.dispatchEvent({ type: 'focus' });
+
+            bridge.sync(hB, 'field-b', 'beta', 0, 4, 4, false);
+            bridge.activate(hB);
+            assert.equal(doc.activeElement, hB.textarea);
+            doc.dispatchEvent({ type: 'focusin', target: hB.textarea });
+            await Promise.resolve();
+            assert.equal(eventsA.some(e => e.kind === 'field_blur' && e.key === 'field-a'), true, 'island A blurs when island B takes focus');
+            assert.equal(eventsB.some(e => e.kind === 'field_blur'), false, 'island B keeps focus');
+
+            // 6. Live regions and focus proxies created on island A are cleaned up on destroy(islandA),
+            //    while island B stays 100% live and functional.
+            bridge.announceA11y(islandA, 'List updated', false);
+            const liveBeforeUnmount = islandA.live.polite;
+            assert.ok(liveBeforeUnmount.parentElement, 'island A live region mounted');
+
+            bridge.destroy(islandA);
+            for (const cb of rafQueue.splice(0)) cb();
+            assert.equal(liveBeforeUnmount.textContent, '', 'disposed island rAF callback does not populate removed live region');
+            assert.equal(observers[0].disconnected, true, 'island A ResizeObserver disconnected on unmount');
+            assert.equal(observers[1].disconnected, false, 'island B ResizeObserver stays connected');
+            assert.equal(islandA.a11y.parentElement, null, 'island A a11y mirror removed');
+            assert.equal(islandA.form.parentElement, null, 'island A hidden form removed');
+            assert.equal(islandA.textarea.parentElement, null, 'island A hidden textarea removed');
+            assert.equal(liveBeforeUnmount.parentElement, null, 'island A live region removed');
+            assert.equal(canvasA.children.length, 0, 'island A focus proxies removed from canvas');
+            assert.equal(canvasA.getAttribute('aria-activedescendant'), null, 'island A aria-activedescendant cleared');
+
+            // Island B remains completely intact and responsive after island A unmounts.
+            assert.equal(hB.a11y.parentElement, container);
+            assert.equal(hB.form.parentElement, body);
+            assert.equal(canvasB.getAttribute('aria-activedescendant'), activeB);
+            eventsA.length = 0;
+            eventsB.length = 0;
+            win.dispatchEvent({ type: 'pointerdown', target: canvasB, pointerId: 2, pointerType: 'mouse', shiftKey: false, ctrlKey: true, altKey: false, metaKey: false });
+            assert.equal(eventsA.length, 0, 'unmounted island A receives zero events');
+            assert.equal(eventsB.some(e => e.kind === 'mods' && e.ctrl === true), true, 'island B still receives events');
+            bridge.sync(hB, '', '', 0, 0, 0, false);
+            canvasB.focus();
+            assert.deepEqual(runCopy(), { copied: 'from-board', prevented: true }, 'island B copy still works');
+        } finally {
+            bridge.destroy(islandA);
+        }
+    } finally {
+        if (hB) bridge.destroy(hB);
+        bridge.destroy(hA);
+        globalThis.ResizeObserver = origResizeObserver;
+        if (origRafDesc) Object.defineProperty(globalThis, 'requestAnimationFrame', origRafDesc);
+        else delete globalThis.requestAnimationFrame;
+        if (origCancelRafDesc) Object.defineProperty(globalThis, 'cancelAnimationFrame', origCancelRafDesc);
+        else delete globalThis.cancelAnimationFrame;
+    }
+});
+
+test('automation mode: clearing focus in island A never steals DOM focus from island B mirror textbox', () => {
+    const { doc, body, canvas: canvasA, h: hInit } = setup({ embedded: true });
+    bridge.destroy(hInit);
+    const canvasB = doc.createElement('canvas');
+    canvasA.id = 'auto-a';
+    canvasB.id = 'auto-b';
+    body.append(canvasB);
+    const hA = bridge.mount(canvasA, () => {}, true, false, false, 'data-testid', true);
+    const hB = bridge.mount(canvasB, () => {}, true, false, false, 'data-testid', true);
+    try {
+        bridge.syncA11y(hA, JSON.stringify([{ k: 'textbox', g: 'input', p: '#0/a', r: [0, 0, 180, 32], o: 'textbox', t: 'Field A', v: '' }]));
+        bridge.syncA11y(hB, JSON.stringify([{ k: 'textbox', g: 'input', p: '#0/b', r: [0, 0, 180, 32], o: 'textbox', t: 'Field B', v: '' }]));
+        const inputB = hB.a11yNodes.get('input:#0/b');
+        assert.ok(inputB && inputB._autoTextbox);
+
+        bridge.sync(hB, '#0/b', 'typing in B', 0, 11, 11, false, true);
+        inputB.focus();
+        assert.equal(doc.activeElement, inputB);
+
+        // Island A clears its key while island B's automation textbox is focused: must not steal focus!
+        bridge.sync(hA, '', '', 0, 0, 0, false, false);
+        assert.equal(doc.activeElement, inputB, 'clearing island A must not steal focus from island B automation textbox');
+    } finally {
+        bridge.destroy(hA);
+        bridge.destroy(hB);
+    }
+});

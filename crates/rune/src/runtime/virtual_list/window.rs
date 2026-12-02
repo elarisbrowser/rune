@@ -18,9 +18,16 @@ impl types::TreeState {
         for (path, v) in virtuals.iter_mut() {
             v.drawn.clear();
             let (true, Some(list), Some(view)) = (fresh, self.index_of_path(path), self.index_of_path(&v.scroll_path)) else { continue };
-            let (top, bottom) = (drawn[view][1], drawn[view][1] + drawn[view][3]);
+            let (start, end) = if v.horizontal {
+                (drawn[view][0], drawn[view][0] + drawn[view][2])
+            } else {
+                (drawn[view][1], drawn[view][1] + drawn[view][3])
+            };
             let rows = (list + 1..nodes.len()).take_while(|&j| nodes[j].parent >= Some(list)).filter(|&j| nodes[j].parent == Some(list));
-            for j in rows.filter(|&j| drawn[j][3] > 0.0 && drawn[j][1] < bottom && drawn[j][1] + drawn[j][3] > top) {
+            for j in rows.filter(|&j| {
+                let (pos, ext) = if v.horizontal { (drawn[j][0], drawn[j][2]) } else { (drawn[j][1], drawn[j][3]) };
+                ext > 0.0 && pos < end && pos + ext > start
+            }) {
                 v.drawn.extend(nodes[j].key.clone());
             }
         }
@@ -34,7 +41,9 @@ impl types::TreeState {
         v: &crate::el::virtual_list::VirtualList,
     ) -> (f32, bool) {
         self.id_of_path(&v.scroll_path).and_then(|id| scrolls.get(&id))
-            .map_or((0.0, false), |s| v.at(s.offset as f32, s.pinned()))
+            .map_or((0.0, false), |s| {
+                if v.horizontal { v.at(s.x.offset as f32, false) } else { v.at(s.offset as f32, s.pinned()) }
+            })
     }
 }
 
@@ -74,8 +83,9 @@ impl RuntimeCore {
     fn take_visible_row_reports(&mut self, quiet: bool) -> Vec<(String, std::ops::Range<usize>)> {
         if self.commit.virtuals.is_empty() { return Vec::new(); }
         let mut reports = Vec::new();
-        for i in 0..self.tree.nodes.len() {
-            if self.tree.nodes[i].handlers.get().is_none_or(|h| h.on_visible_rows.is_none()) || self.subtree_exiting(i) { continue; }
+        let lists = self.node_lists();
+        for &i in &lists.on_visible_rows {
+            if self.subtree_exiting(i) { continue; }
             let path = &self.tree.nodes[i].path;
             let Some(v) = self.commit.virtuals.get_mut(path) else { continue };
             let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, v);
@@ -110,7 +120,7 @@ impl RuntimeCore {
                 // intercept the reveal, including when this row is still virtual.
                 let scope = element_path::keyed_scope(path);
                 let key = if scope.is_empty() { key } else { format!("{scope}/{key}") };
-                tx.scroll_to.push(ScrollReveal::into_view(None, key));
+                tx.cold_mut().scroll_to.push(ScrollReveal::into_view(None, key));
             }
         }
     }
@@ -137,7 +147,7 @@ impl RuntimeCore {
             if !changed || !self.layout_feedback_open() { break; }
             self.count_layout_echo(true, false);
             let commit = if self.settled {
-                Commit::Settle
+                Commit::SettleKeepScroll
             } else if commits0 == 0 || tx.commit.snaps() || tx.unprompted {
                 Commit::Instant
             } else {

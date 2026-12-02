@@ -17,6 +17,7 @@ pub(super) const BACKDROP_STEP: u32 = 64;
 
 /// The pass a frame records into. Only a pass the renderer opened itself can end mid-frame
 /// (`split`): the caller's own `draw_range` pass has no encoder to copy its target and re-open it.
+#[allow(clippy::large_enum_variant, reason = "one pass per scope, opened and ended in the same frame; boxing would put the pass behind a pointer on the hot path")]
 pub(super) enum ActivePass<'a, 'p> {
     /// A pass the caller opened and will end: it carries no encoder.
     Borrowed {
@@ -91,6 +92,14 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         self.set_scissor_rect(x, y, w, h);
     }
 
+    /// The rectangle every scissor stays inside (`borrowed_within`), if any.
+    pub(super) fn bound(&self) -> Option<[u32; 4]> {
+        match self {
+            ActivePass::Borrowed { bound, .. } => *bound,
+            ActivePass::Owned(_) | ActivePass::Parked => None,
+        }
+    }
+
     pub(super) fn scissor(&self) -> Option<[u32; 4]> {
         match self {
             ActivePass::Borrowed { scissor, .. } => *scissor,
@@ -119,6 +128,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn split_for_backdrop<'r>(
         &mut self,
         renderer: &'r Renderer,
@@ -128,6 +138,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         origin: [f32; 2],
         size: [u32; 2],
         in_layer: bool,
+        scissor: [u32; 4],
         hook: &mut EffectBackdropHook<'_>,
     ) -> Option<&'r wgpu::TextureView> {
         let bd = self.split(renderer, format, origin, size, in_layer, None, |encoder, bd| {
@@ -137,9 +148,11 @@ impl<'a, 'p> ActivePass<'a, 'p> {
                 mark: super::effect_mark(instance),
                 data: instance.uv,
                 scale: instance.params[3],
+                opacity: instance.fill[3],
                 format,
                 origin,
                 size,
+                scissor,
                 in_layer,
                 srgb_blend: renderer.srgb_blend,
                 backdrop: Some(&bd.view),
@@ -154,6 +167,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     /// only `copy`, a window device-pixel rect `[x0, y0, x1, y1]`), runs `then` on the encoder,
     /// and re-opens the pass with `LoadOp::Load`. `None` when the pass is borrowed, its target
     /// lacks `COPY_SRC`, or no backdrop of `format` is pooled.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn split<'r>(
         &mut self,
         renderer: &'r Renderer,
@@ -261,7 +275,7 @@ impl<'p> std::ops::Deref for ActivePass<'_, 'p> {
     type Target = wgpu::RenderPass<'p>;
     fn deref(&self) -> &Self::Target {
         match self {
-            ActivePass::Borrowed { pass, .. } => &**pass,
+            ActivePass::Borrowed { pass, .. } => pass,
             ActivePass::Owned(owned) => &owned.pass,
             ActivePass::Parked => panic!("no active pass: split ended the pass"),
         }
@@ -271,7 +285,7 @@ impl<'p> std::ops::Deref for ActivePass<'_, 'p> {
 impl<'p> std::ops::DerefMut for ActivePass<'_, 'p> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         match self {
-            ActivePass::Borrowed { pass, .. } => &mut **pass,
+            ActivePass::Borrowed { pass, .. } => pass,
             ActivePass::Owned(owned) => &mut owned.pass,
             ActivePass::Parked => panic!("no active pass: split ended the pass"),
         }
@@ -314,9 +328,11 @@ impl Renderer {
                 mark: super::effect_mark(instance),
                 data: instance.uv,
                 scale: instance.params[3],
+                opacity: instance.fill[3],
                 format,
                 origin,
                 size,
+                scissor: [x0, y0, x1 - x0, y1 - y0],
                 in_layer: target.is_some(),
                 srgb_blend: self.srgb_blend,
                 backdrop: None,
@@ -343,7 +359,7 @@ impl Renderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());

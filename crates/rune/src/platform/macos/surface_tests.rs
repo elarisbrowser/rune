@@ -438,10 +438,18 @@ fn detached_metal_layer_retires_presented_drawables_on_idle_poll_and_bounds_resi
         // SAFETY: detached layer on this thread.
         unsafe { let _: () = msg_send![&*layer, setPresentsWithTransaction: Bool::NO]; }
 
-        // Wait for the final GPU pass to finish without polling, then run the idle-rest path.
-        std::thread::sleep(Duration::from_millis(80));
+        // Retire the final GPU pass strictly through the non-blocking idle-rest poll path (bounded
+        // wait so a busy CI runner whose Metal pass takes >80 ms does not flake, without falling
+        // back to `PollType::Wait`).
         assert!(crate::window::rest::should_poll_on_idle_rest(true, false));
-        let status = device.poll(wgpu::PollType::Poll).expect("non-blocking Metal poll");
+        let deadline = crate::time::now() + Duration::from_secs(5);
+        let status = loop {
+            let status = device.poll(wgpu::PollType::Poll).expect("non-blocking Metal poll");
+            if status == wgpu::PollStatus::QueueEmpty || crate::time::now() >= deadline {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
         assert_eq!(status, wgpu::PollStatus::QueueEmpty, "idle poll retires all completed Metal command buffers and drawables");
         rt.text.rest();
         rt.images.rest();
@@ -606,4 +614,62 @@ fn metal_layer_display_sync_follows_vsync_setting() {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::METAL;
     check_instance(wgpu::Instance::new(desc), "wgpu-metal");
+}
+
+objc2::define_class!(
+    /// A view-like delegate whose window is covered: `occlusionState` reads 0.
+    #[unsafe(super(objc2::runtime::NSObject))]
+    #[name = "RuneTestCoveredWindow"]
+    struct CoveredWindow;
+
+    impl CoveredWindow {
+        #[unsafe(method(window))]
+        fn window(&self) -> *const Self { self }
+
+        #[unsafe(method(occlusionState))]
+        fn occlusion_state(&self) -> usize { 0 }
+    }
+);
+
+objc2::define_class!(
+    /// A delegate whose `window` answers no `occlusionState`.
+    #[unsafe(super(objc2::runtime::NSObject))]
+    #[name = "RuneTestBareWindow"]
+    struct BareWindow;
+
+    impl BareWindow {
+        #[unsafe(method(window))]
+        fn window(&self) -> *const Self { self }
+    }
+);
+
+/// `layer_occluded` sends `window` and `occlusionState` only to objects that answer them: a
+/// delegate that isn't a view is passed over for the next one up the tree, and a window without
+/// an occlusion state reads as on screen, where either send would raise an exception.
+#[test]
+fn layer_occluded_skips_delegates_without_a_window() {
+    use objc2::ClassType;
+    use objc2::runtime::{AnyClass, AnyObject, NSObject};
+    // SAFETY: new layers and delegates, used on this thread only; the delegates outlive the walks.
+    unsafe {
+        let new_layer = || -> Retained<AnyObject> { msg_send![AnyClass::get(c"CALayer").unwrap(), new] };
+        let (parent, layer) = (new_layer(), new_layer());
+        let _: () = msg_send![&*parent, addSublayer: &*layer];
+        let plain: Retained<NSObject> = msg_send![NSObject::class(), new];
+        let covered: Retained<CoveredWindow> = msg_send![CoveredWindow::class(), new];
+        let bare: Retained<BareWindow> = msg_send![BareWindow::class(), new];
+
+        let _: () = msg_send![&*layer, setDelegate: &*plain];
+        assert!(!layer_occluded(&layer), "no window anywhere up the tree");
+        let _: () = msg_send![&*parent, setDelegate: &*covered];
+        assert!(layer_occluded(&layer), "the walk passes a delegate without a window");
+        let _: () = msg_send![&*layer, setDelegate: &*bare];
+        assert!(!layer_occluded(&layer), "a window without an occlusion state reads as on screen");
+        let _: () = msg_send![&*layer, setDelegate: &*covered];
+        assert!(layer_occluded(&layer), "the first view's window decides");
+
+        let null: *const AnyObject = std::ptr::null();
+        let _: () = msg_send![&*layer, setDelegate: null];
+        let _: () = msg_send![&*parent, setDelegate: null];
+    }
 }

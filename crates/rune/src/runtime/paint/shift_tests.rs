@@ -720,3 +720,257 @@ fn matched_flight_and_rewind_match_fresh_paint_across_scroll() {
     }
 }
 
+/// Rows that place points outside their rects (a stroke's ends, a filled triangle's corners, a
+/// wrapped image's placement, `Instance::points`) copy on scroll and still match a fresh paint.
+/// `a_shifted_copy_moves_every_point_and_only_inner_clips` checks the moved fields themselves.
+#[test]
+fn rows_with_strokes_and_wrapped_images_copy_on_scroll_and_match_fresh_paint() {
+    struct Rows { px: crate::Pixels }
+    fn view(s: &Rows, _: &mut Cx<Rows>) -> El {
+        let px = s.px.clone();
+        let list = col()
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(400, ROW_H, |_: &Rows, i| format!("r{i}").into(), move |_: &Rows, i| {
+                let shape = crate::Shape::new()
+                    .line([2.0, 3.0], [50.0, 18.0], 1.5, crate::LineCap::Round, rgb(1.0, 1.0, 1.0))
+                    .fill(vec![[4.0, 18.0], [20.0, 4.0], [36.0, 18.0]], rgb(0.4, 0.6, 1.0));
+                row().w_full().h(ROW_H).gap(8.0)
+                    .child(el().size(60.0, ROW_H).shape(shape))
+                    .child(el().size(80.0, ROW_H).pixels_wrap(&px, [3.0, 2.0, 8.0, 8.0], crate::PixelsWrap::Repeat))
+                    .child(text(format!("row {i}")).font(TextStyle::new(12.0, 400.0)))
+            })
+            .virtual_rows_version(0u8);
+        col().w_full().h_full().child(col().key("list").w_full().h(VIEW_H).scroll(ScrollSpec { stick_bottom: false }).child(list))
+    }
+    for scale in [1.0, 1.5] {
+        let px = crate::Pixels::new();
+        px.set(4, 4, [255, 0, 0, 255, 0, 255, 0, 255].repeat(8));
+        let mut rt = Runtime::new(Rows { px }, view, (400.0, 700.0), Env::new(true, scale));
+        for _ in 0..120 { if !rt.frame(1.0 / 120.0) { break; } }
+        rt.update(|_, tx| { tx.scroll_to_y("list", 100.0 * ROW_H); });
+        for _ in 0..120 { rt.frame(1.0 / 120.0); }
+        let wrapped = rt.instances.iter().filter(|i| i.params[1] == crate::render::KIND_IMAGE && i.params[3] > 1.5).count();
+        let segments = rt.instances.iter().filter(|i| i.params[1] == crate::render::KIND_SEGMENT).count();
+        assert!(wrapped > 10 && segments > 10, "scale={scale}: rows draw wrapped images ({wrapped}) and strokes ({segments})");
+        let mut kept = 0usize;
+        for step in 0..8 {
+            rt.wheel(200.0, 300.0, if step < 4 { -3.0 } else { 3.0 });
+            rt.frame(1.0 / 120.0);
+            kept = kept.max(rt.paint.keep.last_kept);
+            assert_eq!(rt.paint.keep.verify_mismatches, 0, "scale={scale} step={step}");
+            assert_eq!(rt.paint_keep_mismatches(), 0, "scale={scale} step={step}");
+        }
+        assert!(kept > 50, "scale={scale}: rows should copy on scroll, got {kept}");
+    }
+}
+
+#[test]
+fn fractional_scroll_cached_svg_icon_matches_fresh_repaint_across_scales() {
+    use crate::{Icon, icon};
+    static SQUARE: Icon = Icon {
+        name: "square-shift-repro",
+        view: 16.0,
+        body: r#"<path d="M2 2h12v12H2z" fill="currentColor"/>"#,
+    };
+    static ANIM_FINITE: Icon = Icon {
+        name: "square-shift-anim-finite",
+        view: 16.0,
+        body: r#"<path d="M2 2h12v12H2z" fill="currentColor"><animate attributeName="opacity" from="0.5" to="1" dur="0.05s" fill="freeze"/></path>"#,
+    };
+    let view = |_: &(), _: &mut Cx<()>| {
+        col()
+            .key("scroll")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                el().size(200.0, 600.0)
+                    .child(icon(&SQUARE, 16.0).key("square").color(Color::WHITE).absolute(25.0, 100.25))
+                    .child(icon(&SQUARE, 16.0).key("nonsq").size(20.0, 16.0).color(Color::WHITE).absolute(60.25, 100.375))
+                    .child(icon(&ANIM_FINITE, 16.0).key("anim").color(Color::WHITE).absolute(95.25, 100.25)),
+            )
+    };
+    let offsets = [0.625f32, 0.25, 0.5, 0.75, 1.375, 2.125, 3.625, 17.4375];
+    for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+        let mut strict = Runtime::new((), view, (200.0, 200.0), Env::new(true, scale));
+        #[cfg(debug_assertions)]
+        strict.set_paint_keep_strict(true);
+        let mut copy = Runtime::new((), view, (200.0, 200.0), Env::new(true, scale));
+        let mut fresh = Runtime::new((), view, (200.0, 200.0), Env::new(true, scale));
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.frame(0.0);
+            // Advance past the finite SMIL icon animation so it rests and becomes keepable.
+            r.frame(0.1);
+            r.frame(1.0 / 60.0);
+        }
+        copy.paint.keep.force_copy = true;
+        for &y in &offsets {
+            for r in [&mut strict, &mut copy, &mut fresh] {
+                r.update_if(|_, tx| {
+                    tx.scroll_to_instant("scroll", 0.0, y);
+                    false
+                });
+            }
+            strict.frame(1.0 / 60.0);
+            copy.frame(1.0 / 60.0);
+            fresh.paint.keep.off_once = true;
+            fresh.frame(1.0 / 60.0);
+            assert!(copy.paint.keep.last_kept > 0, "scale={scale} y={y}: icon subtree should shift-copy");
+            assert_matches_fresh(&mut copy, &mut fresh, &format!("icon scale={scale} y={y}"));
+        }
+    }
+}
+
+#[test]
+fn fractional_scroll_sibling_primitives_match_fresh_repaint_across_scales() {
+    use crate::{Icon, LineCap, Shape, canvas, icon};
+    static DOT: Icon = Icon {
+        name: "dot-shift-sibling",
+        view: 16.0,
+        body: r#"<circle cx="8" cy="8" r="5" fill="currentColor"/>"#,
+    };
+    let view = |_: &(), _: &mut Cx<()>| {
+        let plain_shape = Shape::new()
+            .rect([1.25, 2.25, 10.5, 8.5], rgb(0.3, 0.7, 0.9))
+            .line([1.0, 12.0], [18.0, 14.0], 1.5, LineCap::Round, Color::WHITE);
+        let viewbox_shape = Shape::new()
+            .view_box(20.0, 20.0)
+            .rect([2.25, 4.25, 10.0, 8.0], rgb(0.9, 0.4, 0.2))
+            .fill(vec![[1.0, 18.0], [10.0, 2.0], [19.0, 18.0]], rgb(0.2, 0.8, 0.4));
+        el().size(240.0, 220.0).paint_contained([0.375, 0.25]).child(
+            col()
+                .key("scroll")
+                .size(240.0, 220.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    el().size(240.0, 600.0)
+                        .child(icon(&DOT, 16.0).key("ic").color(Color::WHITE).absolute(20.25, 80.25))
+                        .child(canvas(plain_shape).key("sh").size(24.0, 20.0).absolute(44.25, 80.25))
+                        .child(canvas(viewbox_shape).key("vb").size(20.0, 20.0).absolute(76.25, 80.25))
+                        .child(
+                            el().key("box")
+                                .size(30.5, 20.5)
+                                .fill(rgb(0.2, 0.2, 0.3))
+                                .border(1.0, Color::WHITE)
+                                .shadow(2.0, 4.0, rgb(0.0, 0.0, 0.0))
+                                .absolute(104.25, 80.25),
+                        )
+                        .child(el().key("hl").size(30.0, 1.0).hairline().fill(Color::WHITE).absolute(104.25, 108.25))
+                        .child(text("Label 123").font(TextStyle::new(12.0, 400.0)).key("tx").absolute(144.25, 80.25)),
+                ),
+        )
+    };
+    let offsets = [0.375f32, 0.625, 0.875, 1.125, 2.625, 15.375, 42.1875];
+    for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+        let mut strict = Runtime::new((), view, (240.0, 220.0), Env::new(true, scale));
+        #[cfg(debug_assertions)]
+        strict.set_paint_keep_strict(true);
+        let mut copy = Runtime::new((), view, (240.0, 220.0), Env::new(true, scale));
+        let mut fresh = Runtime::new((), view, (240.0, 220.0), Env::new(true, scale));
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.frame(0.0);
+        }
+        copy.paint.keep.force_copy = true;
+        for &y in &offsets {
+            for r in [&mut strict, &mut copy, &mut fresh] {
+                r.update_if(|_, tx| {
+                    tx.scroll_to_instant("scroll", 0.0, y);
+                    false
+                });
+            }
+            strict.frame(1.0 / 60.0);
+            copy.frame(1.0 / 60.0);
+            fresh.paint.keep.off_once = true;
+            fresh.frame(1.0 / 60.0);
+            assert!(copy.paint.keep.last_kept > 0, "scale={scale} y={y}: sibling subtree should shift-copy");
+            assert_matches_fresh(&mut copy, &mut fresh, &format!("siblings scale={scale} y={y}"));
+        }
+    }
+}
+
+#[test]
+fn copied_truncate_fade_child_preserves_parent_inner_clip_across_scroll() {
+    let view = |s: &bool, _: &mut Cx<bool>| {
+        let dot_color = if *s { rgb(0.9, 0.2, 0.2) } else { rgb(0.2, 0.9, 0.2) };
+        col()
+            .key("scroll")
+            .size(320.0, 260.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                col().size(320.0, 900.0).child(el().h(180.0)).child(
+                    row()
+                        .key("tool-row")
+                        .w(300.0)
+                        .h(28.0)
+                        .gap(6.0)
+                        .center_y()
+                        .child(text("Shell").key("title").font(TextStyle::new(13.0, 400.0)).color(Color::WHITE))
+                        .child(crate::memo("subtitle-memo", 0u64, || {
+                            text("echo RUSTC_WRAPPER=sccache; echo hello world")
+                                .key("subtitle")
+                                .font(TextStyle::new(13.0, 400.0))
+                                .color(Color::WHITE)
+                                .truncate_fade()
+                                .shrink()
+                                .min_w(0.0)
+                        }))
+                        .child(el().key("badge").size(8.0, 8.0).fill(dot_color)),
+                ),
+            )
+    };
+    let mut copy = Runtime::new(false, view, (320.0, 260.0), Env::new(true, 1.0));
+    let mut fresh = Runtime::new(false, view, (320.0, 260.0), Env::new(true, 1.0));
+    copy.frame(0.0);
+    fresh.frame(0.0);
+    copy.paint.keep.force_copy = true;
+
+    // Frame 1: dirty only the sibling badge so "tool-row" paints fresh while "subtitle"
+    // (which carries INNER_CLIP from truncate_fade) is reused via keep_copy.
+    copy.update(|s, tx| { *s = true; tx.instant(); });
+    fresh.update(|s, tx| { *s = true; tx.instant(); });
+    copy.frame(1.0 / 60.0);
+    fresh.paint.keep.off_once = true;
+    fresh.frame(1.0 / 60.0);
+    assert!(copy.paint.keep.last_kept > 0, "frame 1 should keep-copy unchanged children");
+    assert_matches_fresh(&mut copy, &mut fresh, "after keep_copy of truncate_fade child");
+
+    // Frame 2: scroll so "tool-row" itself is eligible for copy_shifted. Without folding the
+    // copied child's ShiftRec into "tool-row", INNER_CLIP is lost and subtitle's clip rect stays
+    // behind at the pre-scroll y while its glyphs translate out of it and disappear.
+    for r in [&mut copy, &mut fresh] {
+        r.update_if(|_, tx| {
+            tx.scroll_to_instant("scroll", 0.0, 120.0);
+            false
+        });
+    }
+    copy.frame(1.0 / 60.0);
+    fresh.paint.keep.off_once = true;
+    fresh.frame(1.0 / 60.0);
+    assert!(copy.paint.keep.last_kept > 0, "frame 2 should shift-copy tool-row");
+    assert_matches_fresh(&mut copy, &mut fresh, "after scroll following keep_copy");
+
+    // Frame 3: dirty sibling again while scrolling simultaneously so "subtitle" is reused via
+    // copy_shifted inside a freshly painted "tool-row", then scroll again on frame 4.
+    for r in [&mut copy, &mut fresh] {
+        r.update(|s, tx| {
+            *s = false;
+            tx.instant();
+            tx.scroll_to_instant("scroll", 0.0, 150.0);
+        });
+    }
+    copy.frame(1.0 / 60.0);
+    fresh.paint.keep.off_once = true;
+    fresh.frame(1.0 / 60.0);
+    assert_matches_fresh(&mut copy, &mut fresh, "after copy_shifted of truncate_fade child");
+
+    for r in [&mut copy, &mut fresh] {
+        r.update_if(|_, tx| {
+            tx.scroll_to_instant("scroll", 0.0, 170.0);
+            false
+        });
+    }
+    copy.frame(1.0 / 60.0);
+    fresh.paint.keep.off_once = true;
+    fresh.frame(1.0 / 60.0);
+    assert_matches_fresh(&mut copy, &mut fresh, "after scroll following copy_shifted");
+}

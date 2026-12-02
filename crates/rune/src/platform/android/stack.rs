@@ -239,7 +239,12 @@ impl PageStack {
         self.top_page().map_or(true, AndroidPage::srgb_blend)
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn top_transparent(&self) -> bool {
+        self.top_page().is_some_and(AndroidPage::transparent)
+    }
+
+    #[cfg(any(target_os = "android", test))]
     fn top_page(&self) -> Option<&dyn AndroidPage> {
         let slot = *self.visible_stack.last()?;
         self.slots.get(slot)?.as_deref()
@@ -422,7 +427,13 @@ impl PageStack {
     }
 
     fn drain_opened(&mut self) -> bool {
-        let specs = crate::windows::flatten(crate::windows::take_opened());
+        let mut raw = crate::windows::take_opened();
+        for page in self.slots.iter_mut().flatten() {
+            if page.has_pending_shared_windows() {
+                raw.extend(page.take_pending_shared_windows());
+            }
+        }
+        let specs = crate::windows::flatten(raw);
         if specs.is_empty() {
             return false;
         }
@@ -599,7 +610,7 @@ impl PageStack {
     /// Draws the top visible page onto the shared `AndroidSurface`, then pumps any windows or
     /// close requests queued during the frame.
     #[cfg(target_os = "android")]
-    pub(crate) fn deliver_file_pick(&mut self, id: u64, answer: PickAnswer, bridge: &Arc<Mutex<Option<ViewBridge>>>) {
+    pub(super) fn deliver_file_pick(&mut self, id: u64, answer: PickAnswer, bridge: &Arc<Mutex<Option<ViewBridge>>>) {
         let target = self
             .pending_pick_owner
             .filter(|&(req_id, _)| req_id == id)

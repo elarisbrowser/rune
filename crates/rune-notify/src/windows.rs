@@ -15,7 +15,7 @@ use std::sync::Mutex;
 
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
-use windows::UI::Notifications::{ToastActivatedEventArgs, ToastNotification, ToastNotificationManager};
+use windows::UI::Notifications::{NotificationSetting, ToastActivatedEventArgs, ToastNotification, ToastNotificationManager};
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoInitializeEx, CoRegisterClassObject, IClassFactory, IClassFactory_Impl, REGCLS_MULTIPLEUSE};
 use windows::Win32::UI::Notifications::{INotificationActivationCallback, INotificationActivationCallback_Impl, NOTIFICATION_USER_INPUT_DATA};
@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, HSTRING, IInspectable, Interface, Ref};
 
-use super::{Click, Identity, Notification};
+use super::{Click, Identity, Notification, Permission};
 
 /// Every toast this process posts goes in one group, so `remove` finds it by its tag.
 const GROUP: &str = "rune";
@@ -59,6 +59,30 @@ fn app_id() -> Option<String> {
 
 pub(super) fn registered() -> bool {
     app_id().is_some()
+}
+
+pub(super) fn permission() -> Permission {
+    let Some(app) = app_id() else {
+        return Permission::Unavailable;
+    };
+    let Ok(notifier) = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(&app)) else {
+        return Permission::Unavailable;
+    };
+    match notifier.Setting() {
+        Ok(setting) => permission_from_setting(setting),
+        Err(_) => Permission::Unavailable,
+    }
+}
+
+pub(super) fn permission_from_setting(setting: NotificationSetting) -> Permission {
+    match setting {
+        NotificationSetting::Enabled => Permission::Allowed,
+        NotificationSetting::DisabledForApplication
+        | NotificationSetting::DisabledForUser
+        | NotificationSetting::DisabledByGroupPolicy
+        | NotificationSetting::DisabledByManifest => Permission::Denied,
+        _ => Permission::Unavailable,
+    }
 }
 
 pub(super) fn register(identity: &Identity) -> Result<(), String> {
@@ -172,14 +196,18 @@ fn show(app: &str, n: &Notification, tag: &str) -> windows::core::Result<ToastNo
     // the install's activator takes it (`serve`).
     let links = scheme.is_some();
     toast.Activated(&TypedEventHandler::new(move |sender: Ref<ToastNotification>, args: Ref<IInspectable>| {
-        let tag = sender.ok()?.Tag()?.to_string_lossy();
-        let args = args.ok()?.cast::<ToastActivatedEventArgs>()?;
-        let mut info = decode(&args.Arguments()?.to_string_lossy());
-        if links && !info.iter().any(|(k, _)| k == super::ACTION) { return Ok(()); }
-        info.extend(typed(&args));
-        let id = POSTED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.tag == tag).map_or(tag, |p| p.id.clone());
-        super::deliver(Click { id, info });
-        Ok(())
+        // A WinRT event runs on COM's thread: a panic must not unwind through it, so it is logged
+        // and this one click is dropped.
+        super::caught("a toast click", Ok(()), || -> windows::core::Result<()> {
+            let tag = sender.ok()?.Tag()?.to_string_lossy();
+            let args = args.ok()?.cast::<ToastActivatedEventArgs>()?;
+            let mut info = decode(&args.Arguments()?.to_string_lossy());
+            if links && !info.iter().any(|(k, _)| k == super::ACTION) { return Ok(()); }
+            info.extend(typed(&args));
+            let id = POSTED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.tag == tag).map_or(tag, |p| p.id.clone());
+            super::deliver(Click { id, info });
+            Ok(())
+        })
     }))?;
     ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app))?.Show(&toast)?;
     Ok(toast)
@@ -237,25 +265,29 @@ struct Callback {
 
 impl INotificationActivationCallback_Impl for Callback_Impl {
     fn Activate(&self, _: &windows::core::PCWSTR, args: &windows::core::PCWSTR, data: *const NOTIFICATION_USER_INPUT_DATA, count: u32) -> windows::core::Result<()> {
-        // SAFETY: COM hands a NUL-terminated string and `count` key/value pairs, alive for the call.
-        let (args, inputs) = unsafe {
-            let args = if args.is_null() { String::new() } else { args.to_string().unwrap_or_default() };
-            let inputs: Vec<(String, String)> = if data.is_null() { Vec::new() } else {
-                std::slice::from_raw_parts(data, count as usize).iter()
-                    .map(|d| (format!("{}{}", super::INPUT, d.Key.to_string().unwrap_or_default()), d.Value.to_string().unwrap_or_default()))
-                    .collect()
+        // COM calls this from its own threads: a panic must not unwind through this
+        // `extern "system"` frame, and dropping one activation beats aborting the process.
+        super::caught("a toast activation", Ok(()), || -> windows::core::Result<()> {
+            // SAFETY: COM hands a NUL-terminated string and `count` key/value pairs, alive for the call.
+            let (args, inputs) = unsafe {
+                let args = if args.is_null() { String::new() } else { args.to_string().unwrap_or_default() };
+                let inputs: Vec<(String, String)> = if data.is_null() { Vec::new() } else {
+                    std::slice::from_raw_parts(data, count as usize).iter()
+                        .map(|d| (format!("{}{}", super::INPUT, d.Key.to_string().unwrap_or_default()), d.Value.to_string().unwrap_or_default()))
+                        .collect()
+                };
+                (args, inputs)
             };
-            (args, inputs)
-        };
-        let mut info = decode(&args);
-        info.extend(inputs);
-        let id = info.iter().find(|(k, _)| k == ID).map(|(_, v)| v.clone()).unwrap_or_default();
-        let click = Click { id, info };
-        match &self.once {
-            Some(once) => { once.send(click).ok(); }
-            None => super::deliver(click),
-        }
-        Ok(())
+            let mut info = decode(&args);
+            info.extend(inputs);
+            let id = info.iter().find(|(k, _)| k == ID).map(|(_, v)| v.clone()).unwrap_or_default();
+            let click = Click { id, info };
+            match &self.once {
+                Some(once) => { once.send(click).ok(); }
+                None => super::deliver(click),
+            }
+            Ok(())
+        })
     }
 }
 

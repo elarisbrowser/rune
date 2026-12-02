@@ -368,6 +368,149 @@ fn bottom_anchored_fit_content_height_keeps_bottom_edge_fixed_across_spring_and_
 }
 
 #[test]
+fn virtual_desktop_window_applies_size_limits_before_resize_and_persists_across_reopen() {
+    use crate::{App, AppSpec, WindowOptions, WindowSpec, el};
+    let handle = crate::WindowHandle::new("device");
+    let mut spec = AppSpec::new("device", (420.0, 560.0), || (), |_, _| el().size(100.0, 100.0));
+    spec.min_size = Some((420.0, 560.0));
+    let app = App::new(spec)
+        .keep_running()
+        .window_options(WindowOptions { position: Some((100, 100)), ..Default::default() });
+    let mut w = Window::new(WindowSpec::from_app("device", app), Some(handle.clone()), &Args::default(), true, true, 1.0);
+    let desktop = VirtualDesktop::from_script(None, 1.0).unwrap();
+    w.start(&desktop);
+    w.advance(0.0);
+    assert_eq!(w.frame()[2..4], [420.0, 560.0]);
+
+    // Before lowering limits, resize_window_instant clamps to AppSpec::min_size (420x560).
+    w.rt_mut::<()>().update(|_, tx| tx.resize_window_instant((200.0, 240.0)));
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert_eq!(w.frame()[2..4], [420.0, 560.0], "open-time floor must clamp resize before limits change");
+
+    // Lowering limits and resizing in the SAME turn reaches 200x240 immediately.
+    w.rt_mut::<()>().update(|_, tx| {
+        tx.set_window_size_limits(Some((200.0, 240.0)), None);
+        tx.resize_window_instant((200.0, 240.0));
+    });
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert_eq!(w.frame()[2..4], [200.0, 240.0], "same-turn set_window_size_limits must apply before resize clamp");
+
+    // Raising min and setting max clamps both directions.
+    w.rt_mut::<()>().update(|_, tx| {
+        tx.set_window_size_limits(Some((300.0, 320.0)), Some((500.0, 600.0)));
+        tx.resize_window_instant((800.0, 900.0));
+    });
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert_eq!(w.frame()[2..4], [500.0, 600.0], "max limit must cap resize");
+
+    // Clearing both limits (None, None) removes the floor instead of reverting to 420x560.
+    w.rt_mut::<()>().update(|_, tx| {
+        tx.set_window_size_limits(None, None);
+        tx.resize_window_instant((120.0, 140.0));
+    });
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert_eq!(w.frame()[2..4], [120.0, 140.0], "clearing limits removes both floor and ceiling");
+
+    // WindowHandle::set_size_limits queues before WindowHandle::resize_instant and persists across close/reopen.
+    handle.set_size_limits(Some((260.0, 280.0)), Some((400.0, 420.0)));
+    handle.resize_instant((100.0, 100.0));
+    let _ = w.drain(&desktop, 0.1);
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert_eq!(w.frame()[2..4], [260.0, 280.0], "WindowHandle::set_size_limits must apply before resize");
+
+    handle.close();
+    let _ = w.drain(&desktop, 0.2);
+    assert!(!w.visible());
+    handle.open();
+    handle.resize_instant((100.0, 100.0));
+    let _ = w.drain(&desktop, 0.3);
+    w.advance(1.0 / 60.0);
+    w.advance(1.0 / 60.0);
+    assert!(w.visible());
+    assert_eq!(w.frame()[2..4], [260.0, 280.0], "runtime size limits must persist across close and reopen");
+}
+
+#[test]
+fn virtual_desktop_centered_opens_at_center_window_position_without_moving_default() {
+    use crate::{App, AppSpec, WindowSpec, col, el};
+    let desktop = VirtualDesktop::from_script(None, 1.0).unwrap();
+    let display = desktop.primary().frame.map(|v| v as f32);
+
+    // Default unpositioned window keeps VirtualDesktop::open_at geometric centering.
+    let plain = App::new(AppSpec::new("plain", (600.0, 400.0), || (), |_, _| el()));
+    let mut w_plain = Window::new(WindowSpec::from_app("plain", plain), None, &Args::default(), true, true, 1.0);
+    w_plain.start(&desktop);
+    assert_eq!(w_plain.frame(), desktop.open_at(None, (600.0, 400.0)));
+
+    // App::centered() opens at frame::target(..., center: true, ...), matching Tx::center_window()
+    // so calling center_window() afterwards does not jump.
+    let centered = App::new(AppSpec::new("centered", (600.0, 400.0), || (), |_, _| el())).centered();
+    let mut w_centered = Window::new(WindowSpec::from_app("centered", centered), None, &Args::default(), true, true, 1.0);
+    w_centered.start(&desktop);
+    let expected = crate::window::frame::target(
+        [display[0], display[1], 600.0, 400.0],
+        None,
+        (0.0, 0.0),
+        true,
+        display,
+        crate::ResizeAnchor::TopLeft,
+        None,
+    );
+    assert_eq!(w_centered.frame(), expected);
+    w_centered.advance(0.0);
+    w_centered.rt_mut::<()>().update(|_, tx| tx.center_window());
+    w_centered.advance(1.0 / 60.0);
+    w_centered.advance(1.0 / 60.0);
+    assert_eq!(w_centered.frame(), expected, "center_window() after App::centered() must stay put");
+
+    // fit_content_height().centered() centres using the fitted height.
+    let fitted = App::new(AppSpec::new("fitted", (400.0, 500.0), || (), |_, _| {
+        col().w_full().child(el().size(100.0, 120.0))
+    }))
+    .fit_content_height()
+    .centered();
+    let mut w_fitted = Window::new(WindowSpec::from_app("fitted", fitted), None, &Args::default(), true, true, 1.0);
+    w_fitted.start(&desktop);
+    let expected_fitted = crate::window::frame::target(
+        [display[0], display[1], 400.0, 120.0],
+        None,
+        (0.0, 0.0),
+        true,
+        display,
+        crate::ResizeAnchor::TopLeft,
+        None,
+    );
+    assert_eq!(w_fitted.frame(), expected_fitted);
+}
+
+#[test]
+fn virtual_desktop_resize_window_preserves_same_turn_aspect_ratio_inside_display() {
+    use crate::{App, AppSpec, WindowSpec, el};
+    let desktop = VirtualDesktop::from_script(None, 1.0).unwrap();
+    let display = desktop.primary().frame.map(|v| v as f32);
+    let app = App::new(AppSpec { min_size: Some((200.0, 200.0)), ..AppSpec::new("device", (360.0, 780.0), || (), |_, _| el()) });
+    let mut win = Window::new(WindowSpec::from_app("device", app), None, &Args::default(), true, true, 1.0);
+    win.start(&desktop);
+    win.advance(0.0);
+    win.rt_mut::<()>().update(|_, tx| {
+        tx.set_window_aspect_ratio(Some((9.0, 19.5)));
+        tx.resize_window_instant((900.0, 1950.0));
+    });
+    win.advance(1.0 / 60.0);
+    win.advance(1.0 / 60.0);
+    let frame = win.frame();
+    assert_eq!(frame[3], display[3]);
+    let expected_w = (f64::from(display[3]) * 9.0 / 19.5).round() as f32;
+    assert!((frame[2] - expected_w).abs() <= 1.0, "expected width ~{expected_w}, got {frame:?}");
+    assert!(((frame[2] / frame[3]) - (9.0 / 19.5)).abs() < 2e-3);
+}
+
+#[test]
 fn virtual_desktop_reports_frames_to_on_frame_encoded() {
     if !crate::render::Gpu::test_adapter_available() { return; }
     let _turn = crate::tooling::headless_run::test_turn();

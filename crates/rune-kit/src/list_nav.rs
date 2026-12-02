@@ -8,18 +8,18 @@ const TYPE_PAUSE: f64 = 1.0;
 
 /// Rows a Page Up / Page Down jumps across in a viewport of `viewport` points with `row_height`
 /// rows: one less than a full screen so context stays visible, and at least one.
-pub(crate) fn page_size(viewport: f32, row_height: f32) -> usize {
+pub fn page_size(viewport: f32, row_height: f32) -> usize {
     ((viewport / row_height.max(1.0)).floor() as usize).saturating_sub(1).max(1)
 }
 
 /// Returns true when modifiers do not carry Alt, non-command Ctrl, or non-command Logo.
-pub(crate) fn allows_list_mods(m: Mods) -> bool {
+pub fn allows_list_mods(m: Mods) -> bool {
     !(m.alt || m.ctrl && !m.cmd || m.logo && !m.cmd)
 }
 
 /// A vertical index step within a list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NavStep {
+pub enum NavStep {
     Up,
     Down,
     PageUp(usize),
@@ -32,7 +32,7 @@ impl NavStep {
     /// Resolves the target row index in a list of `len` items given the current index `at`.
     /// Returns `None` when `len == 0`. When `wrap` is true, `Up` and `Down` loop around the
     /// ends; `PageUp`, `PageDown`, `Home` and `End` always stop at the ends.
-    pub(crate) fn target(self, at: Option<usize>, len: usize, wrap: bool) -> Option<usize> {
+    pub fn target(self, at: Option<usize>, len: usize, wrap: bool) -> Option<usize> {
         if len == 0 {
             return None;
         }
@@ -51,7 +51,7 @@ impl NavStep {
 
 /// What a key event asks a list widget to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NavAction {
+pub enum NavAction {
     /// Move the cursor or highlight by `step`. `extend` is true when Shift is held.
     Move { step: NavStep, extend: bool },
     /// Select all rows (`Cmd+A`).
@@ -64,7 +64,7 @@ pub(crate) enum NavAction {
 
 /// Keybinding rules for decoding a [`KeyEvent`] into a [`NavAction`].
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct NavPolicy {
+pub struct NavPolicy {
     select_all: bool,
     space_activates: bool,
     search_field: bool,
@@ -74,24 +74,24 @@ pub(crate) struct NavPolicy {
 impl NavPolicy {
     /// Standalone focused list widget (`Table`, `Tree`): stops at the ends, Shift extends, and
     /// optional `Cmd+A` selects all.
-    pub(crate) fn list(multi_select: bool) -> Self {
+    pub fn list(multi_select: bool) -> Self {
         Self { select_all: multi_select, space_activates: false, search_field: false, home_end: true }
     }
 
     /// Search-backed popup list (`Combobox`): bare Escape closes, Ctrl+N/P step like arrows,
     /// editor modifiers pass through, and Home/End jump only while `search_empty` is true.
-    pub(crate) fn search_list(search_empty: bool) -> Self {
+    pub fn search_list(search_empty: bool) -> Self {
         Self { select_all: false, space_activates: false, search_field: true, home_end: search_empty }
     }
 
     /// Also treat Space as [`NavAction::Activate`].
-    pub(crate) fn space_activates(mut self) -> Self {
+    pub fn space_activates(mut self) -> Self {
         self.space_activates = true;
         self
     }
 
     /// Decodes `ev` into a list navigation action, or `None` if this key does not match.
-    pub(crate) fn decode(self, ev: &KeyEvent, page: usize) -> Option<NavAction> {
+    pub fn decode(self, ev: &KeyEvent, page: usize) -> Option<NavAction> {
         let m = ev.mods;
         if self.search_field {
             if ev.key == Key::Escape {
@@ -147,17 +147,17 @@ impl NavPolicy {
 }
 
 /// Type-ahead prefix buffer: idle, or accumulating typed characters until a pause resets it.
-#[derive(Default)]
-pub(crate) enum TypeAhead {
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum TypeAhead {
     #[default]
     Idle,
     Typing { prefix: String, at: f64 },
 }
 
 impl TypeAhead {
-    /// Adds `text`, typed at `now`, to the prefix: a key more than [`TYPE_PAUSE`] after the last
+    /// Adds `text`, typed at `now`, to the prefix: a key more than `TYPE_PAUSE` after the last
     /// starts a new name. Returns the lowercased prefix to jump to.
-    pub(crate) fn step(&mut self, text: &str, now: f64) -> String {
+    pub fn step(&mut self, text: &str, now: f64) -> String {
         let paused = match self {
             TypeAhead::Typing { at, .. } => now - *at > TYPE_PAUSE,
             TypeAhead::Idle => true,
@@ -170,11 +170,16 @@ impl TypeAhead {
         *self = TypeAhead::Typing { prefix: prefix.clone(), at: now };
         prefix
     }
+
+    /// Resets any accumulated prefix back to [`TypeAhead::Idle`].
+    pub fn reset(&mut self) {
+        *self = TypeAhead::Idle;
+    }
 }
 
 /// The row index typing `prefix` jumps to: the next item whose label starts with everything
 /// typed since the last pause, and the same letter repeated cycles through items starting with it.
-pub(crate) fn type_select<'a>(
+pub fn type_select<'a>(
     prefix: &str,
     at: Option<usize>,
     len: usize,
@@ -185,14 +190,22 @@ pub(crate) fn type_select<'a>(
     }
     let first = prefix.chars().next()?;
     let cycle = prefix.chars().all(|c| c == first);
-    let needle = if cycle { first.to_string() } else { prefix.to_owned() };
+    let needle = if cycle { &prefix[..first.len_utf8()] } else { prefix };
     // A longer name keeps matching the row it's on; a repeated letter moves on.
     let start = match at {
         Some(r) if cycle => r + 1,
         Some(r) => r,
         None => 0,
     };
-    (0..len).map(|k| (start + k) % len).find(|&r| label_at(r).to_lowercase().starts_with(&needle))
+    // ASCII folds byte for byte, so a scan never lowercases a label; only a non-ASCII pair does.
+    (0..len).map(|k| (start + k) % len).find(|&r| {
+        let l = label_at(r);
+        if l.is_ascii() && needle.is_ascii() {
+            l.len() >= needle.len() && l.as_bytes()[..needle.len()].eq_ignore_ascii_case(needle.as_bytes())
+        } else {
+            l.to_lowercase().starts_with(needle)
+        }
+    })
 }
 
 #[cfg(test)]
@@ -260,6 +273,24 @@ mod tests {
         assert_eq!(filled.decode(&ev(Key::Command('p'), ctrl), 5), Some(NavAction::Move { step: NavStep::Up, extend: false }));
         assert_eq!(filled.decode(&ev(Key::Down, alt), 5), None);
         assert_eq!(filled.decode(&ev(Key::Escape, alt), 5), Some(NavAction::Escape));
+    }
+
+    #[test]
+    fn type_select_ignores_case_without_lowercasing_ascii_labels() {
+        let rows = ["Alpha", "BETA", "gamma"];
+        assert_eq!(type_select("bet", None, rows.len(), |i| rows[i]), Some(1));
+        assert_eq!(type_select("GAMMA", None, rows.len(), |i| rows[i]), Some(2));
+        assert_eq!(type_select("delta", None, rows.len(), |i| rows[i]), None);
+        assert_eq!(type_select("alphabet", None, rows.len(), |i| rows[i]), None, "a label shorter than the needle never matches");
+    }
+
+    #[test]
+    fn type_select_folds_a_non_ascii_label_by_its_lowercase() {
+        let rows = ["Éclair", "ñandú", "Zebra"];
+        assert_eq!(type_select("écl", None, rows.len(), |i| rows[i]), Some(0));
+        assert_eq!(type_select("ñan", None, rows.len(), |i| rows[i]), Some(1));
+        // A repeated multi-byte letter cycles by its first character alone.
+        assert_eq!(type_select("éé", Some(0), rows.len(), |i| rows[i]), Some(0));
     }
 
     #[test]

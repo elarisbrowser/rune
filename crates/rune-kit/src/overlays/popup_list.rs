@@ -2,6 +2,7 @@
 //! field, such as a chat composer's `@`-mention and `/`-command popovers, and the shared list
 //! inside [`crate::Combobox`].
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use rune::{Align, Color, El, GrowthSpec, Side, Transition, Tx, col, el, row, text};
@@ -95,6 +96,25 @@ impl From<ComboboxOption> for PopupItem {
     }
 }
 
+/// The rows a popup list shows. It builds only those in its mounted window, asking each for its
+/// item then.
+pub(super) trait PopupRows {
+    fn len(&self) -> usize;
+    fn id(&self, i: usize) -> &str;
+    fn disabled(&self, i: usize) -> bool;
+    fn item(&self, i: usize) -> Cow<'_, PopupItem>;
+}
+
+impl PopupRows for Vec<PopupItem> {
+    fn len(&self) -> usize { self.as_slice().len() }
+    fn id(&self, i: usize) -> &str { &self[i].id }
+    fn disabled(&self, i: usize) -> bool { self[i].disabled }
+    fn item(&self, i: usize) -> Cow<'_, PopupItem> { Cow::Borrowed(&self[i]) }
+}
+
+type RowKey = Rc<dyn Fn(usize) -> String>;
+type RowBuild = Rc<dyn Fn(usize, &dyn PopupBind) -> El>;
+
 type ActiveFn<S> = Rc<dyn Fn(&mut S, usize)>;
 type ChooseFn<S> = Rc<dyn Fn(&mut S, &str, &mut Tx)>;
 type CloseFn<S> = Rc<dyn Fn(&mut S)>;
@@ -104,6 +124,9 @@ pub(super) trait PopupBind {
     fn bind_item(&self, item: El, index: usize, id: String) -> El;
     fn scrim(&self, key: String) -> Option<El>;
     fn bind_content(&self, content: El) -> El;
+    /// `list` as a virtual list of `count` rows keyed by `key` and built by `build` with these
+    /// handlers, as each mounts.
+    fn virtual_rows(&self, list: El, count: usize, row_h: f32, key: RowKey, build: RowBuild) -> El;
 }
 
 pub(super) struct PopupHandlers<S> {
@@ -140,6 +163,11 @@ impl<S: 'static> PopupBind for PopupHandlers<S> {
     fn bind_content(&self, content: El) -> El {
         content.on_press(|_: &mut S| {})
     }
+
+    fn virtual_rows(&self, list: El, count: usize, row_h: f32, key: RowKey, build: RowBuild) -> El {
+        let bind = PopupHandlers::<S> { on_active: self.on_active.clone(), on_choose: self.on_choose.clone(), on_close: None };
+        list.virtual_rows(count, row_h, move |_: &S, i| Cow::Owned(key(i)), move |_: &S, i| build(i, &bind))
+    }
 }
 
 pub(super) struct PopupListCore {
@@ -154,12 +182,15 @@ pub(super) struct PopupListCore {
     pub(super) padding: f32,
     pub(super) row_radius: Option<f32>,
     pub(super) items: Vec<PopupItem>,
+    /// Rows to show instead of `items`, built as they mount.
+    pub(super) rows: Option<Rc<dyn PopupRows>>,
     pub(super) animate_filtering: bool,
     pub(super) active: Option<usize>,
     pub(super) empty: String,
     pub(super) label: Option<String>,
     pub(super) backdrop_blur: Option<f32>,
     pub(super) surface_fill: Option<Color>,
+    pub(super) modal_wheel_outside: bool,
 }
 
 impl PopupListCore {
@@ -176,74 +207,48 @@ impl PopupListCore {
             padding: 4.0,
             row_radius: None,
             items: Vec::new(),
+            rows: None,
             animate_filtering: false,
             active: None,
             empty: "No results".into(),
             label: None,
             backdrop_blur: None,
             surface_fill: None,
+            modal_wheel_outside: false,
         }
     }
 
-    pub(super) fn build_list(self, k: &Kit, bind: &dyn PopupBind) -> El {
+    pub(super) fn build_list(mut self, k: &Kit, bind: &dyn PopupBind) -> El {
         let row_m = k.popup_row_metrics();
         let row_h = row_m.height;
         let row_r = self.row_radius.map(crate::tokens::metrics::non_neg).unwrap_or(row_m.radius);
-        let active = self.active.filter(|&i| self.items.get(i).is_some_and(|item| !item.disabled));
-        let mut rows = col().key("rows").w_full().growth(GrowthSpec::default()).virtualize(row_h).reveal_selected(true);
-        for (i, option) in self.items.iter().enumerate() {
-            let id = option.id.clone();
-            let is_active = active == Some(i);
-            let mut item = row()
-                .key(format!("{}-option-{}", self.key, id))
-                .role("option")
-                .label(&option.label)
-                .description(option.description.clone().unwrap_or_default())
-                .position_in_set(i + 1, self.items.len())
-                .focus_selected(is_active)
-                .w_full()
-                .h(row_h)
-                .px(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(row_r)
-                .transition(Transition::opacity())
-                .fill(if is_active { k.c.hover } else { Color::TRANSPARENT });
-            if let Some(leading) = &option.leading {
-                item = item.child(leading.clone());
-            }
-            if let Some(desc) = option.description.as_deref().filter(|d| !d.is_empty()) {
-                let label = match &option.label_el {
-                    Some(el) => el.clone().shrink().a11y_hidden(),
-                    None => text(&option.label).font(k.ty.ui_compact).color(k.c.text_base).shrink().truncate().a11y_hidden(),
-                };
-                item = item
-                    .child(label)
-                    .child(text(desc).key("description").font(k.ty.ui_compact).color(k.c.text_weak).grow(1.0).shrink().truncate().a11y_hidden());
-            } else {
-                let label = match &option.label_el {
-                    Some(el) => el.clone().grow(1.0).shrink().a11y_hidden(),
-                    None => text(&option.label).font(k.ty.ui_compact).color(k.c.text_base).grow(1.0).shrink().truncate().a11y_hidden(),
-                };
-                item = item.child(label);
-            }
-            if let Some(trailing) = &option.trailing {
-                item = item.child(trailing.clone());
-            }
-            item = if option.disabled {
-                bind.bind_disabled_item(k.disabled_dim(item, true).disabled(true))
-            } else {
-                bind.bind_item(item, i, id)
-            };
-            rows = rows.child(item);
-        }
+        let items: Rc<dyn PopupRows> = match self.rows.take() {
+            Some(rows) => rows,
+            None => Rc::new(std::mem::take(&mut self.items)),
+        };
+        let count = items.len();
+        let active = self.active.filter(|&i| i < count && !items.disabled(i));
+        let prefix: Rc<str> = format!("{}-option-", self.key).into();
+        let key: RowKey = {
+            let (items, prefix) = (items.clone(), prefix.clone());
+            Rc::new(move |i| format!("{prefix}{}", items.id(i)))
+        };
+        let selected = active.map(|i| key(i));
+        let build: RowBuild = {
+            let (items, k) = (items.clone(), Rc::new(k.clone()));
+            Rc::new(move |i, bind| build_row(&k, &items.item(i), i, count, active == Some(i), row_h, row_r, bind))
+        };
+        let rows = bind
+            .virtual_rows(col().key("rows").w_full().growth(GrowthSpec::default()), count, row_h, key, build)
+            .reveal_selected(true)
+            .virtual_selected_row(selected.as_deref());
         // The viewport and the empty state both stay mounted, so the popover's height springs
         // between them as the search edits it instead of swapping one box for the other.
-        let empty = self.items.is_empty();
+        let empty = count == 0;
         let mut viewport = fit_scroll(rows)
             .key("viewport")
             .role("listbox")
-            .h((self.items.len() as f32 * row_h).min(self.max_height))
+            .h((count as f32 * row_h).min(self.max_height))
             // A window too short for the list still shows one row to scroll.
             .min_h(if empty { 0.0 } else { row_h })
             .clip_soft(0.0);
@@ -272,7 +277,7 @@ impl PopupListCore {
         if !self.open {
             return;
         }
-        let dismiss = bind.scrim(scrim_key(&self.key));
+        let dismiss = bind.scrim(scrim_key(&self.key)).map(|s| if self.modal_wheel_outside { s.wheel_dismiss_below(true) } else { s });
         let key = content_key(&self.key);
         let anchor = self.anchor.clone();
         let side = self.side;
@@ -295,6 +300,51 @@ impl PopupListCore {
             content = content.instant_changes();
         }
         push_raised_anchored(k, layer, dismiss, content, &anchor, side, align, gutter, backdrop);
+    }
+}
+
+/// Option row `i` of `count`, highlighted when `active`.
+#[allow(clippy::too_many_arguments)]
+fn build_row(k: &Kit, option: &PopupItem, i: usize, count: usize, active: bool, row_h: f32, row_r: f32, bind: &dyn PopupBind) -> El {
+    let mut item = row()
+        .role("option")
+        .label(&option.label)
+        .description(option.description.clone().unwrap_or_default())
+        .position_in_set(i + 1, count)
+        .focus_selected(active)
+        .w_full()
+        .h(row_h)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(row_r)
+        .transition(Transition::opacity())
+        .fill(if active { k.c.hover } else { Color::TRANSPARENT });
+    if let Some(leading) = &option.leading {
+        item = item.child(leading.clone());
+    }
+    if let Some(desc) = option.description.as_deref().filter(|d| !d.is_empty()) {
+        let label = match &option.label_el {
+            Some(el) => el.clone().shrink().a11y_hidden(),
+            None => text(&option.label).font(k.ty.ui_compact).color(k.c.text_base).shrink().truncate().a11y_hidden(),
+        };
+        item = item
+            .child(label)
+            .child(text(desc).key("description").font(k.ty.ui_compact).color(k.c.text_weak).grow(1.0).shrink().truncate().a11y_hidden());
+    } else {
+        let label = match &option.label_el {
+            Some(el) => el.clone().grow(1.0).shrink().a11y_hidden(),
+            None => text(&option.label).font(k.ty.ui_compact).color(k.c.text_base).grow(1.0).shrink().truncate().a11y_hidden(),
+        };
+        item = item.child(label);
+    }
+    if let Some(trailing) = &option.trailing {
+        item = item.child(trailing.clone());
+    }
+    if option.disabled {
+        bind.bind_disabled_item(k.disabled_dim(item, true).disabled(true))
+    } else {
+        bind.bind_item(item, i, option.id.clone())
     }
 }
 
@@ -372,6 +422,15 @@ impl<S: 'static> PopupList<S> {
     pub fn on_active(mut self, f: impl Fn(&mut S, usize) + 'static) -> Self { self.handlers.on_active = Some(Rc::new(f)); self }
     pub fn on_choose(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self { self.handlers.on_choose = Some(Rc::new(f)); self }
     pub fn on_close(mut self, f: impl Fn(&mut S) + 'static) -> Self { self.handlers.on_close = Some(Rc::new(f)); self }
+    /// Dismisses the popup list on a non-momentum wheel event outside its surface and forwards
+    /// that wheel to what lies beneath (matching [`El::modal_wheel_outside`](rune::El::modal_wheel_outside))
+    /// without stealing keyboard focus from the outside field.
+    ///
+    /// Off by default (`false`). Requires [`Self::on_close`] (in any order).
+    pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
+        self.core.modal_wheel_outside = enabled;
+        self
+    }
 
     /// Builds the scrollable listbox element without anchoring it into an overlay layer, so an
     /// app can embed the list inside its own popover or panel (pass `""` for `anchor` when
@@ -397,3 +456,7 @@ impl<S: 'static> PopupList<S> {
         self.core.build(k, layer, &self.handlers);
     }
 }
+
+#[cfg(test)]
+#[path = "popup_list_tests.rs"]
+mod tests;

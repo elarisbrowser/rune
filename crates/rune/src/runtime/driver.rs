@@ -39,6 +39,7 @@ pub(crate) trait PlaygroundDriver {
     fn clear_filter(&mut self) -> bool;
     fn first_shown(&self) -> Option<usize>;
     fn first_match(&self) -> Option<usize>;
+    fn take_scene_setup(&mut self) -> Option<crate::SceneSetup>;
 }
 
 /// Read-only access to the app's state and view function, sufficient for `Measurement`,
@@ -46,6 +47,8 @@ pub(crate) trait PlaygroundDriver {
 pub(crate) trait ViewDriver {
     fn states_ref(&self) -> StatesRef<'_>;
     fn view(&self, cx: cx::CxCore, viewport: (f32, f32)) -> (El, cx::CxCore);
+    fn has_panic_fallback(&self) -> bool;
+    fn panic_fallback(&self, report: &super::PanicReport, cx: cx::CxCore, viewport: (f32, f32)) -> Option<(El, cx::CxCore)>;
 }
 
 /// Full app-state and hook driver for `RuntimeCore`'s frame, input, and commit pipelines.
@@ -55,34 +58,57 @@ pub(crate) trait AppDriver: ViewDriver {
     fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool;
     fn has_on_key(&self) -> bool;
     fn on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool;
+    fn has_on_key_capture(&self) -> bool;
+    fn on_key_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool;
     fn has_on_focus(&self) -> bool;
     fn on_focus(&mut self, focused: bool, tx: &mut Tx);
     fn has_on_mods(&self) -> bool;
     fn on_mods(&mut self, mods: crate::Mods, tx: &mut Tx) -> bool;
     fn has_on_visibility(&self) -> bool;
     fn on_visibility(&mut self, visible: bool, tx: &mut Tx);
+    fn has_on_file_drag(&self) -> bool;
+    fn on_file_drag(&mut self, active: bool, tx: &mut Tx);
     fn has_on_ime(&self) -> bool;
     fn on_ime(&mut self, ev: &Ime, tx: &mut Tx) -> bool;
     fn has_on_field_menu(&self) -> bool;
     fn on_field_menu(&mut self, req: crate::FieldMenuRequest, tx: &mut Tx);
     fn has_on_popup_menu(&self) -> bool;
     fn on_popup_menu(&mut self, req: crate::PopupMenuRequest, tx: &mut Tx);
+    #[cfg(feature = "hot")]
+    fn has_hot_setup(&self) -> bool;
+    #[cfg(feature = "hot")]
+    fn run_hot_setup(&mut self);
+    fn has_on_panic(&self) -> bool;
+    fn on_panic(&mut self, report: &super::PanicReport, tx: &mut Tx);
     fn playground(&self) -> Option<&dyn PlaygroundDriver>;
     fn playground_mut(&mut self) -> Option<&mut dyn PlaygroundDriver>;
     fn playground_apply(&mut self, clock: f64) -> bool;
     fn playground_typing(&self) -> bool;
     fn playground_played(&self) -> u64;
+    /// Records that app state `S` may have been mutated during this driver borrow so any peer
+    /// windows sharing `S` mark dirty and wake for the next frame.
+    fn notify_state_changed(&mut self) {}
 }
+
+type OnFileDrag<S> = std::rc::Rc<dyn Fn(&mut S, bool, &mut Tx)>;
 
 /// The non-public `S`-dependent hooks owned by [`super::Runtime<S>`] after the shared prefix.
 pub(crate) struct RuntimeHooks<S: 'static> {
     pub(crate) view: fn(&S, &mut Cx<S>) -> El,
     pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
+    pub(crate) on_key_capture: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_mods: Option<fn(&mut S, crate::Mods, &mut Tx)>,
     pub(crate) on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
+    pub(crate) on_file_drag: Option<OnFileDrag<S>>,
     pub(crate) on_ime: Option<fn(&mut S, &Ime, &mut Tx) -> bool>,
     pub(crate) on_field_menu: Option<fn(&mut S, crate::FieldMenuRequest, &mut Tx)>,
     pub(crate) on_popup_menu: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>,
+    #[cfg(feature = "hot")]
+    pub(crate) setup: Option<(fn(&mut S, super::Waker), super::Waker)>,
+    #[allow(clippy::type_complexity)]
+    pub(crate) panic_fallback: Option<std::rc::Rc<dyn Fn(&S, &super::PanicReport, &mut Cx<S>) -> El>>,
+    #[allow(clippy::type_complexity)]
+    pub(crate) on_panic: Option<std::rc::Rc<dyn Fn(&mut S, &super::PanicReport, &mut Tx)>>,
     pub(crate) playground: Option<Box<crate::playground::Live<S>>>,
 }
 
@@ -91,11 +117,17 @@ impl<S: 'static> RuntimeHooks<S> {
         Self {
             view,
             on_focus: None,
+            on_key_capture: None,
             on_mods: None,
             on_visibility: None,
+            on_file_drag: None,
             on_ime: None,
             on_field_menu: None,
             on_popup_menu: None,
+            #[cfg(feature = "hot")]
+            setup: None,
+            panic_fallback: None,
+            on_panic: None,
             playground: None,
         }
     }
@@ -113,6 +145,7 @@ pub(crate) struct AppRefMut<'a, S: 'static> {
     pub(crate) poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
     pub(crate) on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     pub(crate) hooks: &'a mut RuntimeHooks<S>,
+    pub(crate) state_mutated: Option<&'a mut bool>,
 }
 
 impl<'a, S: 'static> AppRef<'a, S> {
@@ -133,6 +166,15 @@ impl<'a, S: 'static> AppRef<'a, S> {
     }
 }
 
+impl<'a, S: 'static> AppRef<'a, S> {
+    fn panic_fallback_inner(self, report: &super::PanicReport, cx: cx::CxCore) -> Option<(El, cx::CxCore)> {
+        let fallback = self.hooks.panic_fallback.as_deref()?;
+        let mut cx = Cx { core: cx, _s: PhantomData };
+        let root = fallback(self.state, report, &mut cx);
+        Some((root, cx.core))
+    }
+}
+
 impl<S: 'static> ViewDriver for AppRef<'_, S> {
     fn states_ref(&self) -> StatesRef<'_> {
         AppRef { state: self.state, hooks: self.hooks }.states_ref_inner()
@@ -140,6 +182,14 @@ impl<S: 'static> ViewDriver for AppRef<'_, S> {
 
     fn view(&self, cx: cx::CxCore, viewport: (f32, f32)) -> (El, cx::CxCore) {
         AppRef { state: self.state, hooks: self.hooks }.view_inner(cx, viewport)
+    }
+
+    fn has_panic_fallback(&self) -> bool {
+        self.hooks.panic_fallback.is_some()
+    }
+
+    fn panic_fallback(&self, report: &super::PanicReport, cx: cx::CxCore, _viewport: (f32, f32)) -> Option<(El, cx::CxCore)> {
+        AppRef { state: self.state, hooks: self.hooks }.panic_fallback_inner(report, cx)
     }
 }
 
@@ -150,6 +200,14 @@ impl<S: 'static> ViewDriver for AppRefMut<'_, S> {
 
     fn view(&self, cx: cx::CxCore, viewport: (f32, f32)) -> (El, cx::CxCore) {
         AppRef { state: self.state, hooks: self.hooks }.view_inner(cx, viewport)
+    }
+
+    fn has_panic_fallback(&self) -> bool {
+        self.hooks.panic_fallback.is_some()
+    }
+
+    fn panic_fallback(&self, report: &super::PanicReport, cx: cx::CxCore, _viewport: (f32, f32)) -> Option<(El, cx::CxCore)> {
+        AppRef { state: self.state, hooks: self.hooks }.panic_fallback_inner(report, cx)
     }
 }
 
@@ -176,6 +234,19 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
 
     fn on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let Some(f) = self.on_key else { return false };
+        let state = match &mut self.hooks.playground {
+            Some(playground) => playground.key_state(self.state),
+            None => Some(&mut *self.state),
+        };
+        state.is_some_and(|state| app_call!(f, state, ev, tx))
+    }
+
+    fn has_on_key_capture(&self) -> bool {
+        self.hooks.on_key_capture.is_some()
+    }
+
+    fn on_key_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let Some(f) = self.hooks.on_key_capture else { return false };
         let state = match &mut self.hooks.playground {
             Some(playground) => playground.key_state(self.state),
             None => Some(&mut *self.state),
@@ -218,6 +289,16 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
         }
     }
 
+    fn has_on_file_drag(&self) -> bool {
+        self.hooks.on_file_drag.is_some()
+    }
+
+    fn on_file_drag(&mut self, active: bool, tx: &mut Tx) {
+        if let Some(f) = &self.hooks.on_file_drag {
+            f(self.state, active, tx);
+        }
+    }
+
     fn has_on_ime(&self) -> bool {
         self.hooks.on_ime.is_some()
     }
@@ -252,6 +333,28 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
         }
     }
 
+    #[cfg(feature = "hot")]
+    fn has_hot_setup(&self) -> bool {
+        self.hooks.setup.is_some()
+    }
+
+    #[cfg(feature = "hot")]
+    fn run_hot_setup(&mut self) {
+        if let Some((f, waker)) = &self.hooks.setup {
+            crate::hot::patched_or_original!("setup", *f, self.state, waker.clone());
+        }
+    }
+
+    fn has_on_panic(&self) -> bool {
+        self.hooks.on_panic.is_some()
+    }
+
+    fn on_panic(&mut self, report: &super::PanicReport, tx: &mut Tx) {
+        if let Some(f) = self.hooks.on_panic.clone() {
+            f(self.state, report, tx);
+        }
+    }
+
     fn playground(&self) -> Option<&dyn PlaygroundDriver> {
         self.hooks.playground.as_deref().map(crate::playground::Live::driver)
     }
@@ -272,6 +375,12 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
         match self.hooks.playground.as_deref() {
             Some(p) => p.played,
             None => 0,
+        }
+    }
+
+    fn notify_state_changed(&mut self) {
+        if let Some(flag) = self.state_mutated.as_deref_mut() {
+            *flag = true;
         }
     }
 }

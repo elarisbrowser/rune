@@ -20,9 +20,10 @@ use wgpu::custom::*;
 use rune_core::machine::Effects;
 
 use crate::lazy_init::{Effect, Event, Subresource, SubresourceRange};
-use super::encode::{MetalCommandBuffer, TextureCopy, buffer_to_texture, clear_subresource, is_full_mip, replace_texture};
+use super::encode::{MetalCommandBuffer, TextureCopy, buffer_to_texture, clear_subresource, is_full_mip, place, replace_texture};
 use super::resource::{BufferRaw, MetalBuffer, MetalTexture, TextureRaw};
 use super::surface::MetalOutput;
+use super::write_check::check_write;
 use super::{Obj, Shared};
 
 /// What a command buffer uses, kept alive until it completes, plus in-flight shared texture
@@ -120,8 +121,28 @@ pub(crate) struct State {
     uploads: Option<Uploads>,
     retire: VecDeque<Pending>,
     pub(super) callbacks: VecDeque<(u64, Callback)>,
+    /// Callbacks popped from `callbacks` and currently executing outside the state lock.
+    running: usize,
     frames: VecDeque<u64>,
     pub(super) spare: Vec<Keep>,
+}
+
+impl State {
+    /// Whether no submitted or held GPU work remains and no callbacks are queued or running.
+    fn queue_empty(&self) -> bool {
+        self.retire.is_empty() && self.held.is_none() && self.callbacks.is_empty() && self.running == 0
+    }
+}
+
+/// Decrements `State::running` when a dispatched callback returns or unwinds.
+struct RunningCallback<'a>(&'a Shared);
+
+impl Drop for RunningCallback<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.lock();
+        debug_assert!(st.running > 0);
+        st.running -= 1;
+    }
 }
 
 /// Lazy render-pass clears queued since the last submit, committed before `uploads` and any
@@ -152,7 +173,11 @@ fn completed(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> bool {
 
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("State").field("last", &self.last).field("held", &self.held.is_some()).finish_non_exhaustive()
+        f.debug_struct("State")
+            .field("last", &self.last)
+            .field("held", &self.held.is_some())
+            .field("running", &self.running)
+            .finish_non_exhaustive()
     }
 }
 
@@ -287,7 +312,13 @@ impl Shared {
     /// Releases what completed command buffers used and runs the callbacks waiting on them.
     /// One at a time, outside the lock: callbacks may call back into the device. Returns the
     /// value it retired up to.
-    pub(super) fn retire(&self) -> u64 { self.retire_inner(false) }
+    pub(super) fn retire(&self) -> u64 { self.retire_inner(false, true) }
+
+    /// Releases what completed command buffers used, as `retire` does, but leaves the callbacks
+    /// waiting on them queued for the next `Device::poll` or `Queue::submit`: for writes
+    /// (`Queue::write_buffer`, `Queue::write_texture`, `Staging`'s in-place writers) that only
+    /// need completed buffers' keep lists gone, whose caller may hold a lock a callback takes.
+    pub(super) fn reap(&self) -> u64 { self.retire_inner(false, false) }
 
     /// The front command buffer, taken off once complete (`check_unsignaled`: see
     /// `retire_inner`). One that failed loses the device under the same lock where the retired
@@ -313,8 +344,9 @@ impl Shared {
     /// Retires completed command buffers from the front of `st.retire`. When `check_unsignaled`
     /// is false, skips `cb.status()` on command buffers whose shared-event value has not yet
     /// signaled (a command buffer cannot complete before its signal); after `waitUntilCompleted`
-    /// it checks every entry so an errored buffer that skipped its signal still retires.
-    fn retire_inner(&self, check_unsignaled: bool) -> u64 {
+    /// it checks every entry so an errored buffer that skipped its signal still retires. Runs the
+    /// callbacks retired work owes only when `run_callbacks` (`reap` leaves them queued).
+    fn retire_inner(&self, check_unsignaled: bool, run_callbacks: bool) -> u64 {
         let signaled = if check_unsignaled { u64::MAX } else { self.event.signaledValue() };
         let mut emptied: Option<Keep> = None;
         let done = loop {
@@ -337,7 +369,7 @@ impl Shared {
             keep.clear();
             if keep.capacity() > 0 { emptied = Some(keep); }
         };
-        self.dispatch();
+        if run_callbacks { self.dispatch(); }
         done
     }
 
@@ -352,14 +384,20 @@ impl Shared {
             let (next, lost) = {
                 let mut st = self.lock();
                 let (retired, lost) = (st.retired, self.lost.lock().message.is_some());
-                let next = if st.callbacks.front().is_some_and(|(at, _)| lost || *at <= retired) { st.callbacks.pop_front() } else { None };
+                let next = if st.callbacks.front().is_some_and(|(at, _)| lost || *at <= retired) {
+                    st.running += 1;
+                    st.callbacks.pop_front()
+                } else {
+                    None
+                };
                 (next, lost)
             };
-            match next {
-                Some((_, Callback::Map(f))) => f(if lost { Err(wgpu::BufferAsyncError) } else { Ok(()) }),
-                Some((_, Callback::Done(f))) => f(),
-                Some((_, Callback::Lost(f, reason, message))) => f(reason, message),
-                None => break,
+            let Some((_, callback)) = next else { break };
+            let _running = RunningCallback(self);
+            match callback {
+                Callback::Map(f) => f(if lost { Err(wgpu::BufferAsyncError) } else { Ok(()) }),
+                Callback::Done(f) => f(),
+                Callback::Lost(f, reason, message) => f(reason, message),
             }
         }
     }
@@ -370,7 +408,7 @@ impl Shared {
             // still has callbacks to run, so the caller polls again.
             let done = self.retire();
             let st = self.lock();
-            let idle = done >= st.last && st.retire.is_empty() && st.held.is_none() && st.callbacks.is_empty();
+            let idle = done >= st.last && st.queue_empty();
             return Ok(if idle { wgpu::PollStatus::QueueEmpty } else { wgpu::PollStatus::Poll });
         };
         let last = {
@@ -385,8 +423,7 @@ impl Shared {
                 let done = self.retire();
                 if done < target { return Err(wgpu::PollError::Timeout); }
                 let st = self.lock();
-                let empty = st.retire.is_empty() && st.held.is_none() && st.callbacks.is_empty();
-                return Ok(if empty { wgpu::PollStatus::QueueEmpty } else { wgpu::PollStatus::WaitSucceeded });
+                return Ok(if st.queue_empty() { wgpu::PollStatus::QueueEmpty } else { wgpu::PollStatus::WaitSucceeded });
             }
             let ms = u64::try_from(t.as_millis()).unwrap_or(u64::MAX).max(1);
             if self.event.signaledValue() < target && !self.event.waitUntilSignaledValue_timeoutMS(target, ms) {
@@ -404,10 +441,9 @@ impl Shared {
             let Some(cb) = cb else { break };
             cb.waitUntilCompleted();
         }
-        self.retire_inner(true);
+        self.retire_inner(true, true);
         let st = self.lock();
-        let empty = st.retire.is_empty() && st.held.is_none() && st.callbacks.is_empty();
-        Ok(if empty { wgpu::PollStatus::QueueEmpty } else { wgpu::PollStatus::WaitSucceeded })
+        Ok(if st.queue_empty() { wgpu::PollStatus::QueueEmpty } else { wgpu::PollStatus::WaitSucceeded })
     }
 
     /// Waits until at most `IN_FLIGHT - 1` presented frames are still on the GPU.
@@ -472,7 +508,7 @@ impl Drop for Shared {
             let Some(cb) = cb else { break };
             cb.waitUntilCompleted();
         }
-        self.retire_inner(true);
+        self.retire_inner(true, true);
     }
 }
 
@@ -504,17 +540,21 @@ impl QueueInterface for MetalQueue {
         super::unsupported!("Queue::write_buffer_with")
     }
     fn write_texture(&self, dst: wgpu::TexelCopyTextureInfo<'_>, data: &[u8], layout: wgpu::TexelCopyBufferLayout, size: wgpu::Extent3d) {
-        let data = &data[layout.offset as usize..];
-        if data.is_empty() || size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 { return }
         let texture = dst.texture.as_custom::<MetalTexture>().expect("a Metal texture").raw.clone();
-        let layout = wgpu::TexelCopyBufferLayout { offset: 0, ..layout };
+        let span = match check_write(place(&dst, &texture), size, layout, data.len()) {
+            Ok(Some(span)) => span,
+            Ok(None) => return,
+            Err(err) => panic!("Queue::write_texture: invalid write ({err:?}), which wgpu reports as a validation error"),
+        };
         if dst.aspect == wgpu::TextureAspect::All
             && self.0.recording.load(Ordering::Acquire) == 0
             && texture.is_idle(&self.0)
         {
-            replace_texture(&texture, dst.mip_level, dst.origin, data, layout, size);
+            replace_texture(&texture, dst.mip_level, dst.origin, data, span, size);
             return;
         }
+        let data = &data[span.bytes()];
+        let span = span.rebased();
         if let Some(lazy) = &texture.lazy_init && lazy.has_uninit() {
             let range = SubresourceRange {
                 base_mip: dst.mip_level,
@@ -532,7 +572,7 @@ impl QueueInterface for MetalQueue {
         let staging = Arc::new(BufferRaw::with_bytes(&self.0, data, Some("rune metal write_texture")));
         let uses = texture.uses.clone();
         self.0.upload(
-            |blit| buffer_to_texture(blit, &staging.raw, layout, TextureCopy { texture: &texture, aspect: dst.aspect, mip: dst.mip_level, origin: dst.origin }, size),
+            |blit| buffer_to_texture(blit, &staging.raw, span, TextureCopy { texture: &texture, aspect: dst.aspect, mip: dst.mip_level, origin: dst.origin }, size),
             [staging.clone() as _, texture.clone() as _],
             uses.as_ref(),
         );

@@ -13,7 +13,7 @@ use wasm_bindgen::{JsCast, JsValue, prelude::*};
 use super::web_math::cpu_canvas::{
     NeedsGpuLogMask, WebCpuNeedsGpuAction, classify_cpu_needs_gpu, dirty_rect_row_slice,
 };
-use crate::render::cpu_boot::{CpuPainter, HalfRounding, NeedsGpu, Scene, Target};
+use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene, Target};
 use crate::runtime::RuntimeCore;
 
 #[wasm_bindgen(module = "/src/platform/web/cpu_canvas.js")]
@@ -29,6 +29,7 @@ extern "C" {
         rw: u32,
         rh: u32,
         measure: bool,
+        transparent: bool,
     ) -> Result<f64, JsValue>;
 }
 
@@ -37,6 +38,7 @@ pub(super) struct CpuCanvas {
     canvas: web_sys::HtmlCanvasElement,
     ctx: web_sys::CanvasRenderingContext2d,
     painter: CpuPainter,
+    transparent: bool,
     /// The frame painted last, `size.0 * 4` bytes a row, B, G, R, A.
     buffer: Vec<u8>,
     size: (u32, u32),
@@ -51,8 +53,6 @@ pub(super) struct CpuCanvas {
     last_degraded: bool,
     /// Once-per-reason console warning mask for `NeedsGpu` degradation or hold events.
     logged_needs_gpu: NeedsGpuLogMask,
-    /// How the GPU that takes over rounds half floats: once it exists, its own.
-    pub(super) half: HalfRounding,
 }
 
 /// What a CPU frame cost, for a page that asks (`globalThis.__runeCpuFrames`, an array a
@@ -79,7 +79,7 @@ thread_local! {
 
 impl CpuCanvas {
     /// A 2D canvas laid out exactly as `over` (the GPU's), drawn under it and taking no input.
-    pub(super) fn under(over: &web_sys::HtmlCanvasElement) -> Option<CpuCanvas> {
+    pub(super) fn under(over: &web_sys::HtmlCanvasElement, transparent: bool) -> Option<CpuCanvas> {
         let document = over.owner_document()?;
         let canvas: web_sys::HtmlCanvasElement = document.create_element("canvas").ok()?.dyn_into().ok()?;
         let css = over.style().css_text();
@@ -89,7 +89,7 @@ impl CpuCanvas {
         canvas.set_attribute("data-rune-cpu", "").ok();
         over.parent_node()?.insert_before(&canvas, Some(over)).ok()?;
         let options = js_sys::Object::new();
-        js_sys::Reflect::set(&options, &"alpha".into(), &JsValue::FALSE).ok();
+        js_sys::Reflect::set(&options, &"alpha".into(), &JsValue::from_bool(transparent)).ok();
         let ctx: web_sys::CanvasRenderingContext2d = canvas.get_context_with_context_options("2d", &options).ok()??.dyn_into().ok()?;
         ctx.set_image_smoothing_enabled(false);
         Some(CpuCanvas {
@@ -97,12 +97,12 @@ impl CpuCanvas {
             canvas,
             ctx,
             painter: CpuPainter::new(1),
+            transparent,
             buffer: Vec::new(),
             size: (0, 0),
             image: None,
             last_degraded: false,
             logged_needs_gpu: NeedsGpuLogMask::default(),
-            half: HalfRounding::default(),
         })
     }
 
@@ -129,6 +129,7 @@ impl CpuCanvas {
     /// of freezing frames; non-degradable reasons (`SlugText`, `OutlineGlyph`, `UnknownKind`,
     /// `Target`) log once, leave the last frame up, and return `Err(reason)`.
     pub(super) fn paint(&mut self, rt: &mut RuntimeCore, size: (u32, u32)) -> Result<Cost, NeedsGpu> {
+        debug_assert_eq!(rt.renderer_kind(), crate::RendererKind::Cpu);
         let (w, h) = (size.0.max(1), size.1.max(1));
         if self.size != (w, h) {
             self.sync_bounds();
@@ -148,12 +149,14 @@ impl CpuCanvas {
         let start = crate::time::Instant::now();
         self.painter.fill_masks(&mut rt.text.atlas);
         let filled = crate::time::Instant::now();
-        let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color())
+        let mut scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color())
             .srgb_blend(rt.srgb_blend())
             .fade_stops(rt.fade_stops())
             .native_surfaces(!rt.surfaces.is_empty())
-            .half_rounding(self.half)
             .font_smoothing(rt.font_smoothing());
+        if self.transparent {
+            scene = scene.lcd(false);
+        }
         let (painted, degraded) = match self.painter.paint(&scene, &mut Target::new(&mut self.buffer, w, h)) {
             Ok(painted) => (painted, false),
             Err(reason) => match classify_cpu_needs_gpu(reason) {
@@ -207,23 +210,25 @@ impl CpuCanvas {
         let plan = self.painter.upload_plan(&painted, (w, h));
         // When the frame scrolled cleanly, shift the moved region inside the opaque 2D canvas
         // directly (exact 1:1 copy without readback or putImageData) and upload only the dirty
-        // tiles; fall back to uploading `painted.rects` if the self-blit fails.
+        // tiles; skip on transparent canvases where `source-over` drawImage would composite over
+        // prior pixels instead of replacing them, or if the self-blit fails.
         let rects = match plan.blit {
             Some(b)
-                if self
-                    .ctx
-                    .draw_image_with_html_canvas_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
-                        &self.canvas,
-                        f64::from(b.src_x),
-                        f64::from(b.src_y),
-                        f64::from(b.width),
-                        f64::from(b.height),
-                        f64::from(b.dst_x),
-                        f64::from(b.dst_y),
-                        f64::from(b.width),
-                        f64::from(b.height),
-                    )
-                    .is_ok() => plan.uploads,
+                if !self.transparent
+                    && self
+                        .ctx
+                        .draw_image_with_html_canvas_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+                            &self.canvas,
+                            f64::from(b.src_x),
+                            f64::from(b.src_y),
+                            f64::from(b.width),
+                            f64::from(b.height),
+                            f64::from(b.dst_x),
+                            f64::from(b.dst_y),
+                            f64::from(b.width),
+                            f64::from(b.height),
+                        )
+                        .is_ok() => plan.uploads,
             _ => &painted.rects,
         };
         let measure = stats_wanted();
@@ -242,6 +247,7 @@ impl CpuCanvas {
                     upload.rw,
                     upload.rh,
                     measure,
+                    self.transparent,
                 ) {
                     swizzle_ms += ms;
                 }
@@ -266,6 +272,19 @@ impl CpuCanvas {
 
     /// Whether the most recently painted CPU frame used degraded fallback mode.
     pub(super) fn last_degraded(&self) -> bool { self.last_degraded }
+
+    /// Fulfills any pending `Tx::capture_subtree` requests on this CPU canvas painter.
+    pub(super) fn capture_pending_subtrees(&mut self, rt: &mut crate::runtime::RuntimeCore) -> bool {
+        if !rt.has_pending_subtree_captures() {
+            return false;
+        }
+        let requests = rt.take_subtree_captures();
+        for (id, key) in requests {
+            let res = self.painter.capture_subtree_core(rt, &key);
+            rt.resolve_subtree_capture(id, res);
+        }
+        true
+    }
 
     /// The frame painted last: B, G, R, A, `size.0 * 4` bytes a row.
     pub(super) fn pixels(&self) -> &[u8] { &self.buffer }

@@ -12,7 +12,8 @@ use std::marker::PhantomData;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{InlineBox, InlineBoxRun, RichLayoutOptions, Span, TextSystem};
+use super::fonts::script_fonts::ScriptFallbackMap;
+use super::{InlineBox, InlineBoxRun, RichLayoutOptions, Span, SpanStyle, TextSystem};
 
 mod ink;
 pub use ink::{TextInk, ink};
@@ -40,6 +41,7 @@ struct Fonts {
     fonts: Vec<&'static [u8]>,
     families: (String, String),
     emoji_family: Option<String>,
+    script_fallbacks: ScriptFallbackMap,
     /// Zero for the process-wide state; a thread's own [`THREAD_FONTS`] or a [`with_families`] /
     /// [`with_fonts`] scope's own non-zero number otherwise.
     scope: u64,
@@ -149,6 +151,7 @@ fn ensure_fonts(slot: &mut Option<Fonts>) -> &mut Fonts {
         fonts: Vec::new(),
         families: ("Inter".to_owned(), "ui-monospace".to_owned()),
         emoji_family: None,
+        script_fallbacks: ScriptFallbackMap::new(),
         scope: 0,
     })
 }
@@ -158,14 +161,18 @@ fn apply_fonts(
     fonts: &[&'static [u8]],
     families: (&str, &str),
     emoji_family: Option<&str>,
+    script_fallbacks: &ScriptFallbackMap,
     preferred_fg: Option<u64>,
     new_scope: impl FnOnce() -> u64,
 ) -> u64 {
     let same_fonts = slot.as_ref().is_some_and(|f| f.fonts == fonts);
     if same_fonts
-        && slot
-            .as_ref()
-            .is_some_and(|f| f.families.0 == families.0 && f.families.1 == families.1 && f.emoji_family.as_deref() == emoji_family)
+        && slot.as_ref().is_some_and(|f| {
+            f.families.0 == families.0
+                && f.families.1 == families.1
+                && f.emoji_family.as_deref() == emoji_family
+                && f.script_fallbacks == *script_fallbacks
+        })
     {
         return slot.as_ref().expect("same_fonts implies Some").fonts_generation;
     }
@@ -177,27 +184,41 @@ fn apply_fonts(
     let scope = slot.as_ref().map_or_else(new_scope, |f| f.scope);
     let families = (families.0.to_owned(), families.1.to_owned());
     let emoji_family = emoji_family.map(str::to_owned);
-    *slot = Some(Fonts { generation, fonts_generation, fonts: fonts.to_vec(), families, emoji_family, scope });
+    *slot = Some(Fonts {
+        generation,
+        fonts_generation,
+        fonts: fonts.to_vec(),
+        families,
+        emoji_family,
+        script_fallbacks: script_fallbacks.clone(),
+        scope,
+    });
     fonts_generation
 }
 
 /// Called by every [`TextSystem::new`]; the next measurement uses these fonts.
 pub(crate) fn note_fonts(fonts: &[&'static [u8]], families: (&str, &str)) {
-    note_fonts_with_emoji(fonts, families, None);
+    let (_, scripts) = super::fonts::script_fonts::chosen_snapshot();
+    note_fonts_with_emoji(fonts, families, None, &scripts);
 }
 
-/// Called by [`TextSystem::for_window`]; the next measurement uses these fonts, families, and
-/// chosen emoji family without double-bumping `font_epoch`.
-pub(crate) fn note_fonts_with_emoji(fonts: &[&'static [u8]], families: (&str, &str), emoji_family: Option<&str>) {
+/// Called by [`TextSystem::for_window`]; the next measurement uses these fonts, families,
+/// chosen emoji family, and script fallbacks without double-bumping `font_epoch`.
+pub(crate) fn note_fonts_with_emoji(
+    fonts: &[&'static [u8]],
+    families: (&str, &str),
+    emoji_family: Option<&str>,
+    script_fallbacks: &ScriptFallbackMap,
+) {
     if OVERRIDE.with_borrow(Option::is_some) {
         OVERRIDE.with_borrow_mut(|slot| {
-            apply_fonts(slot, fonts, families, emoji_family, None, || 0);
+            apply_fonts(slot, fonts, families, emoji_family, script_fallbacks, None, || 0);
         });
         return;
     }
-    let global_fg = with_global(|slot| apply_fonts(slot, fonts, families, emoji_family, None, || 0));
+    let global_fg = with_global(|slot| apply_fonts(slot, fonts, families, emoji_family, script_fallbacks, None, || 0));
     THREAD_FONTS.with_borrow_mut(|slot| {
-        apply_fonts(slot, fonts, families, emoji_family, Some(global_fg), || SCOPES.fetch_add(1, Ordering::Relaxed));
+        apply_fonts(slot, fonts, families, emoji_family, script_fallbacks, Some(global_fg), || SCOPES.fetch_add(1, Ordering::Relaxed));
     });
 }
 
@@ -239,6 +260,31 @@ pub(crate) fn note_emoji_family(emoji_family: Option<&str>) {
         if f.emoji_family.as_deref() != emoji_family {
             f.generation += 1;
             f.emoji_family = emoji_family.map(str::to_owned);
+        }
+    });
+}
+
+fn apply_script_fallbacks_slot(slot: &mut Option<Fonts>, map: &ScriptFallbackMap) {
+    let Some(f) = slot.as_mut() else { return };
+    if f.script_fallbacks != *map {
+        f.generation += 1;
+        f.script_fallbacks = map.clone();
+    }
+}
+
+/// Called by [`TextSystem::set_script_fallback`] / [`crate::set_script_fonts`]; the next
+/// measurement uses these per-script fallback families.
+pub(crate) fn note_script_fallbacks(map: &ScriptFallbackMap) {
+    if OVERRIDE.with_borrow(Option::is_some) {
+        OVERRIDE.with_borrow_mut(|slot| apply_script_fallbacks_slot(slot, map));
+        return;
+    }
+    THREAD_FONTS.with_borrow_mut(|slot| apply_script_fallbacks_slot(slot, map));
+    with_global(|slot| {
+        let f = ensure_fonts(slot);
+        if f.script_fallbacks != *map {
+            f.generation += 1;
+            f.script_fallbacks = map.clone();
         }
     });
 }
@@ -287,7 +333,9 @@ pub struct FamiliesGuard {
 impl Drop for FamiliesGuard {
     fn drop(&mut self) {
         let previous = self.previous.take();
-        let _restored = OVERRIDE.try_with(|o| *o.borrow_mut() = previous);
+        // Fails only while this thread's locals are torn down: no measure can read the
+        // override after that, so there is nothing to restore.
+        OVERRIDE.try_with(|o| *o.borrow_mut() = previous).ok();
     }
 }
 
@@ -331,6 +379,7 @@ pub fn with_families(sans: &str, mono: &str) -> FamiliesGuard {
             fonts: f.fonts.clone(),
             families: (sans.to_owned(), mono.to_owned()),
             emoji_family: f.emoji_family.clone(),
+            script_fallbacks: f.script_fallbacks.clone(),
             scope,
         }
     });
@@ -349,7 +398,9 @@ pub struct FontsGuard {
 impl Drop for FontsGuard {
     fn drop(&mut self) {
         let previous = self.previous.take();
-        let _restored = OVERRIDE.try_with(|o| *o.borrow_mut() = previous);
+        // Fails only while this thread's locals are torn down: no measure can read the
+        // override after that, so there is nothing to restore.
+        OVERRIDE.try_with(|o| *o.borrow_mut() = previous).ok();
     }
 }
 
@@ -390,6 +441,7 @@ pub fn with_fonts(fonts: &[&'static [u8]], families: (&str, &str)) -> FontsGuard
         fonts: fonts.to_vec(),
         families: (families.0.to_owned(), families.1.to_owned()),
         emoji_family: None,
+        script_fallbacks: ScriptFallbackMap::new(),
         scope,
     };
     let previous = OVERRIDE.with_borrow_mut(|o| o.replace(seeded));
@@ -443,8 +495,21 @@ pub fn measure_with(
     max_width: Option<f32>,
     options: RichLayoutOptions,
 ) -> (f32, f32) {
+    measure_styled(text, spans, &[], style, max_width, options)
+}
+
+/// Like [`measure_with`], applying per-range [`SpanStyle`] font family and OpenType feature
+/// overrides (matching `El::span_family` / `El::span_features` / `El::span_style`).
+pub fn measure_styled(
+    text: &str,
+    spans: &[Span],
+    span_styles: &[SpanStyle],
+    style: TextStyle,
+    max_width: Option<f32>,
+    options: RichLayoutOptions,
+) -> (f32, f32) {
     with_text(|t| {
-        let l = t.layout_rich_with(text, spans, style, 1.0, max_width, options);
+        let l = t.layout_rich_styled(text, spans, span_styles, style, 1.0, max_width, options);
         // Spaces hanging past a wrapped line's end take no room, as the runtime measures them.
         let w = if max_width.is_some() { l.width() } else { l.full_width() };
         (crate::text_width(w), super::line_metrics::spec_height(&l, style, 1.0, true))
@@ -569,22 +634,24 @@ pub(super) fn with_text<R>(f: impl FnOnce(&mut TextSystem) -> R) -> R {
         let current = font_epoch();
         if m.as_ref().is_none_or(|m| m.generation != current) {
             let faces = crate::fonts::full_faces::count() as u64;
-            let (base_epoch, fonts_generation, fonts, (sans, mono), emoji_family) = with_state(|slot| {
+            let (base_epoch, fonts_generation, fonts, (sans, mono), emoji_family, script_fallbacks) = with_state(|slot| {
                 let f = ensure_fonts(slot);
-                (epoch_of(f), f.fonts_generation, f.fonts.clone(), f.families.clone(), f.emoji_family.clone())
+                (epoch_of(f), f.fonts_generation, f.fonts.clone(), f.families.clone(), f.emoji_family.clone(), f.script_fallbacks.clone())
             });
             let epoch = combine_face_epoch(base_epoch, faces);
             match m.as_mut() {
-                // Only the families, emoji family, or runtime-added faces changed: the loaded fonts stay.
+                // Only the families, emoji family, script fallbacks, or runtime-added faces changed: the loaded fonts stay.
                 Some(m) if m.fonts_generation == fonts_generation => {
                     m.text.follow_full_faces();
                     m.text.apply_families(&sans, &mono);
                     m.text.apply_emoji_family(emoji_family.as_deref());
+                    m.text.apply_script_fallbacks(&script_fallbacks);
                     m.generation = epoch;
                 }
                 _ => {
                     let mut text = TextSystem::new_local(&fonts, (&sans, &mono));
                     text.apply_emoji_family(emoji_family.as_deref());
+                    text.apply_script_fallbacks(&script_fallbacks);
                     *m = Some(Measurer { generation: epoch, fonts_generation, text, calls: 0 });
                 }
             }
@@ -599,472 +666,4 @@ pub(super) fn with_text<R>(f: impl FnOnce(&mut TextSystem) -> R) -> R {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn measures_text_and_wraps() {
-        let _guard = with_fonts(&[], ("Inter", "ui-monospace"));
-        let style = TextStyle::new(14.0, 400.0);
-        let (w, h) = measure("Hello world", &[], style, None);
-        assert!(w > 50.0 && h >= 17.0, "{w} {h}");
-        let (min, tall) = measure("Hello world", &[], style, Some(0.0));
-        assert!(min < w && tall > h, "min-content breaks at every opportunity: {min} {tall}");
-        let mut bold = Span::new(0, 5);
-        bold.weight = Some(700.0);
-        assert!(measure("Hello world", &[bold], style, None).0 > w);
-    }
-
-    #[test]
-    fn content_widths_matches_cached_layouts_and_caches_nothing() {
-        let style = TextStyle::new(14.0, 400.0);
-        let mut mono = Span::new(0, 10);
-        mono.mono = true;
-        let mut bold = Span::new(11, 16);
-        bold.weight = Some(700.0);
-        let cases: &[(&str, &[Span])] = &[
-            ("", &[]),
-            ("Key", &[]),
-            ("Verified invariant for row 42 in section 7", &[]),
-            ("key_12_3   Title with spaces", &[mono, bold]),
-            ("unbreakable_super_long_identifier_token", &[]),
-            ("a\tb\tc", &[]),
-        ];
-
-        let mut text = TextSystem::default();
-        let mut ref_text = TextSystem::default();
-        for &(s, spans) in cases {
-            let shaped0 = text.shaped;
-            let got = lend(&mut text, || content_widths(s, spans, style));
-            let want_min = ref_text.layout_rich_with(s, spans, style, 1.0, Some(0.0), RichLayoutOptions::default()).width();
-            let want_max = ref_text.layout_rich_with(s, spans, style, 1.0, None, RichLayoutOptions::default()).width();
-            assert_eq!(got.0.to_bits(), want_min.to_bits(), "min-content width mismatch for {s:?}: {got:?} vs ({want_min}, {want_max})");
-            assert_eq!(got.1.to_bits(), want_max.to_bits(), "max-content width mismatch for {s:?}: {got:?} vs ({want_min}, {want_max})");
-            assert_eq!(text.cached_layout_count(), 0, "content_widths must not insert into TextSystem::layouts for {s:?}");
-            assert_eq!(text.shaped - shaped0, 1, "content_widths must shape once for {s:?}");
-        }
-    }
-
-    #[test]
-    fn wrap_anywhere_measures_a_long_token_onto_more_lines() {
-        let _guard = with_fonts(&[], ("Inter", "ui-monospace"));
-        let style = TextStyle::new(14.0, 400.0);
-        let link = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        let (plain_w, plain_h) = measure(link, &[], style, Some(120.0));
-        let (w, h) = measure_with(link, &[], style, Some(120.0), RichLayoutOptions::new().wrap_anywhere());
-        assert!(plain_w > 120.0, "without wrap_anywhere the token runs past the width: {plain_w}");
-        assert!(w <= 120.0 && h > plain_h * 2.0, "{w} {h} vs {plain_w} {plain_h}");
-        assert_eq!(measure(link, &[], style, Some(120.0)), measure_with(link, &[], style, Some(120.0), RichLayoutOptions::new()));
-    }
-
-    #[test]
-    fn lend_uses_lent_text_system_and_restores_on_return_and_panic() {
-        let style = TextStyle::new(14.0, 400.0);
-        let mut text = TextSystem::default();
-        assert_eq!(text.shaped, 0);
-
-        let (w, h) = lend(&mut text, || measure("Lend normal return", &[], style, None));
-        assert!(w > 50.0 && h >= 17.0, "{w} {h}");
-        assert!(text.shaped > 0, "measure inside lend should shape on the lent TextSystem");
-        let after_normal = text.shaped;
-
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            lend(&mut text, || {
-                let _ = measure("Lend panic unwind", &[], style, None);
-                panic!("boom");
-            });
-        }));
-        assert!(panicked.is_err());
-        assert!(text.shaped > after_normal, "lent TextSystem must be restored intact after panic unwind");
-        assert!(LENT.with_borrow(Option::is_none), "LENT slot must be cleared after unwind");
-        // Subsequent measure and lend still work cleanly.
-        let after_panic = text.shaped;
-        let _ = lend(&mut text, || measure("Lend after panic", &[], style, None));
-        assert!(text.shaped > after_panic);
-    }
-
-    #[test]
-    fn lend_nests_and_restores_outer_on_return_and_panic() {
-        let style = TextStyle::new(14.0, 400.0);
-        let mut outer = TextSystem::default();
-        let mut inner = TextSystem::default();
-
-        lend(&mut outer, || {
-            let _ = measure("Outer before", &[], style, None);
-            lend(&mut inner, || {
-                let _ = measure("Inner normal", &[], style, None);
-            });
-            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                lend(&mut inner, || {
-                    let _ = measure("Inner panic", &[], style, None);
-                    panic!("inner boom");
-                });
-            }));
-            assert!(caught.is_err());
-            let _ = measure("Outer after", &[], style, None);
-        });
-
-        assert!(outer.shaped >= 2, "outer should receive both outer measures: {}", outer.shaped);
-        assert!(inner.shaped >= 2, "inner should receive both inner measures: {}", inner.shaped);
-        assert!(LENT.with_borrow(Option::is_none));
-    }
-
-    #[test]
-    fn with_text_reentrancy_and_override_bypass_lent() {
-        let style = TextStyle::new(14.0, 400.0);
-        let mut text = TextSystem::default();
-        let mut saw_nested = false;
-
-        lend(&mut text, || {
-            with_text(|outer| {
-                let before = outer.shaped;
-                // Re-entrant call sees active RefCell borrow and falls back to MEASURER without panicking.
-                let (w, _) = measure("Reentrant fallback", &[], style, None);
-                assert!(w > 50.0);
-                assert_eq!(outer.shaped, before, "re-entrant measure must not touch actively borrowed lent system");
-                saw_nested = true;
-            });
-            // A `with_families` override bypasses LENT without disturbing it.
-            let _guard = with_families("Inter", "IBM Plex Mono");
-            let (w, _) = measure("Override bypass", &[], style, None);
-            assert!(w > 50.0);
-        });
-
-        assert!(saw_nested);
-        assert_eq!(text.shaped, 0, "neither re-entrant nor overridden measure should shape on lent text");
-        assert!(LENT.with_borrow(Option::is_none));
-    }
-
-    #[test]
-    fn with_text_does_not_tag_measurer_with_newer_fonts_generation() {
-        const PLEX: &[u8] = include_bytes!("../../rune/assets/IBMPlexMono-Regular.ttf");
-        let base = crate::fonts::default_fonts::DEFAULT_FONTS;
-        let with_plex = [base[0], base[1], base[2], PLEX];
-        let mono_style = TextStyle::new(14.0, 400.0).mono();
-        let expected_plex = TextSystem::new(&with_plex, ("Inter", "IBM Plex Mono"))
-            .layout_rich("iiiiiiiiii", &[], mono_style, 1.0, None)
-            .full_width();
-
-        // Race a thread building its measurer from default fonts against another thread registering
-        // a new font set. The measurer must never be tagged with the newer fonts_generation while
-        // still holding the older fonts.
-        for round in 0..24 {
-            note_fonts(&[], ("Inter", "Inter"));
-            let start = std::sync::Arc::new(std::sync::Barrier::new(2));
-            let done = std::sync::Arc::new(std::sync::Barrier::new(2));
-            let writer_start = start.clone();
-            let writer_done = done.clone();
-            let writer = std::thread::spawn(move || {
-                writer_start.wait();
-                // Spin-wait (Windows sleep has coarse ~1-15ms granularity) so the update lands
-                // right inside TextSystem construction across rounds.
-                let delay = std::time::Duration::from_micros((round % 16) * 40);
-                let t0 = rune_core::time::now();
-                while t0.elapsed() < delay {
-                    std::hint::spin_loop();
-                }
-                note_fonts(&with_plex, ("Inter", "IBM Plex Mono"));
-                let fg = with_global(|f| f.as_ref().map(|f| f.fonts_generation)).unwrap_or(0);
-                let ep = combine_face_epoch(
-                    GLOBAL_EPOCH.load(Ordering::Acquire),
-                    crate::fonts::full_faces::count() as u64,
-                );
-                writer_done.wait();
-                (fg, ep)
-            });
-
-            let reader = std::thread::spawn(move || {
-                start.wait();
-                with_text(|_| {});
-                done.wait();
-                let snapshot = MEASURER.with_borrow_mut(|m| {
-                    let m = m.as_mut().expect("measurer set");
-                    (m.generation, m.fonts_generation, m.text.font_cx.collection.family_id("IBM Plex Mono").is_some())
-                });
-                let _guard = with_families("Inter", "IBM Plex Mono");
-                let override_has_plex = with_state(|f| f.as_ref().is_some_and(|f| f.fonts == with_plex));
-                let adv = advance("iiiiiiiiii", mono_style);
-                let after_has_plex = with_text(|t| t.font_cx.collection.family_id("IBM Plex Mono").is_some());
-                (snapshot, override_has_plex, adv, after_has_plex)
-            });
-
-            let (plex_fg, plex_epoch) = writer.join().unwrap();
-            let ((m_gen, m_fg, before_has_plex), override_has_plex, adv, after_has_plex) = reader.join().unwrap();
-            if !before_has_plex {
-                assert_ne!(
-                    m_fg, plex_fg,
-                    "round {round}: measurer loaded older fonts but was tagged with newer fonts_generation {plex_fg}",
-                );
-                assert_ne!(
-                    m_gen, plex_epoch,
-                    "round {round}: measurer loaded older fonts but was tagged with newer epoch {plex_epoch}",
-                );
-            }
-            if override_has_plex {
-                assert!(after_has_plex, "round {round}: measurer kept stale fonts after with_families");
-                assert_eq!(adv, expected_plex, "round {round}: advance measured stale fonts");
-            }
-        }
-        note_fonts(&[], ("Inter", "ui-monospace"));
-    }
-
-    #[test]
-    fn scoped_fonts_generations_do_not_collide_across_guards() {
-        const PLEX: &[u8] = include_bytes!("../../rune/assets/IBMPlexMono-Regular.ttf");
-        let base = crate::fonts::default_fonts::DEFAULT_FONTS;
-        let with_plex = [base[0], base[1], base[2], PLEX];
-
-        {
-            let _g1 = with_families("Inter", "Inter");
-            note_fonts(&with_plex, ("Inter", "IBM Plex Mono"));
-            let has_plex = with_text(|t| t.font_cx.collection.family_id("IBM Plex Mono").is_some());
-            assert!(has_plex);
-        }
-        {
-            let _g2 = with_families("Inter", "Inter");
-            note_fonts(&[base[0]], ("Inter", "Inter"));
-            let has_plex = with_text(|t| t.font_cx.collection.family_id("IBM Plex Mono").is_some());
-            assert!(!has_plex, "second guard loaded different fonts and must not reuse the first guard's measurer");
-        }
-    }
-
-    #[test]
-    fn thread_keeps_its_own_text_system_fonts_across_other_threads() {
-        const PLEX: &[u8] = include_bytes!("../../rune/assets/IBMPlexMono-Regular.ttf");
-        let style = TextStyle::new(14.0, 400.0);
-        let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let done = std::sync::Arc::new(std::sync::Barrier::new(2));
-
-        let r1 = ready.clone();
-        let d1 = done.clone();
-        let plex_thread = std::thread::spawn(move || {
-            let _mine = TextSystem::new(&[PLEX], ("IBM Plex Mono", "IBM Plex Mono"));
-            let before = measure("Last 12 weeks", &[], style, None).0;
-            let epoch_before = font_epoch();
-            r1.wait();
-            d1.wait();
-            let after = measure("Last 12 weeks", &[], style, None).0;
-            let epoch_after = font_epoch();
-            (before, after, epoch_before, epoch_after)
-        });
-
-        let inter_thread = std::thread::spawn(move || {
-            ready.wait();
-            let mut other = TextSystem::default();
-            let inter_w = measure("Last 12 weeks", &[], style, None).0;
-            let other_epoch = font_epoch();
-            other.set_families("Inter", "Inter");
-            let after_switch = measure("Last 12 weeks", &[], style, None).0;
-            let switched_epoch = font_epoch();
-            done.wait();
-            (inter_w, after_switch, other_epoch, switched_epoch)
-        });
-
-        let (before, after, epoch_before, epoch_after) = plex_thread.join().unwrap();
-        let (inter_w, after_switch, other_epoch, switched_epoch) = inter_thread.join().unwrap();
-        assert_ne!(before, inter_w, "custom font and default Inter must measure differently");
-        assert_eq!(before, after, "another thread's TextSystem changed this thread's measure");
-        assert_eq!(epoch_before, epoch_after, "another thread's TextSystem changed this thread's font_epoch");
-        assert_eq!(inter_w, after_switch, "other thread kept measuring in Inter");
-        assert_ne!(other_epoch, switched_epoch, "other thread's set_families moved its own font_epoch");
-    }
-
-    #[test]
-    fn thread_fonts_preserve_scope_and_seed_with_families() {
-        const PLEX: &[u8] = include_bytes!("../../rune/assets/IBMPlexMono-Regular.ttf");
-        let base = crate::fonts::default_fonts::DEFAULT_FONTS;
-        let with_plex = [base[0], base[1], base[2], PLEX];
-        let mono_style = TextStyle::new(14.0, 400.0).mono();
-
-        std::thread::spawn(move || {
-            let _ts1 = TextSystem::new(&with_plex, ("Inter", "Inter"));
-            let inter_w = measure("iiiiiiiiii", &[], mono_style, None).0;
-            let (scope1, fg1) = THREAD_FONTS.with_borrow(|t| {
-                let f = t.as_ref().expect("THREAD_FONTS set");
-                (f.scope, f.fonts_generation)
-            });
-            assert_ne!(scope1, 0, "THREAD_FONTS must get a non-zero scope");
-
-            // Another thread overwrites process-wide FONTS with defaults (no IBM Plex Mono).
-            std::thread::spawn(|| drop(TextSystem::default())).join().unwrap();
-
-            // Re-noting the same font slices with new families preserves scope and fonts_generation
-            // so MEASURER updates families without rebuilding its TextSystem.
-            let _ts2 = TextSystem::new(&with_plex, ("Inter", "IBM Plex Mono"));
-            let (scope2, fg2) = THREAD_FONTS.with_borrow(|t| {
-                let f = t.as_ref().expect("THREAD_FONTS set");
-                (f.scope, f.fonts_generation)
-            });
-            assert_eq!(scope1, scope2, "THREAD_FONTS keeps its scope across rebuilds");
-            assert_eq!(fg1, fg2, "matching font slices reuse fonts_generation");
-            let plex_w = measure("iiiiiiiiii", &[], mono_style, None).0;
-            assert_ne!(plex_w, inter_w, "same thread's new families took effect");
-
-            // with_families seeds from this thread's THREAD_FONTS (still containing PLEX), not global FONTS.
-            let _fam = with_families("Inter", "IBM Plex Mono");
-            let has_plex = with_text(|t| t.font_cx.collection.family_id("IBM Plex Mono").is_some());
-            assert!(has_plex, "with_families must preserve this thread's fonts");
-            assert_eq!(measure("iiiiiiiiii", &[], mono_style, None).0, plex_w);
-        })
-        .join()
-        .unwrap();
-    }
-
-    #[test]
-    fn with_fonts_isolates_nests_traps_and_restores() {
-        const PLEX: &[u8] = include_bytes!("../../rune/assets/IBMPlexMono-Regular.ttf");
-        let base = crate::fonts::default_fonts::DEFAULT_FONTS;
-        let with_plex = [base[0], base[1], base[2], PLEX];
-        let style = TextStyle::new(14.0, 400.0);
-        let mono_style = style.mono();
-
-        let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let done = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let r1 = ready.clone();
-        let d1 = done.clone();
-
-        // Thread that never built a TextSystem: with_fonts isolates it from another thread's
-        // TextSystem::new + set_families, nests with with_families in both orders, traps notes,
-        // and restores on drop and panic unwind.
-        let scoped = std::thread::spawn(move || {
-            let g_plex = with_fonts(&[PLEX], ("IBM Plex Mono", "IBM Plex Mono"));
-            let plex_w = measure("Last 12 weeks", &[], style, None).0;
-            let plex_epoch = font_epoch();
-            let plex_fg = OVERRIDE.with_borrow(|o| o.as_ref().unwrap().fonts_generation);
-
-            r1.wait();
-            d1.wait();
-            assert_eq!(measure("Last 12 weeks", &[], style, None).0, plex_w, "with_fonts isolated from concurrent TextSystem::new");
-            assert_eq!(font_epoch(), plex_epoch, "with_fonts epoch isolated from concurrent TextSystem::new");
-            assert!(THREAD_FONTS.with_borrow(Option::is_none), "with_fonts must not populate THREAD_FONTS");
-
-            // Same font slices reuse fonts_generation.
-            {
-                let _same = with_fonts(&[PLEX], ("IBM Plex Mono", "IBM Plex Mono"));
-                let same_fg = OVERRIDE.with_borrow(|o| o.as_ref().unwrap().fonts_generation);
-                assert_eq!(same_fg, plex_fg, "identical font slices reuse fonts_generation");
-                assert_ne!(font_epoch(), plex_epoch, "nested with_fonts gets its own scope epoch");
-            }
-            assert_eq!(font_epoch(), plex_epoch);
-
-            // Order 1: with_fonts outer, with_families inner.
-            {
-                let _outer = with_fonts(&with_plex, ("Inter", "Inter"));
-                let inter_mono = measure("iiiiiiiiii", &[], mono_style, None).0;
-                let outer_epoch = font_epoch();
-                {
-                    let _inner = with_families("Inter", "IBM Plex Mono");
-                    let plex_mono = measure("iiiiiiiiii", &[], mono_style, None).0;
-                    assert_ne!(plex_mono, inter_mono, "inner with_families uses outer with_fonts' fonts");
-                    assert_ne!(font_epoch(), outer_epoch);
-                }
-                assert_eq!(measure("iiiiiiiiii", &[], mono_style, None).0, inter_mono);
-                assert_eq!(font_epoch(), outer_epoch);
-            }
-
-            // Order 2: with_families outer, with_fonts inner.
-            {
-                let _outer = with_families("IBM Plex Mono", "IBM Plex Mono");
-                let outer_epoch = font_epoch();
-                {
-                    let _inner = with_fonts(&[], ("Inter", "Inter"));
-                    let inter_w = measure("Last 12 weeks", &[], style, None).0;
-                    assert_ne!(inter_w, plex_w, "inner with_fonts replaces outer's fonts");
-                    assert_ne!(font_epoch(), outer_epoch);
-                }
-                assert_eq!(measure("Last 12 weeks", &[], style, None).0, plex_w);
-                assert_eq!(font_epoch(), outer_epoch);
-            }
-
-            // Traps note_fonts and note_families while live, restoring on drop and panic unwind.
-            {
-                let _trap = with_fonts(&with_plex, ("Inter", "Inter"));
-                let trapped_before = measure("iiiiiiiiii", &[], mono_style, None).0;
-                let mut ts = TextSystem::new(&with_plex, ("Inter", "Inter"));
-                ts.set_families("Inter", "IBM Plex Mono");
-                assert_ne!(measure("iiiiiiiiii", &[], mono_style, None).0, trapped_before);
-                assert!(THREAD_FONTS.with_borrow(Option::is_none), "trapped note_fonts must not touch THREAD_FONTS");
-            }
-            assert_eq!(measure("Last 12 weeks", &[], style, None).0, plex_w);
-            assert_eq!(font_epoch(), plex_epoch);
-
-            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _panic_guard = with_fonts(&[], ("Inter", "Inter"));
-                assert_ne!(measure("Last 12 weeks", &[], style, None).0, plex_w);
-                panic!("unwind restores with_fonts");
-            }));
-            assert!(panicked.is_err());
-            assert_eq!(measure("Last 12 weeks", &[], style, None).0, plex_w);
-            assert_eq!(font_epoch(), plex_epoch);
-
-            drop(g_plex);
-            assert!(OVERRIDE.with_borrow(Option::is_none));
-        });
-
-        let concurrent = std::thread::spawn(move || {
-            ready.wait();
-            let mut ts = TextSystem::default();
-            ts.set_families("Inter", "Inter");
-            done.wait();
-        });
-
-        scoped.join().unwrap();
-        concurrent.join().unwrap();
-    }
-
-    #[test]
-    fn default_measure_and_with_fonts_load_no_system_fonts() {
-        let sans = TextStyle::new(13.0, 400.0);
-
-        std::thread::spawn(move || {
-            let _ts = TextSystem::default();
-            let _ = measure("Hello world 0123", &[], sans, None);
-            MEASURER.with_borrow(|m| {
-                let m = m.as_ref().expect("measurer built");
-                assert!(m.text.system_mono.is_none(), "sans-only measure must not load system monospace fonts");
-                assert!(m.text.font_files.is_empty(), "sans-only measure must not open system font files");
-                assert!(m.text.installed.is_empty(), "sans-only measure must not query installed fonts");
-            });
-        })
-        .join()
-        .unwrap();
-
-        std::thread::spawn(move || {
-            let _guard = with_fonts(&[], ("Inter", "ui-monospace"));
-            assert!(MEASURER.with_borrow(Option::is_none), "with_fonts itself must not build a TextSystem");
-            let _ = measure("Hello world 0123", &[], sans, None);
-            MEASURER.with_borrow(|m| {
-                let m = m.as_ref().expect("measurer built");
-                assert!(m.text.system_mono.is_none(), "with_fonts default mono must stay lazy on sans-only measure");
-                assert!(m.text.font_files.is_empty(), "with_fonts default mono must not open system font files");
-                assert!(m.text.installed.is_empty(), "with_fonts default mono must not query installed fonts");
-            });
-        })
-        .join()
-        .unwrap();
-    }
-
-    #[test]
-    fn dropping_override_guards_at_thread_exit_after_override_destroyed_does_not_abort() {
-        thread_local! {
-            static HELD_FAMILIES: RefCell<Option<FamiliesGuard>> = const { RefCell::new(None) };
-            static HELD_FONTS: RefCell<Option<FontsGuard>> = const { RefCell::new(None) };
-        }
-
-        std::thread::spawn(|| {
-            HELD_FAMILIES.with(|slot| assert!(slot.borrow().is_none()));
-            let guard = with_families("Inter", "ui-monospace");
-            HELD_FAMILIES.with(|slot| *slot.borrow_mut() = Some(guard));
-        })
-        .join()
-        .expect("thread with TLS FamiliesGuard exited cleanly");
-
-        std::thread::spawn(|| {
-            HELD_FONTS.with(|slot| assert!(slot.borrow().is_none()));
-            let guard = with_fonts(&[], ("Inter", "ui-monospace"));
-            HELD_FONTS.with(|slot| *slot.borrow_mut() = Some(guard));
-        })
-        .join()
-        .expect("thread with TLS FontsGuard exited cleanly");
-    }
-}
+mod tests;

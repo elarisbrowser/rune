@@ -39,13 +39,15 @@ pub(crate) struct GpuCallbacks {
 
 /// Host GPU handles and callback state attached to a [`Renderer`] for [`crate::compose::Frame`].
 ///
-/// Intentionally holds only `wgpu::Instance`, `wgpu::Adapter`, and [`GpuCallbacks`] — never a
-/// `wgpu::Device` or `Arc<Gpu>` — so dropping `Gpu` and `Renderer` on Windows D3D12 never pins
+/// Intentionally holds only `wgpu::Instance`, `wgpu::Adapter`, [`GpuCallbacks`] and a `Weak` lease
+/// — never a `wgpu::Device` or `Arc<Gpu>` — so dropping `Gpu` and `Renderer` on Windows D3D12 never pins
 /// a removed `ID3D12Device`.
 pub(crate) struct GpuHost {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     callbacks: GpuCallbacks,
+    /// The `Gpu`'s device and queue, weakly: `Frame::gpu_handle` lends them to workers.
+    lease: std::sync::Weak<crate::compose::Lease>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -175,7 +177,6 @@ impl GpuCallbacks {
         self.lost.load(Ordering::Acquire)
     }
 
-    #[cfg(target_arch = "wasm32")]
     pub(crate) fn lost_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.lost)
     }
@@ -257,6 +258,72 @@ fn install_lost_callback_web(device: &wgpu::Device, lost: &Arc<AtomicBool>) {
     });
 }
 
+/// Minimum uniform buffer binding size Rune's blur passes bind (`layer_blur::Uniforms` is 2080 bytes).
+const MIN_UNIFORM_BINDING_BYTES: u64 = 2080;
+/// Minimum buffer size needed for globals, blur uniforms, and the initial instance buffer.
+const MIN_BUFFER_BYTES: u64 = 4096;
+/// Number of inter-stage shader variables `shader.wgsl` `struct Out` passes (`@location(0..=8)`).
+const MIN_INTER_STAGE_VARIABLES: u32 = 9;
+
+/// Checks that `limits` satisfies the minimum hardware limits Rune's renderer depends on.
+pub(super) fn validate_wgpu_limits(limits: &wgpu::Limits) -> Result<(), String> {
+    let min_tex = crate::text::ATLAS_SIZE;
+    let min_attrs = super::metallib::UBER_VERTEX_ATTRS.len() as u32;
+    let min_stride = std::mem::size_of::<super::Instance>() as u32;
+    let checks_u32: [(&str, u32, u32); 12] = [
+        ("max_texture_dimension_2d", limits.max_texture_dimension_2d, min_tex),
+        ("max_bind_groups", limits.max_bind_groups, 1),
+        ("max_bindings_per_bind_group", limits.max_bindings_per_bind_group, 5),
+        ("max_uniform_buffers_per_shader_stage", limits.max_uniform_buffers_per_shader_stage, 2),
+        ("max_sampled_textures_per_shader_stage", limits.max_sampled_textures_per_shader_stage, 3),
+        ("max_samplers_per_shader_stage", limits.max_samplers_per_shader_stage, 1),
+        ("max_dynamic_uniform_buffers_per_pipeline_layout", limits.max_dynamic_uniform_buffers_per_pipeline_layout, 1),
+        ("max_vertex_buffers", limits.max_vertex_buffers, 1),
+        ("max_vertex_attributes", limits.max_vertex_attributes, min_attrs),
+        ("max_vertex_buffer_array_stride", limits.max_vertex_buffer_array_stride, min_stride),
+        ("max_inter_stage_shader_variables", limits.max_inter_stage_shader_variables, MIN_INTER_STAGE_VARIABLES),
+        ("max_color_attachments", limits.max_color_attachments, 1),
+    ];
+    for (name, actual, min) in checks_u32 {
+        if actual < min {
+            return Err(format!("wgpu device limit {name} is {actual}, but Rune requires at least {min}"));
+        }
+    }
+    let checks_u64: [(&str, u64, u64); 2] = [
+        ("max_uniform_buffer_binding_size", limits.max_uniform_buffer_binding_size, MIN_UNIFORM_BINDING_BYTES),
+        ("max_buffer_size", limits.max_buffer_size, MIN_BUFFER_BYTES),
+    ];
+    for (name, actual, min) in checks_u64 {
+        if actual < min {
+            return Err(format!("wgpu device limit {name} is {actual}, but Rune requires at least {min}"));
+        }
+    }
+    if limits.min_uniform_buffer_offset_alignment == 0 || limits.min_uniform_buffer_offset_alignment > 256 {
+        return Err(format!(
+            "wgpu device limit min_uniform_buffer_offset_alignment is {}, but Rune requires 1..=256",
+            limits.min_uniform_buffer_offset_alignment,
+        ));
+    }
+    Ok(())
+}
+
+/// Validates that an externally supplied `adapter` and `device` match and meet Rune's minimum
+/// renderer limits and feature requirements.
+pub(super) fn validate_wgpu_device(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Result<(), String> {
+    let adapter_info = adapter.get_info();
+    let device_info = device.adapter_info();
+    if adapter_info != device_info {
+        return Err(format!(
+            "wgpu device adapter ({}, {:?}) does not match the provided adapter ({}, {:?})",
+            device_info.name, device_info.backend, adapter_info.name, adapter_info.backend,
+        ));
+    }
+    if !adapter.features().contains(device.features()) {
+        return Err("wgpu device enables features not supported by the provided adapter".into());
+    }
+    validate_wgpu_limits(&device.limits())
+}
+
 impl Gpu {
     /// A GPU over a device made elsewhere (`device_on`, a native backend, an example): Rune
     /// watches it for loss, and on a surface device logs its uncaptured errors rather than
@@ -276,6 +343,7 @@ impl Gpu {
         let backend = adapter.get_info().backend;
         let callbacks = GpuCallbacks::new(&device, draws_surfaces);
         let removal = rune_gpu::health::Removal::watch(&device);
+        let lease = crate::compose::Lease::new(&device, &queue);
         Gpu {
             instance,
             adapter,
@@ -285,6 +353,7 @@ impl Gpu {
             backend,
             callbacks,
             removal,
+            lease,
         }
     }
 
@@ -363,12 +432,20 @@ impl Gpu {
         }
     }
 
+    /// A handle to this GPU's device for worker threads, for the frames whose key is `key` (the
+    /// renderer drawing them).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn handle(&self, key: crate::compose::DeviceKey) -> crate::compose::GpuHandle {
+        crate::compose::GpuHandle::new(Arc::downgrade(&self.lease), self.callbacks.lost_flag(), key)
+    }
+
     /// Captures the owning instance, adapter, and shared callback state for a [`Renderer`].
     pub(crate) fn host(&self) -> GpuHost {
         GpuHost {
             instance: self.instance.clone(),
             adapter: self.adapter.clone(),
             callbacks: self.callbacks.clone(),
+            lease: Arc::downgrade(&self.lease),
         }
     }
 
@@ -398,6 +475,11 @@ impl Renderer {
         self.gpu_host.as_ref().map(|host| &host.adapter)
     }
 
+    pub(crate) fn gpu_handle(&self) -> Option<crate::compose::GpuHandle> {
+        let host = self.gpu_host.as_ref()?;
+        Some(crate::compose::GpuHandle::new(host.lease.clone(), host.callbacks.lost_flag(), self.device_key()))
+    }
+
     pub(crate) fn restore_device_callbacks(&self, device: &wgpu::Device) {
         if let Some(host) = &self.gpu_host {
             host.callbacks.restore(device);
@@ -412,6 +494,24 @@ impl Renderer {
 struct Printed {
     seen: Vec<String>,
     silenced: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn print_once(printed: &Mutex<Printed>, message: String) {
+    let line = {
+        let mut printed = printed.lock().unwrap_or_else(|e| e.into_inner());
+        if printed.silenced || printed.seen.contains(&message) {
+            None
+        } else if printed.seen.len() < PRINTED {
+            let line = format!("rune: a GPU error went uncaptured: {message}");
+            printed.seen.push(message);
+            Some(line)
+        } else {
+            printed.silenced = true;
+            Some(format!("rune: {PRINTED} distinct GPU errors went uncaptured; further uncaptured GPU errors are not shown"))
+        }
+    };
+    if let Some(line) = line { eprintln!("{line}"); }
 }
 
 /// Prints each uncaptured error once, up to `PRINTED` distinct messages, then one line saying
@@ -438,39 +538,14 @@ fn install_uncaptured_terminal(
                 format!("uncaptured GPU error: {message}"),
             );
         }
-        let line = {
-            let mut printed = printed.lock().unwrap_or_else(|e| e.into_inner());
-            if printed.silenced || printed.seen.contains(&message) {
-                None
-            } else if printed.seen.len() < PRINTED {
-                printed.seen.push(message.clone());
-                Some(format!("rune: a GPU error went uncaptured: {message}"))
-            } else {
-                printed.silenced = true;
-                Some(format!("rune: {PRINTED} distinct GPU errors went uncaptured; further uncaptured GPU errors are not shown"))
-            }
-        };
-        if let Some(line) = line { eprintln!("{line}"); }
+        print_once(&printed, message);
     }));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn log_uncaptured(device: &wgpu::Device, printed: Arc<Mutex<Printed>>) {
     device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
-        let message = error.to_string();
-        let line = {
-            let mut printed = printed.lock().unwrap_or_else(|e| e.into_inner());
-            if printed.silenced || printed.seen.contains(&message) {
-                None
-            } else if printed.seen.len() < PRINTED {
-                printed.seen.push(message.clone());
-                Some(format!("rune: a GPU error went uncaptured: {message}"))
-            } else {
-                printed.silenced = true;
-                Some(format!("rune: {PRINTED} distinct GPU errors went uncaptured; further uncaptured GPU errors are not shown"))
-            }
-        };
-        if let Some(line) = line { eprintln!("{line}"); }
+        print_once(&printed, error.to_string());
     }));
 }
 

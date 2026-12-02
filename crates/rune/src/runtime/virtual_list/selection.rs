@@ -187,8 +187,22 @@ pub(super) fn offscreen_piece(t: &OffscreenText, range: Range<usize>, base: Opti
 }
 
 impl RuntimeCore {
+    /// The live node at `path` for the text selection: as `live`, and also behind an open menu
+    /// (`role("menu")` on the active modal or its child). A context menu opened over the
+    /// selection leaves it, as a browser's does: drawn, read and copied while the menu's open,
+    /// for its items to act on. A dialog's modal still takes it.
+    pub(crate) fn selection_live(&self, path: &str) -> Option<usize> {
+        self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.selection_allowed(i))
+    }
+
+    /// Node `i` takes part in the text selection: `allowed`, or only behind an open menu (as
+    /// `selection_live`), so a selection across a group's texts is drawn, read and copied whole.
+    pub(crate) fn selection_allowed(&self, i: usize) -> bool {
+        self.allowed(i) || (!self.tree.nodes[i].inert && self.blocked_only_by_menu_modal(i))
+    }
+
     pub(crate) fn virtual_list_allowed(&self, list_path: &str) -> bool {
-        self.live(list_path).is_some()
+        self.selection_live(list_path).is_some()
             && !self.commit.virtuals.get(list_path).is_some_and(|v| v.selection.scope.inert)
     }
 
@@ -296,7 +310,7 @@ impl RuntimeCore {
         if let Some(end) = v_end && let Some(r) = self.resolve_virtual_end(end) {
             return Some(r);
         }
-        if let Some(i) = self.live(path).filter(|&i| self.is_selectable(i)) {
+        if let Some(i) = self.selection_live(path).filter(|&i| self.is_selectable(i)) {
             return Some(EndRef::Mounted(i));
         }
         for (vi, (list_path, v)) in self.commit.virtuals.iter().enumerate() {
@@ -304,7 +318,7 @@ impl RuntimeCore {
                 continue;
             }
             for (ti, t) in v.selection.pins.texts().iter().enumerate() {
-                if t.path == path && v.index_of(&t.row_key).is_some_and(|r| !v.range.contains(&r)) {
+                if t.path == path && v.index_of(&t.row_key).is_some_and(|r| !v.is_mounted(r)) {
                     return Some(EndRef::Offscreen(vi, ti));
                 }
             }
@@ -318,9 +332,9 @@ impl RuntimeCore {
                 continue;
             }
             let row_idx = v.index_of(&end.row_key)?;
-            if v.range.contains(&row_idx) {
+            if v.is_mounted(row_idx) {
                 let full = end.full_path();
-                return self.live(&full).filter(|&i| self.is_selectable(i)).map(EndRef::Mounted);
+                return self.selection_live(&full).filter(|&i| self.is_selectable(i)).map(EndRef::Mounted);
             }
             for (ti, t) in v.selection.pins.texts().iter().enumerate() {
                 if t.row_key == end.row_key && t.rel_path == end.rel_path {

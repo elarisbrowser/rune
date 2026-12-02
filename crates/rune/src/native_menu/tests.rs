@@ -383,7 +383,7 @@ fn large_dynamic_submenu_tree_validates_and_dispatches_exact_leaf() {
     assert_eq!(state, [0, 137, 199]);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 #[test]
 fn unsupported_native_platform_is_a_noop_but_headless_works() {
     let app = app().menu_item(item("quick"));
@@ -395,13 +395,14 @@ fn unsupported_native_platform_is_a_noop_but_headless_works() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn macos_native_submenus_build_fire_and_clear() { crate::testing::on_main(); }
+
+/// AppKit menus require the main thread; `on_main` runs this body on it.
+#[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn macos_native_submenus_build_fire_and_clear() {
-    use objc2::MainThreadMarker;
+fn macos_native_submenus_build_fire_and_clear_on_main(mtm: objc2::MainThreadMarker) {
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 
-    // AppKit menus require the main thread (run with --test-threads=1 to execute this test).
-    let Some(mtm) = MainThreadMarker::new() else { return };
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     app.setMainMenu(None);
@@ -511,4 +512,43 @@ fn macos_native_submenus_build_fire_and_clear() {
         assert!(!still_has_session, "empty custom top-level menu should be removed on teardown");
         app.setMainMenu(None);
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_replacing_the_jump_menu_detaches_the_old_menus_items() { crate::testing::on_main(); }
+
+#[cfg(target_os = "macos")]
+fn macos_replacing_the_jump_menu_detaches_the_old_menus_items_on_main(mtm: objc2::MainThreadMarker) {
+    use crate::jump_list::{JumpItem, JumpList};
+    use objc2::sel;
+
+    let list = |argument: &str| {
+        JumpList::new()
+            .task(JumpItem::new("New Window", argument))
+            .category("Recent", vec![JumpItem::new("Project", format!("{argument}/project"))])
+    };
+    macos::install_jump_menu(mtm, &list("first"));
+    // The Dock may keep the menu it was given after the app replaces it.
+    let first = macos::answered_dock_menu().expect("jump list answers as the Dock menu");
+    let actions: Vec<_> = (0..first.numberOfItems()).filter_map(|i| first.itemAtIndex(i)).filter(|i| i.target().is_some()).collect();
+    assert_eq!(actions.len(), 2, "each entry has a target");
+    assert!(actions.iter().all(|i| i.action() == Some(sel!(runeMenuAction:))));
+
+    macos::install_jump_menu(mtm, &list("second"));
+    let second = macos::answered_dock_menu().expect("replacement answers as the Dock menu");
+    assert!(!std::ptr::eq(&*first, &*second));
+    for item in (0..first.numberOfItems()).filter_map(|i| first.itemAtIndex(i)) {
+        assert!(item.target().is_none(), "a replaced jump menu's item keeps no released target");
+        assert!(item.action().is_none(), "a replaced jump menu's item sends nothing");
+    }
+    let live = second.itemAtIndex(0).expect("first task");
+    assert!(live.target().is_some());
+    assert_eq!(live.action(), Some(sel!(runeMenuAction:)));
+}
+
+#[cfg(target_os = "macos")]
+crate::testing::register_main_thread_tests! {
+    macos_native_submenus_build_fire_and_clear => macos_native_submenus_build_fire_and_clear_on_main,
+    macos_replacing_the_jump_menu_detaches_the_old_menus_items => macos_replacing_the_jump_menu_detaches_the_old_menus_items_on_main,
 }

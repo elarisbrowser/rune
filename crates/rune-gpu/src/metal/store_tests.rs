@@ -213,3 +213,161 @@ fn a_queue_write_behind_submitted_work_swaps_rather_than_stages() {
     let words: Vec<u32> = bytemuck::cast_slice(&read(&device, &out)).to_vec();
     assert_eq!(words, [[1u32; 4], [2; 4]].concat());
 }
+
+/// A mapped range holds the storage it maps: while it lives no write lands in those bytes, in
+/// place or by taking the storage back as a spare, and the bytes outlive the buffer.
+#[test]
+#[allow(unsafe_code)]
+fn a_mapped_range_keeps_its_storage_in_use() {
+    use wgpu::BufferUsages as B;
+    let (device, _queue) = gpu();
+    let source = buffer(&device, 16, B::MAP_READ | B::COPY_DST);
+    let mapped = {
+        let metal = source.as_custom::<MetalBuffer>().unwrap();
+        let (store, shared) = (&metal.store, &metal.shared);
+        assert!(store.write_idle(shared, 0, &[1; 16]), "an unmapped idle buffer is written in place");
+        let mapped = metal.get_mapped_range(0..16).unwrap();
+        assert!(!store.write_idle(shared, 0, &[2; 16]), "no write in place under a mapping");
+        assert!(store.write_ahead(shared, 0, &[3; 16], || true), "a write ahead swaps storage instead");
+        // Holds the new storage as a recorded command would, so the next write swaps again.
+        let busy = metal.raw();
+        assert!(store.write_ahead(shared, 0, &[4; 8], || true));
+        assert_eq!(store.swaps().1, 2);
+        drop(busy);
+        // SAFETY: nothing writes the mapped bytes while they are read.
+        assert_eq!(unsafe { mapped.read_slice() }, &[1; 16], "the mapped storage was never taken as a spare");
+        mapped
+    };
+    drop(source);
+    // SAFETY: as above.
+    assert_eq!(unsafe { mapped.read_slice() }, &[1; 16], "the mapping keeps its storage past the buffer");
+}
+
+/// Bounds checks can't overflow: `offset + len` past `u64::MAX` is out of bounds, not wrapped
+/// around to a small end.
+#[test]
+fn a_range_is_checked_without_overflow() {
+    let (device, _queue) = gpu();
+    let source = buffer(&device, 16, wgpu::BufferUsages::COPY_DST);
+    let raw = source.as_custom::<MetalBuffer>().unwrap().raw();
+    assert!(raw.fits(0, 16) && raw.fits(16, 0) && raw.fits(15, 1));
+    assert!(!raw.fits(0, 17) && !raw.fits(16, 1) && !raw.fits(u64::MAX, 1) && !raw.fits(u64::MAX, 0));
+}
+
+#[test]
+#[should_panic(expected = "a write past the end of a buffer")]
+fn a_write_whose_end_overflows_is_refused() {
+    let (device, _queue) = gpu();
+    let source = buffer(&device, 16, wgpu::BufferUsages::COPY_DST);
+    source.as_custom::<MetalBuffer>().unwrap().raw().write(u64::MAX, &[1]);
+}
+
+#[test]
+#[should_panic(expected = "a write past the end of a buffer")]
+fn a_write_ahead_whose_end_overflows_is_refused() {
+    let (device, _queue) = gpu();
+    let source = buffer(&device, 16, wgpu::BufferUsages::COPY_DST);
+    let metal = source.as_custom::<MetalBuffer>().unwrap();
+    metal.store.write_ahead(&metal.shared, u64::MAX, &[1], || true);
+}
+
+/// A write that ends exactly at the end of the buffer still lands, in place or ahead.
+#[test]
+fn a_write_up_to_the_end_lands() {
+    let (device, queue) = gpu();
+    let source = buffer(&device, 16, wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
+    let out = buffer(&device, 16, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
+    queue.write_buffer(&source, 0, &[0; 16]);
+    queue.write_buffer(&source, 12, &[9; 4]);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_buffer_to_buffer(&source, 0, &out, 0, 16);
+    queue.submit([encoder.finish()]);
+    assert_eq!(read(&device, &out), [[0u8; 12].as_slice(), &[9; 4]].concat());
+}
+
+/// What `on_submitted_work_done`'s callback saw: whether it ran, and whether it ran while the
+/// test thread held `lock` (inside a write), which would deadlock a callback that blocks on it.
+pub(super) struct Heard {
+    pub(super) lock: std::sync::Arc<std::sync::Mutex<()>>,
+    pub(super) ran: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) reentered: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Heard {
+    /// Registers a work-done callback on `queue` that takes `lock` as an app's would.
+    pub(super) fn on_done(queue: &wgpu::Queue) -> Self {
+        use std::sync::atomic::Ordering;
+        let heard = Heard { lock: Default::default(), ran: Default::default(), reentered: Default::default() };
+        let (lock, ran, reentered) = (heard.lock.clone(), heard.ran.clone(), heard.reentered.clone());
+        queue.on_submitted_work_done(move || {
+            // `lock()` would deadlock where the writer holds it; `try_lock` records it instead.
+            if lock.try_lock().is_err() { reentered.store(true, Ordering::SeqCst); }
+            ran.fetch_add(1, Ordering::SeqCst);
+        });
+        heard
+    }
+
+    pub(super) fn ran(&self) -> usize { self.ran.load(std::sync::atomic::Ordering::SeqCst) }
+
+    pub(super) fn reentered(&self) -> bool { self.reentered.load(std::sync::atomic::Ordering::SeqCst) }
+}
+
+/// Waits until Metal completes every command buffer submitted so far, without retiring any.
+pub(super) fn complete_unretired(shared: &Shared) {
+    use objc2_metal::MTLCommandBuffer;
+    for (_, cb) in shared.pending_cbs() { cb.waitUntilCompleted(); }
+}
+
+/// A queue write behind completed but unretired work reaps it to write in place, and leaves the
+/// work-done callback queued: run inside the write, a callback that takes a lock the writer
+/// holds would deadlock. The next poll runs it once.
+#[test]
+fn a_queue_write_reaps_completed_work_without_running_its_callbacks() {
+    use wgpu::BufferUsages as B;
+    let (device, queue) = gpu();
+    let shared = device.as_custom::<MetalDevice>().unwrap().shared.clone();
+    let source = buffer(&device, 16, B::COPY_SRC | B::COPY_DST);
+    let out = buffer(&device, 32, B::COPY_DST | B::MAP_READ);
+    queue.write_buffer(&source, 0, bytemuck::cast_slice(&[1u32; 4]));
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_buffer_to_buffer(&source, 0, &out, 0, 16);
+    queue.submit([encoder.finish()]);
+    let heard = Heard::on_done(&queue);
+    complete_unretired(&shared);
+    assert!(!shared.pending_cbs().is_empty(), "the copy completed but is not yet retired");
+    {
+        let _held = heard.lock.lock().unwrap();
+        queue.write_buffer(&source, 0, bytemuck::cast_slice(&[2u32; 4]));
+        assert_eq!(heard.ran(), 0, "the write ran no callback");
+    }
+    assert!(shared.pending_cbs().is_empty(), "the write reaped the completed copy");
+    assert_eq!(swaps(&source).1, 0, "reaped, the storage took the write in place");
+    device.poll(wgpu::PollType::Poll).unwrap();
+    assert_eq!(heard.ran(), 1, "the next poll ran the callback once");
+    assert!(!heard.reentered());
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_buffer_to_buffer(&source, 0, &out, 16, 16);
+    queue.submit([encoder.finish()]);
+    let words: Vec<u32> = bytemuck::cast_slice(&read(&device, &out)).to_vec();
+    assert_eq!(words, [[1u32; 4], [2; 4]].concat());
+    assert_eq!(heard.ran(), 1);
+}
+
+/// `Queue::submit` still runs the callbacks that retired work owes, as before.
+#[test]
+fn a_submit_after_a_reaping_write_runs_the_queued_callback() {
+    use wgpu::BufferUsages as B;
+    let (device, queue) = gpu();
+    let shared = device.as_custom::<MetalDevice>().unwrap().shared.clone();
+    let source = buffer(&device, 16, B::COPY_SRC | B::COPY_DST);
+    let out = buffer(&device, 16, B::COPY_DST | B::MAP_READ);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_buffer_to_buffer(&source, 0, &out, 0, 16);
+    queue.submit([encoder.finish()]);
+    let heard = Heard::on_done(&queue);
+    complete_unretired(&shared);
+    queue.write_buffer(&source, 0, &[3; 16]);
+    assert_eq!(heard.ran(), 0, "the write ran no callback");
+    queue.submit([]);
+    assert_eq!(heard.ran(), 1, "the submit ran it");
+}

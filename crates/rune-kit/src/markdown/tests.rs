@@ -22,7 +22,7 @@ fn spans_with(src: &str, style: &MarkdownStyle, highlighter: Highlighter) -> Vec
     let r = Renderer { s: style.clone(), highlights: Vec::new(), reveal: 0.0, streaming: false, on_link: None, on_link_secondary: None, on_link_hover: None, link_menu: true, link_look: None, link_help: None, link_ring: None, code_link: None, on_task: None,
         tasks_read_only: false, selectable: false, scroll_wide: false, wrap_anywhere: false, hard_breaks: false, tentative: None, highlighter, sources: sources.clone(),
         next_source: Cell::new(0), next_diff: Cell::new(0), tasks, next_task: Cell::new(0), current_block_key: RefCell::new("b0".into()),
-        #[cfg(feature = "mermaid")] diagram_frame: None, code_frame: None, diff_frame: None, quote_frame: None, link_favicon: None, emoji: None, images: None, on_image: None, flow: Cell::default() };
+        #[cfg(feature = "mermaid")] diagram_frame: None, code_frame: None, diff_frame: None, quote_frame: None, link_favicon: None, emoji: None, images: None, on_image: None, missing_image: MissingImage::Glyph, trailing_last_line: RefCell::new(None), flow: Cell::default() };
     let mut found = Vec::new();
     codes(&blocks, &mut found);
     assert_eq!(found.len(), sources.len(), "one source per code block");
@@ -275,7 +275,7 @@ fn link_spans_come_before_inner_inline_styles_so_bold_em_and_code_keep_theirs() 
     let r = Renderer { s: style.clone(), highlights: Vec::new(), reveal: 0.0, streaming: false, on_link: None, on_link_secondary: None, on_link_hover: None, link_menu: true, link_look: Some(look), link_help: None, link_ring: None, code_link: None, on_task: None,
         tasks_read_only: false, selectable: false, scroll_wide: false, wrap_anywhere: false, hard_breaks: false, tentative: None, highlighter: Highlighter::builtin(), sources,
         next_source: Cell::new(0), next_diff: Cell::new(0), tasks, next_task: Cell::new(0), current_block_key: RefCell::new("b0".into()),
-        #[cfg(feature = "mermaid")] diagram_frame: None, code_frame: None, diff_frame: None, quote_frame: None, link_favicon: None, emoji: None, images: None, on_image: None, flow: Cell::default() };
+        #[cfg(feature = "mermaid")] diagram_frame: None, code_frame: None, diff_frame: None, quote_frame: None, link_favicon: None, emoji: None, images: None, on_image: None, missing_image: MissingImage::Glyph, trailing_last_line: RefCell::new(None), flow: Cell::default() };
     let spans = r.spans(inl, style.body);
     // The link span is first so `flatten_spans` applies inner Strong/Em/Code over it.
     assert_eq!((spans[0].start, spans[0].end, spans[0].color, spans[0].weight, spans[0].bg, spans[0].bg_pad), (0, inl.text.len() as u32, Some(Color::WHITE), Some(500.0), Some(bg), 3.0));
@@ -645,7 +645,7 @@ fn lists_and_quotes_in_fixed_and_stretched_containers_fill_their_parent_width() 
             "{label}: long list item text should start after indent {indent}, got {:?}",
             long_item.rect
         );
-        let task_inset = indent.max(style.task.left + style.task.size);
+        let task_inset = style.task_inset(indent);
         assert!(
             (task_item.rect[2] - (expected_w - task_inset)).abs() < 0.5,
             "{label}: task item body should span remaining width {}, got {:?}",
@@ -844,4 +844,141 @@ fn inline_code_at_block_end_keeps_its_closing_pad_in_width_wrap_and_alignment() 
     sel_rt.update(|_, tx| tx.select_all_text("md"));
     sel_rt.frame(1.0 / 60.0);
     assert_eq!(sel_rt.selected_text().as_deref(), Some("Run cargo test"));
+}
+
+#[test]
+fn task_list_checkbox_gap_stays_consistent_across_nesting_depths() {
+    use rune::{Cx, Env, Runtime};
+
+    const CODE_BG: Color = Color { r: 0.12, g: 0.55, b: 0.34, a: 1.0 };
+
+    struct Case {
+        doc: &'static str,
+        style: MarkdownStyle,
+    }
+    fn view(c: &Case, _: &mut Cx<Case>) -> El {
+        col().w(640.0).child(Markdown::new(c.doc).render(&c.style).key("md"))
+    }
+
+    let doc = concat!(
+        "- [ ] **PR 1 (~360 L):** top level
+",
+        "- **What just landed:**
+",
+        "  - [x] `W1A` direct TLS
+",
+        "  - [x] **Compiler speedups:** fast
+",
+        "  - [x] Plain nested
+",
+        "    - [x] `W2` deeply nested
+",
+        "1. Ordered parent
+",
+        "   - [x] Under ordered
+",
+        "   1. [x] Ordered task
+",
+    );
+
+    let on = Color { r: 0.45, g: 0.45, b: 0.45, a: 1.0 };
+    let off = Color { r: 0.25, g: 0.25, b: 0.25, a: 1.0 };
+    let cases: [(&str, MarkdownStyle, f32); 3] = [
+        (
+            "opencode-nested-16-28",
+            MarkdownStyle::neutral(true)
+                .inline_code_bg(CODE_BG)
+                .inline_code_pad(4.0)
+                .list(32.0, 8.0)
+                .list_markers_outside(true)
+                .list_nested_indent(16.0, 28.0)
+                .task_checkbox(13.0, 2.0, 12.0, Some(4.0), on, Color::WHITE, off, on),
+            7.0,
+        ),
+        (
+            "default-nested-16-28",
+            MarkdownStyle::neutral(true)
+                .inline_code_bg(CODE_BG)
+                .list_nested_indent(16.0, 28.0),
+            8.0,
+        ),
+        (
+            "narrow-list-24",
+            MarkdownStyle::neutral(true)
+                .inline_code_bg(CODE_BG)
+                .list(24.0, 4.0),
+            8.0,
+        ),
+    ];
+
+    for (label, style, expected_gap) in cases {
+        let mut rt = Runtime::new(Case { doc, style }, view, (640.0, 600.0), Env::new(true, 1.0));
+        rt.set_srgb_blend(false);
+        rt.frame(0.0);
+        let els = rt.elements();
+
+        let controls: Vec<_> = els.iter().filter(|e| e.key.as_deref() == Some("control")).collect();
+        let needles = [
+            ("depth0-bold", "top level"),
+            ("depth1-code", "W1A"),
+            ("depth1-bold", "Compiler speedups: fast"),
+            ("depth1-plain", "Plain nested"),
+            ("depth2-code", "W2"),
+            ("under-ordered", "Under ordered"),
+            ("ordered-task", "Ordered task"),
+        ];
+        assert_eq!(controls.len(), needles.len(), "{label}: expected one control per task item");
+
+        let mut depth0_gap: Option<f32> = None;
+        for (item_label, needle) in needles {
+            let text_el = els
+                .iter()
+                .find(|e| e.text.as_deref().is_some_and(|t| t.contains(needle)))
+                .unwrap_or_else(|| panic!("{label}/{item_label}: missing text {needle:?}; texts={:?}", els.iter().filter_map(|e| e.text.as_deref()).collect::<Vec<_>>()));
+            let row_prefix = text_el.path.rsplit_once("/#1/b0").expect("task paragraph path").0;
+            let ctrl = controls
+                .iter()
+                .find(|c| c.path == format!("{row_prefix}/control"))
+                .unwrap_or_else(|| panic!("{label}/{item_label}: missing sibling control for {row_prefix}"));
+            let ctrl_right = ctrl.rect[0] + ctrl.rect[2];
+            let gap = text_el.rect[0] - ctrl_right;
+            assert!(
+                gap >= 6.0 && (gap - expected_gap).abs() < 0.5,
+                "{label}/{item_label}: expected checkbox-to-text gap ~{expected_gap} (>= 6 pt), got {gap:.2} (ctrl={:?}, text={:?})",
+                ctrl.rect, text_el.rect
+            );
+            if let Some(base) = depth0_gap {
+                assert!(
+                    (gap - base).abs() < 0.5,
+                    "{label}/{item_label}: gap {gap:.2} drifted from depth-0 gap {base:.2}"
+                );
+            } else {
+                depth0_gap = Some(gap);
+            }
+            assert!(
+                ctrl.rect[0] >= 0.0,
+                "{label}/{item_label}: checkbox must stay inside layout bounds, got {:?}",
+                ctrl.rect
+            );
+        }
+
+        // Painted inline-code chips on depth-1 and depth-2 task items also keep the full gap.
+        let want = CODE_BG.premul(1.0);
+        let chips: Vec<[f32; 4]> = rt
+            .instances
+            .iter()
+            .filter(|i| i.params[1] == rune::render::KIND_RECT && i.fill.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3))
+            .map(|i| i.rect)
+            .collect();
+        assert_eq!(chips.len(), 2, "{label}: expected two inline-code chips (W1A, W2)");
+        for (idx, ctrl_idx) in [(0usize, 1usize), (1usize, 4usize)] {
+            let ctrl = controls[ctrl_idx];
+            let chip_gap = chips[idx][0] - (ctrl.rect[0] + ctrl.rect[2]);
+            assert!(
+                chip_gap >= 6.0 && (chip_gap - expected_gap).abs() <= 1.0,
+                "{label}: inline-code chip {idx} gap should be ~{expected_gap} (>= 6 pt), got {chip_gap:.2} (ctrl={:?}, chip={:?})",
+                ctrl.rect, chips[idx]
+            );
+        }
+    }
 }

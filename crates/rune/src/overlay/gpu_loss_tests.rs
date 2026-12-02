@@ -42,7 +42,7 @@ fn make_overlay(
         .compositor(CountingCompositor(releases))
         .on_availability(on_avail);
     let (mut overlay, handle) = Overlay::new(configured, State::default(), &app);
-    overlay.core.gpu_loss_latch = Some(latch);
+    overlay.core.terminal_loss.set_latch(Some(latch));
     overlay.rt.state.handle = Some(handle.clone());
     (overlay, handle)
 }
@@ -207,7 +207,7 @@ fn overlay_warm_offscreen_latches_on_compositor_validation_error_and_marks_unava
         .compositor(BadCompositor(Arc::clone(&releases)))
         .on_availability(on_avail);
     let (mut overlay, handle) = Overlay::new(configured, State::default(), &app_spec);
-    overlay.core.gpu_loss_latch = Some(Arc::clone(&latch));
+    overlay.core.terminal_loss.set_latch(Some(Arc::clone(&latch)));
     overlay.rt.state.handle = Some(handle.clone());
     let gpu = Arc::new(
         crate::render::Gpu::try_for_display(crate::render::Gpu::wgpu_instance(), wgpu::Features::empty())
@@ -258,7 +258,7 @@ fn overlay_compositor_features_destroying_retained_device_latches_and_clears_nat
         .compositor(DestroyingFeatures { gpu: Arc::clone(&gpu), releases: Arc::clone(&releases) })
         .on_availability(on_avail);
     let (mut overlay, handle) = Overlay::new(configured, State::default(), &app_spec);
-    overlay.core.gpu_loss_latch = Some(Arc::clone(&latch));
+    overlay.core.terminal_loss.set_latch(Some(Arc::clone(&latch)));
     overlay.rt.state.handle = Some(handle.clone());
     overlay.core.attach_terminal_gpu_latch(&gpu);
     overlay.core.gpu = Some(gpu);
@@ -312,4 +312,133 @@ fn overlay_teardown_debug_asserts_while_frame_texture_is_alive() {
     let (mut overlay, _handle) = make_overlay(latch, releases);
     overlay.core.note_frame_texture_acquired();
     overlay.core.assert_no_live_frame_texture();
+}
+
+#[test]
+fn closing_an_overlay_unregisters_its_wake_hook_and_only_live_overlays_wake_on_loss() {
+    use std::rc::Rc;
+    use crate::overlay::{AppOverlayDefaults, OverlayHost, PendingOverlay};
+
+    let latch = GpuLossLatch::new();
+    let app = AppSpec::new("ov-wake-cleanup", (80.0, 40.0), State::default, view);
+    let spec = || OverlaySpec::new("ov-wake-cleanup", app.size, view).options(OverlayOptions::default());
+
+    let (mut host_closed, handle_closed) = OverlayHost::new(spec(), State::default(), &app, AppOverlayDefaults::default());
+    host_closed.set_gpu_loss_latch(Some(Arc::clone(&latch)));
+    let closed_shared = Arc::downgrade(&host_closed.core.shared);
+    let closed_wakes = Arc::new(AtomicUsize::new(0));
+    let closed_wakes_cb = Arc::clone(&closed_wakes);
+    host_closed.connect(
+        Arc::new(move || { closed_wakes_cb.fetch_add(1, Ordering::SeqCst); }),
+        Arc::new(|| {}),
+        Arc::new(|| {}),
+        Rc::default(),
+    );
+
+    let (mut host_live, _handle_live) = OverlayHost::new(spec(), State::default(), &app, AppOverlayDefaults::default());
+    host_live.set_gpu_loss_latch(Some(Arc::clone(&latch)));
+    let live_wakes = Arc::new(AtomicUsize::new(0));
+    let live_wakes_cb = Arc::clone(&live_wakes);
+    host_live.connect(
+        Arc::new(move || { live_wakes_cb.fetch_add(1, Ordering::SeqCst); }),
+        Arc::new(|| {}),
+        Arc::new(|| {}),
+        Rc::default(),
+    );
+    assert_eq!(latch.wake_count(), 2, "two connected overlays hold two wake hooks");
+
+    // Close the first overlay: close_host unregisters its hook immediately, before host drop.
+    handle_closed.close();
+    host_closed.core.close_host(&mut *host_closed.app);
+    assert_eq!(latch.wake_count(), 1, "closing an overlay must remove its wake hook immediately");
+    drop(host_closed);
+    assert_eq!(closed_shared.strong_count(), 1, "only OverlayHandle keeps SharedCore alive");
+    drop(handle_closed);
+    assert!(closed_shared.upgrade().is_none(), "closed overlay SharedCore must be freed once host and handle drop");
+
+    // Tripping the latch wakes only the live overlay and drains the remaining hook.
+    let closed_before_trip = closed_wakes.load(Ordering::SeqCst);
+    let live_before_trip = live_wakes.load(Ordering::SeqCst);
+    assert!(latch.record_device_lost(false, "main device lost"));
+    assert_eq!(closed_wakes.load(Ordering::SeqCst), closed_before_trip, "closed overlay must not wake");
+    assert_eq!(live_wakes.load(Ordering::SeqCst), live_before_trip + 1, "live overlay must wake once");
+    assert_eq!(latch.wake_count(), 0);
+}
+
+#[test]
+fn opening_and_closing_many_overlays_leaves_zero_stale_hooks_on_latch() {
+    use std::rc::Rc;
+    use crate::overlay::{AppOverlayDefaults, OverlayHost, PendingOverlay};
+
+    let latch = GpuLossLatch::new();
+    let app = AppSpec::new("ov-many-cleanup", (80.0, 40.0), State::default, view);
+    let spec = || OverlaySpec::new("ov-many-cleanup", app.size, view).options(OverlayOptions::default());
+    let mut weak_cores = Vec::new();
+
+    for i in 0..16 {
+        let (mut host, handle) = OverlayHost::new(spec(), State::default(), &app, AppOverlayDefaults::default());
+        host.set_gpu_loss_latch(Some(Arc::clone(&latch)));
+        weak_cores.push(Arc::downgrade(&host.core.shared));
+        host.connect(Arc::new(|| {}), Arc::new(|| {}), Arc::new(|| {}), Rc::default());
+        assert_eq!(latch.wake_count(), 1);
+        // Half close via OverlayHandle::close + close_host, half drop host directly.
+        if i % 2 == 0 {
+            handle.close();
+            host.core.close_host(&mut *host.app);
+            assert_eq!(latch.wake_count(), 0);
+        }
+        drop(host);
+        drop(handle);
+        assert_eq!(latch.wake_count(), 0, "iteration {i} must leave zero hooks on the latch");
+    }
+    assert!(
+        weak_cores.iter().all(|w| w.upgrade().is_none()),
+        "every closed overlay SharedCore must be dropped",
+    );
+
+    // An overlay closed before connect never registers a hook.
+    let (mut preclosed, preclosed_handle) = OverlayHost::new(spec(), State::default(), &app, AppOverlayDefaults::default());
+    preclosed.set_gpu_loss_latch(Some(Arc::clone(&latch)));
+    preclosed_handle.close();
+    preclosed.connect(Arc::new(|| {}), Arc::new(|| {}), Arc::new(|| {}), Rc::default());
+    assert_eq!(latch.wake_count(), 0);
+
+    // An overlay connected after the latch has already failed wakes immediately and stores 0 hooks.
+    assert!(latch.record_device_lost(false, "already lost"));
+    let (mut late, _late_handle) = OverlayHost::new(spec(), State::default(), &app, AppOverlayDefaults::default());
+    late.set_gpu_loss_latch(Some(Arc::clone(&latch)));
+    let late_wakes = Arc::new(AtomicUsize::new(0));
+    let late_wakes_cb = Arc::clone(&late_wakes);
+    late.connect(
+        Arc::new(move || { late_wakes_cb.fetch_add(1, Ordering::SeqCst); }),
+        Arc::new(|| {}),
+        Arc::new(|| {}),
+        Rc::default(),
+    );
+    assert!(late_wakes.load(Ordering::SeqCst) >= 1, "late overlay must wake on already-failed latch");
+    assert_eq!(latch.wake_count(), 0);
+}
+
+#[test]
+fn dropping_an_overlay_without_a_gpu_leaves_the_shared_latch_armed_for_the_window() {
+    // The latch is the app's, shared with the main window. An overlay with no device (hidden,
+    // parked, never shown) dropping must not detach it, or the live window would stop latching
+    // on its own device's `Destroyed`.
+    let latch = GpuLossLatch::new();
+    let (overlay, _handle) = make_overlay(Arc::clone(&latch), Arc::new(AtomicUsize::new(0)));
+    assert!(overlay.core.gpu.is_none());
+    drop(overlay);
+    assert!(!latch.is_failed());
+    assert!(latch.record_device_lost(true, "the window's device was destroyed"), "the window still latches Destroyed");
+    assert_eq!(latch.reason().as_deref(), Some("the window's device was destroyed"));
+}
+
+#[test]
+fn dropping_an_overlay_leaves_an_already_failed_latch_and_its_first_reason() {
+    let latch = GpuLossLatch::new();
+    let (overlay, _handle) = make_overlay(Arc::clone(&latch), Arc::new(AtomicUsize::new(0)));
+    assert!(latch.record_failure(GpuFailureKind::SurfaceFailed, "first"));
+    drop(overlay);
+    assert!(latch.is_failed());
+    assert_eq!(latch.reason().as_deref(), Some("first"));
 }

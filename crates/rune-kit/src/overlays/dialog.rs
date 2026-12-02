@@ -19,11 +19,12 @@ pub struct Dialog {
     close_disabled: bool,
     close: Option<Box<dyn FnOnce(El) -> El>>,
     button: Option<Box<dyn FnOnce(El) -> El>>,
+    close_button: bool,
 }
 impl Dialog {
     pub fn new(key: impl Into<String>, title: impl Into<String>) -> Self {
         Self { key: key.into(), title: title.into(), description: None, body: Vec::new(), open: false,
-            outside: true, width: 480.0, fit: false, close_label: None, close_disabled: false, close: None, button: None }
+            outside: true, width: 480.0, fit: false, close_label: None, close_disabled: false, close: None, button: None, close_button: true }
     }
     pub fn open(mut self, open: bool) -> Self { self.open = open; self }
     pub fn description(mut self, description: impl Into<String>) -> Self { self.description = Some(description.into()); self }
@@ -69,6 +70,10 @@ impl Dialog {
     ///     .build(&kit, &mut layer);
     /// ```
     pub fn close_disabled(mut self, disabled: bool) -> Self { self.close_disabled = disabled; self }
+    /// Shows the header's close button (the default). `false` leaves it out while Escape and
+    /// outside clicks still request dismissal through [`Self::on_close`]: for a dialog whose own
+    /// Cancel already says no, so there aren't two ways to.
+    pub fn close_button(mut self, shown: bool) -> Self { self.close_button = shown; self }
     /// Requests to dismiss the dialog: the header's close button, Escape, and outside clicks
     /// (when [`Self::click_outside`] is true). Without it the dialog still opens as a modal,
     /// leaves out the close button, and closes only from its own controls.
@@ -86,13 +91,15 @@ impl Dialog {
             if self.description.is_some() { TextStyle { size: 15.0, tracking: -0.13, ..k.ty.ui_medium }.lh(20.0) }
             else { k.ty.ui_medium.lh(16.0) }
         });
+        // The title wraps, as the description does: a long one (a translation, a file's name) takes
+        // a second line instead of running under the close button beside it.
         let mut title = col().grow(1.0).shrink().gap(4.0).child(text(self.title.clone())
-            .font(title_font).color(k.c.text_base));
+            .font(title_font).color(k.c.text_base).wrap().w_full());
         if let Some(description) = self.description.clone() {
             title = title.child(text(description).font(k.ty.ui.lh(20.0)).color(k.c.text_muted).wrap().w_full());
         }
         let mut header = row().key("header").w_full().padding(dm.padding).items_start().child(title);
-        if let Some(button) = self.button {
+        if let Some(button) = self.button.filter(|_| self.close_button) {
             let close_label = self.close_label
                 .filter(|l| !l.trim().is_empty())
                 .unwrap_or_else(|| rune::labels::label(rune::Label::Close));
@@ -120,3 +127,7 @@ impl Dialog {
         layer.push(col().key(format!("{}-layer", self.key)).absolute(0.0, 0.0).w_full().h_full().padding(16.0).center().child(panel));
     }
 }
+
+#[cfg(test)]
+#[path = "dialog_tests.rs"]
+mod tests;

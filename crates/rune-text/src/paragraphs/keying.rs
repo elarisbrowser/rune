@@ -19,6 +19,22 @@ pub(super) struct Runs<'a> {
     pub(super) eager: (usize, usize),
 }
 
+/// Hashes layout-affecting spans overlapping `a..b` onto `h`.
+pub(super) fn hash_layout_spans(layout_spans: &[Span], a: usize, b: usize, isolates: &[(u32, u32)], disjoint: bool, h: &mut hash::KeyHasher) {
+    for s in spans_in(layout_spans, a, b, isolates, disjoint) {
+        if s.start < s.end && s.affects_layout() { s.hash_layout(h); }
+    }
+}
+
+/// Key of a waiting run covering `a..b` of `content` with `lines` lines.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_key(content: &str, a: usize, b: usize, style_key: u64, flow: Flow, lines: u32, layout_spans: &[Span], disjoint: bool) -> u64 {
+    let mut h = hash::KeyHasher::default();
+    (&content[a..b], style_key, flow == Flow::Rtl, lines, "run").hash(&mut h);
+    hash_layout_spans(layout_spans, a, b, &[], disjoint, &mut h);
+    h.finish()
+}
+
 /// Start byte of the line after one ending at `end` (`\r\n` or `\n`).
 pub(super) fn next_line_start(b: &[u8], end: usize) -> usize {
     if b.get(end) == Some(&b'\r') { end + 2 } else { end + 1 }
@@ -26,13 +42,13 @@ pub(super) fn next_line_start(b: &[u8], end: usize) -> usize {
 
 /// `\n` bytes in `s`, counted eight at a time.
 pub(super) fn count_newlines(s: &[u8]) -> usize {
-    let mut chunks = s.chunks_exact(8);
+    let (chunks, rem) = s.as_chunks::<8>();
     let mut n = 0usize;
-    for c in &mut chunks {
-        let w = u64::from_le_bytes(c.try_into().unwrap()) ^ 0x0a0a_0a0a_0a0a_0a0a;
+    for &c in chunks {
+        let w = u64::from_le_bytes(c) ^ 0x0a0a_0a0a_0a0a_0a0a;
         n += ((w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080).count_ones()) as usize;
     }
-    n + chunks.remainder().iter().filter(|&&b| b == b'\n').count()
+    n + rem.iter().filter(|&&b| b == b'\n').count()
 }
 
 /// Keys the paragraphs of `spec`'s content bytes `a..z` (a paragraph's start to a paragraph's
@@ -58,13 +74,8 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
     let mut run: Option<(usize, usize, f32, f32, u32, Flow)> = None;
     let close = |run: &mut Option<(usize, usize, f32, f32, u32, Flow)>, found: &mut Vec<Found>| {
         if let Some((a, b, height, w, n, flow)) = run.take() {
-            let mut h = hash::KeyHasher::default();
-            (&spec.content[a..b], style_key, flow == Flow::Rtl, n, "run").hash(&mut h);
-            let run_spans: Vec<Span> = spans_in(layout_spans, a, b, &[], disjoint_spans).collect();
-            for s in span::layout_spans(&run_spans) {
-                s.hash_layout(&mut h);
-            }
-            found.push((a, b, flow, h.finish(), Box::default(), Some((height, w, n))));
+            let key = run_key(spec.content, a, b, style_key, flow, n, layout_spans, disjoint_spans);
+            found.push((a, b, flow, key, Box::default(), Some((height, w, n))));
         }
     };
     let mut span_cursor = if disjoint_spans && !layout_spans.is_empty() {
@@ -132,18 +143,36 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
         }
         let isolates: Box<[(u32, u32)]> = spec.pills.iter().filter(|p| inside(p, a, b)).map(|p| (p.start - a as u32, p.end - a as u32)).collect();
         let flow = forced.or_else(|| flow_of(words, &isolates)).unwrap_or(last_flow);
+        let blk = spec.blocks.get(k).copied().unwrap_or(Block::Paragraph);
         let mut h = hash::KeyHasher::default();
-        (words, style_key, flow == Flow::Rtl, spec.blocks.get(k).copied().unwrap_or(Block::Paragraph)).hash(&mut h);
-        let line_spans: Vec<Span> = spans_in(layout_spans, a, b, &isolates, disjoint_spans).collect();
-        for s in span::layout_spans(&line_spans) {
-            s.hash_layout(&mut h);
+        (words, style_key, flow == Flow::Rtl, blk).hash(&mut h);
+        if blk == Block::Code && !spec.code_block.is_default() {
+            let digits = if spec.code_block.line_numbers { crate::code_run_digits(spec.blocks, k) } else { 0 };
+            (spec.code_block.pad_x_bits(), spec.code_block.line_numbers, digits).hash(&mut h);
         }
+        hash_layout_spans(layout_spans, a, b, &isolates, disjoint_spans, &mut h);
         for p in pills_in(spec.pills, a, b, &isolates) {
             hash::hash_pill_layout(&p, &mut h);
         }
         for sb in span_boxes_in(spec.span_boxes, a, b, &isolates) {
             if sb.style.has_padding() {
                 (sb.start, sb.end, sb.style.pad_left().to_bits(), sb.style.pad_right().to_bits()).hash(&mut h);
+            }
+        }
+        for r in no_wrap_ranges_in(spec.no_wrap_ranges, a, b, &isolates) {
+            (0x6e6f_7772_6170_0001u64, r.0, r.1).hash(&mut h);
+        }
+        for ss in span_styles_in(spec.span_styles, a, b, &isolates) {
+            (0x7370_616e_7374_7901u64, ss).hash(&mut h);
+        }
+        if !spec.line_widgets.is_empty() {
+            let next_a = if start <= z { Some(start) } else { None };
+            for w in spec.line_widgets {
+                let at = w.at as usize;
+                let in_para = at >= a && next_a.map_or(at <= b, |na| at < na);
+                if in_para {
+                    (0x6c69_6e65_7769_6467u64, at.min(b) - a, w.height.to_bits()).hash(&mut h);
+                }
             }
         }
         found.push((a, b, flow, h.finish(), isolates, None));

@@ -41,7 +41,7 @@ mod win32;
 #[cfg(target_os = "windows")]
 use win32 as host;
 #[cfg(target_os = "windows")]
-pub(crate) use win32::{enter_menu_loop, layout, turns};
+pub(crate) use win32::{Turns, enter_menu_loop, layout, turns};
 
 /// Platforms without native menus: nothing opens, so every request answers `None` at once.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -461,7 +461,7 @@ impl Tx {
             if let Some(s) = s.cast::<S>() { on_pick(s, picked, tx); }
         });
         let request = Request { menu, anchor: anchor.into(), on_pick, field: None, text_menu: false };
-        self.popups.push(Call(Rc::new(RefCell::new(Some(request)))));
+        self.cold_mut().popups.push(Call(Rc::new(RefCell::new(Some(request)))));
     }
 
     /// Answers the pending text-field menu delivered to
@@ -480,7 +480,7 @@ impl Tx {
     /// });
     /// ```
     pub fn resolve_field_menu(&mut self, id: Option<&str>) {
-        self.field_menu_resolution = Some(id.map(str::to_owned));
+        self.cold_mut().field_menu_resolution = Some(id.map(str::to_owned));
     }
 }
 
@@ -579,6 +579,7 @@ impl Session {
 
     /// The answer of a `Resolved` menu, and where the pointer was, once: the session is
     /// `Cancelled` after.
+    #[allow(clippy::type_complexity)]
     fn take_answer(&self) -> Option<(Option<String>, Option<(f32, f32)>)> {
         let mut phase = self.phase.borrow_mut();
         match std::mem::replace(&mut *phase, Phase::Cancelled) {

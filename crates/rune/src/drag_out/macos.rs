@@ -85,6 +85,7 @@ fn outcome(operation: NSDragOperation) -> DragOutcome {
 }
 
 /// The operations the source offers: what the item allows, ignoring modifier keys.
+/// `DragOperation::Ask` has no AppKit equivalent and is ignored.
 fn mask(item: &DragItem) -> NSDragOperation {
     [(DragOperation::Copy, NSDragOperation::Copy), (DragOperation::Move, NSDragOperation::Move), (DragOperation::Link, NSDragOperation::Link)]
         .into_iter().filter(|&(op, _)| item.offers(op)).fold(NSDragOperation::None, |m, (_, ns)| m | ns)
@@ -131,19 +132,31 @@ fn unmute(windows: Muted) {
 }
 
 pub(super) fn begin(window: &winit::window::Window, start: DragOutStart, picture: Option<DragImage>, done: Done) {
+    begin_in(|| crate::platform::macos::content_view(window), start, picture, done);
+}
+
+/// `begin` with the window's content view looked up by `content_view`, on the main thread only.
+/// It runs inside winit's `mouseDragged:`, so every way out reports through `report`: an end
+/// callback that panics must not unwind into AppKit.
+pub(super) fn begin_in(
+    content_view: impl FnOnce() -> Option<Retained<NSView>>,
+    start: DragOutStart,
+    picture: Option<DragImage>,
+    done: Done,
+) {
     // The previous source drops first (reporting if it never ended, and giving back the drag
     // types it took), so this session's muting isn't undone. Outside the borrow: it reports.
     let previous = LIVE.with(|live| live.take());
     drop(previous);
-    let Some(mtm) = MainThreadMarker::new() else { return done(DragOutcome::Cancelled) };
-    let Some(view) = crate::platform::macos::content_view(window) else { return done(DragOutcome::Cancelled) };
-    let Some(event) = drag_event(mtm, &view) else { return done(DragOutcome::Cancelled) };
+    let Some(mtm) = MainThreadMarker::new() else { return report(done, DragOutcome::Cancelled) };
+    let Some(view) = content_view() else { return report(done, DragOutcome::Cancelled) };
+    let Some(event) = drag_event(mtm, &view) else { return report(done, DragOutcome::Cancelled) };
     // SAFETY: AppKit calls on the main thread with live objects; the source outlives the
     // session through LIVE.
     unsafe {
         let (image, frame) = image_and_frame(&start, picture.as_ref());
         let items = pasteboard_items(&start);
-        if items.is_empty() { return done(DragOutcome::Cancelled); }
+        if items.is_empty() { return report(done, DragOutcome::Cancelled); }
         let dragging: Vec<Retained<NSDraggingItem>> = items.iter().enumerate().map(|(i, item)| {
             let d = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), ProtocolObject::from_ref(&**item));
             // Extra files trail a little behind the first, as Finder stacks them.
@@ -170,8 +183,10 @@ pub(super) fn begin(window: &winit::window::Window, start: DragOutStart, picture
 /// event dispatch).
 fn drag_event(mtm: MainThreadMarker, view: &NSView) -> Option<Retained<NSEvent>> {
     let current = NSApplication::sharedApplication(mtm).currentEvent();
-    if let Some(event) = &current {
-        if matches!(event.r#type(), NSEventType::LeftMouseDragged | NSEventType::LeftMouseDown) { return current; }
+    if let Some(event) = &current
+        && matches!(event.r#type(), NSEventType::LeftMouseDragged | NSEventType::LeftMouseDown)
+    {
+        return current;
     }
     // With the button already up, AppKit would never end the session.
     if NSEvent::pressedMouseButtons() & 1 == 0 { return None; }
@@ -326,6 +341,8 @@ mod tests {
         assert_eq!(mask(&DragItem::new().allow_move()), NSDragOperation::Copy | NSDragOperation::Move);
         assert_eq!(mask(&DragItem::new().operation(DragOperation::Move)), NSDragOperation::Move);
         assert_eq!(mask(&DragItem::new().operation(DragOperation::Link).allow(DragOperation::Copy)), NSDragOperation::Link | NSDragOperation::Copy);
+        assert_eq!(mask(&DragItem::new().allow(DragOperation::Ask)), NSDragOperation::Copy);
+        assert_eq!(mask(&DragItem::new().operation(DragOperation::Ask)), NSDragOperation::None);
     }
 
     #[test]

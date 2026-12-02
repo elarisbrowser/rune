@@ -406,6 +406,185 @@ fn ime_option_as_alt_modes_reach_runtime_and_default_text_fields_keep_none() {
     assert_eq!(rt.core().edit.ime_option_as_alt, crate::OptionAsAlt::None);
 }
 
+#[test]
+fn ime_purpose_reaches_runtime_and_default_text_fields_keep_normal() {
+    #[derive(Default)]
+    struct Terminal {
+        field: TextEdit,
+        caret: bool,
+        inert_caret: bool,
+        caret_first: bool,
+        purpose: Option<crate::ImePurpose>,
+    }
+    fn view(s: &Terminal, _: &mut Cx<Terminal>) -> El {
+        let field = text_input(&s.field, TextStyle::new(14.0, 400.0))
+            .key("field")
+            .label("Field")
+            .size(200.0, 30.0)
+            .on_edit(|s: &mut Terminal| &mut s.field);
+        let caret = s.caret.then(|| {
+            let mut c = el().key("caret").absolute(40.0, 20.0).size(2.0, 18.0).ime_cursor();
+            if let Some(purpose) = s.purpose {
+                c = c.ime_purpose(purpose);
+            }
+            if s.inert_caret {
+                c = c.inert();
+            }
+            c
+        });
+        let mut root = col().size(300.0, 200.0);
+        if s.caret_first {
+            root = root.children(caret).child(field);
+        } else {
+            root = root.child(field).children(caret);
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(Terminal { caret: true, ..Default::default() }, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.core().edit.ime_purpose, crate::ImePurpose::Normal, "plain ime_cursor defaults to Normal");
+
+    for purpose in [crate::ImePurpose::Normal, crate::ImePurpose::Password, crate::ImePurpose::Terminal] {
+        rt.update(|s, _| { s.purpose = Some(purpose); });
+        rt.frame(0.0);
+        assert_eq!(rt.core().edit.ime_purpose, purpose, "ime_purpose({purpose:?}) reaches runtime");
+    }
+
+    // Focused text_input always resets ime_purpose to Normal, even when painted AFTER a terminal caret.
+    rt.update(|s, _| {
+        s.caret_first = true;
+        s.purpose = Some(crate::ImePurpose::Terminal);
+        s.field.focused = true;
+    });
+    rt.frame(0.0);
+    assert!(rt.ime_area.is_some());
+    assert_eq!(rt.core().edit.ime_purpose, crate::ImePurpose::Normal);
+
+    // An inert ime_cursor never claims IME or ime_purpose.
+    rt.update(|s, _| { s.field.focused = false; s.inert_caret = true; });
+    rt.frame(0.0);
+    assert_eq!(rt.ime_area, None);
+    assert_eq!(rt.core().edit.ime_purpose, crate::ImePurpose::Normal);
+
+    // Removing the caret resets ime_purpose back to Normal.
+    rt.update(|s, _| { s.inert_caret = false; });
+    rt.frame(0.0);
+    assert_eq!(rt.core().edit.ime_purpose, crate::ImePurpose::Terminal);
+    rt.update(|s, _| { s.caret = false; });
+    rt.frame(0.0);
+    assert_eq!(rt.ime_area, None);
+    assert_eq!(rt.core().edit.ime_purpose, crate::ImePurpose::Normal);
+}
+
+#[test]
+fn memo_reuse_updates_when_ime_purpose_changes() {
+    struct S {
+        purpose: crate::ImePurpose,
+    }
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        // The memoized subtree has a constant dep key, and the caller attaches .ime_purpose(...)
+        // to the memo placeholder root; memo_reuse same_el_cold must detect the change.
+        let _ = cx;
+        let caret = crate::memo("caret-memo", (), || el().key("caret").absolute(12.0, 16.0).size(2.0, 18.0).ime_cursor())
+            .ime_purpose(s.purpose);
+        el().size(200.0, 100.0).child(caret)
+    }
+
+    let mut rt = Runtime::new(S { purpose: crate::ImePurpose::Normal }, view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.core().edit.ime_purpose, crate::ImePurpose::Normal);
+
+    rt.update(|s, tx| { s.purpose = crate::ImePurpose::Terminal; tx.instant(); });
+    rt.frame(0.0);
+    assert_eq!(rt.core().edit.ime_purpose, crate::ImePurpose::Terminal);
+
+    rt.update(|s, tx| { s.purpose = crate::ImePurpose::Normal; tx.instant(); });
+    rt.frame(0.0);
+    assert_eq!(rt.core().edit.ime_purpose, crate::ImePurpose::Normal);
+}
+
+/// A field the app lays out (`El::text_geometry`): the input method's area follows the app's
+/// lines, not the field's own layout, the clause being converted too; screen readers' caret too.
+#[test]
+fn a_field_the_app_lays_out_puts_the_input_method_where_its_lines_say() {
+    struct S {
+        field: TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        // "Hello world" as the app draws it: "Hello " on one line, "world" under it, wider apart
+        // than the field's own font would set it.
+        let lines = vec![
+            crate::TextGeometryLine { range: 0..6, rect: [10.0, 5.0, 60.0, 20.0], carets: vec![10.0, 16.0, 22.0, 28.0, 34.0, 40.0, 46.0] },
+            crate::TextGeometryLine { range: 6..11, rect: [10.0, 25.0, 50.0, 20.0], carets: vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0] },
+        ];
+        col().size(300.0, 200.0).child(text_input(&s.field, TextStyle::new(14.0, 400.0)).key("field").size(200.0, 60.0).on_edit(|s: &mut S| &mut s.field).text_geometry(lines))
+    }
+    let mut field = TextEdit::new("Hello world".to_string());
+    field.set_selection(7, 7);
+    let mut rt = Runtime::new(S { field }, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.update(|s, _| s.field.focused = true);
+    rt.frame(0.0);
+    assert_eq!(rt.ime_area, Some([20.0, 25.0, 2.0, 20.0]), "the caret after \"w\", on the app's second line");
+    let i = rt.core().focused_index().expect("the field has focus");
+    assert_eq!(rt.core().caret_rect(&rt.core().tree.nodes, i), Some([20.0, 25.0, 1.5, 20.0]));
+    // At a line's end: the next line's start.
+    rt.update(|s, _| s.field.set_selection(6, 6));
+    rt.frame(0.0);
+    assert_eq!(rt.ime_area, Some([10.0, 25.0, 2.0, 20.0]));
+}
+
+/// The caret of a field the app lays out, under an ancestor drawn shifted (a page in a viewer
+/// that moves its content with an offset): where the geometry says on the drawn field, the same
+/// place as its input method area. It was on the layout box, 12 points above the drawn line.
+#[test]
+fn a_field_the_app_lays_out_reports_its_caret_where_it_is_drawn() {
+    struct S {
+        field: TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let lines = vec![crate::TextGeometryLine { range: 0..5, rect: [10.0, 5.0, 50.0, 20.0], carets: vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0] }];
+        let field = text_input(&s.field, TextStyle::new(14.0, 400.0)).key("field").size(200.0, 60.0).on_edit(|s: &mut S| &mut s.field).text_geometry(lines);
+        col().size(300.0, 200.0).child(el().key("page").size(300.0, 100.0).offset(0.0, 12.0).child(field))
+    }
+    let mut field = TextEdit::new("Hello".to_string());
+    field.set_selection(2, 2);
+    let mut rt = Runtime::new(S { field }, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.update(|s, _| s.field.focused = true);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    let area = rt.ime_area.expect("the field's input method area");
+    assert_eq!(area, [30.0, 17.0, 2.0, 20.0], "the caret after \"He\", on the field drawn 12 points down");
+    let i = rt.core().focused_index().expect("the field has focus");
+    assert_eq!(rt.core().caret_rect(&rt.core().tree.nodes, i), Some([30.0, 17.0, 1.5, 20.0]), "the caret where the geometry and the input method area put it");
+}
+
+/// A clause being converted that ends where the app's line breaks: the input method's area
+/// spans it on its own line, not the 2-point caret the next line's start would leave.
+#[test]
+fn a_clause_ending_at_the_apps_line_break_spans_its_line() {
+    struct S {
+        field: TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let lines = vec![
+            crate::TextGeometryLine { range: 0..6, rect: [10.0, 5.0, 60.0, 20.0], carets: vec![10.0, 16.0, 22.0, 28.0, 34.0, 40.0, 46.0] },
+            crate::TextGeometryLine { range: 6..11, rect: [10.0, 25.0, 50.0, 20.0], carets: vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0] },
+        ];
+        col().size(300.0, 200.0).child(text_input(&s.field, TextStyle::new(14.0, 400.0)).key("field").size(200.0, 60.0).on_edit(|s: &mut S| &mut s.field).text_geometry(lines))
+    }
+    let mut field = TextEdit::new("world".to_string());
+    field.set_selection(0, 0);
+    let mut rt = Runtime::new(S { field }, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.update(|s, _| s.field.focused = true);
+    rt.frame(0.0);
+    // "Hello " composed before "world", all of it the clause being converted.
+    rt.ime(Ime::Enabled);
+    rt.ime(Ime::Preedit("Hello ".into(), Some((0, 6)), Vec::new()));
+    rt.frame(0.0);
+    assert_eq!(rt.ime_area, Some([10.0, 5.0, 36.0, 20.0]), "under the clause, to its line's end");
+}
+
 /// A double-click's word as selected: on Windows with the space after it (`selectable::with_trailing_space`).
 fn w(word: &str) -> String {
     if cfg!(target_os = "windows") { format!("{word} ") } else { word.to_owned() }

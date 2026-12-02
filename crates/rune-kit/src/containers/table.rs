@@ -86,6 +86,7 @@ enum Width {
 pub struct TableColumn {
     id: String,
     title: String,
+    label: Option<String>,
     width: Width,
     min: f32,
     max: f32,
@@ -101,6 +102,7 @@ impl TableColumn {
         TableColumn {
             id: id.into(),
             title: title.into(),
+            label: None,
             width: Width::Flex(1.0),
             min: 48.0,
             max: f32::INFINITY,
@@ -108,6 +110,15 @@ impl TableColumn {
             sortable: false,
             resizable: true,
         }
+    }
+    /// Accessible name for this column's header and resize handle, defaulting to [`Self::title`].
+    ///
+    /// Use when the visible header is a symbol or blank (such as `"#"` for a row-number column)
+    /// so assistive technology reads a descriptive name. Blank strings clear the override and
+    /// fall back to [`Self::title`].
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = crate::nonblank(label);
+        self
     }
     /// A fixed width in points.
     pub fn width(mut self, w: f32) -> Self {
@@ -157,6 +168,10 @@ impl TableColumn {
     /// ```
     pub fn title(&self) -> &str {
         &self.title
+    }
+    /// The column's accessible name: the override from [`Self::label`], else [`Self::title`].
+    pub fn accessible_label(&self) -> &str {
+        self.label.as_deref().unwrap_or(&self.title)
     }
     /// The declared fixed width in points, or `None` for a flex column.
     ///
@@ -318,6 +333,10 @@ impl From<&str> for Cell {
 /// gives, so the selection follows a row through a re-sort.
 pub struct TableState {
     key: String,
+    /// `key`'s viewport child, built once so a scrolling build needn't format it every frame.
+    viewport_key: String,
+    /// `key`'s viewport child when wrapped by [`Table::scroll_bar`] (`wrap_scroll_area`).
+    viewport_bar_key: String,
     multi: bool,
     sort: Option<(String, SortDir)>,
     widths: HashMap<String, f32>,
@@ -351,6 +370,8 @@ impl TableState {
     pub fn new() -> TableState {
         TableState {
             key: "table".into(),
+            viewport_key: "table/viewport".into(),
+            viewport_bar_key: "table/viewport-scroll-area/viewport".into(),
             multi: false,
             sort: None,
             widths: HashMap::new(),
@@ -373,6 +394,8 @@ impl TableState {
     /// [`Self::reveal`] looks for the row there, so give each table on screen its own.
     pub fn key(mut self, key: impl Into<String>) -> Self {
         self.key = key.into();
+        self.viewport_key = format!("{}/viewport", self.key);
+        self.viewport_bar_key = format!("{}/viewport-scroll-area/viewport", self.key);
         self
     }
     /// Several rows can be selected (Shift, Cmd-click, Cmd-A).
@@ -585,7 +608,10 @@ impl TableState {
                 return KeyOutcome::Handled;
             }
             NavAction::Escape => return KeyOutcome::Ignored,
-            NavAction::Move { step, extend } => (step.target(at, len, false).unwrap(), extend),
+            NavAction::Move { step, extend } => match step.target(at, len, false) {
+                Some(target) => (target, extend),
+                None => return KeyOutcome::Ignored,
+            },
         };
         let before = self.cursor.clone();
         if extend && self.multi {
@@ -620,8 +646,12 @@ impl TableState {
         dir
     }
 
-    fn update_viewport(&mut self, x: f32, height: f32, row_height: f32, tx: &mut Tx) {
-        self.columns.set_viewport_x(x);
+    fn handle_horizontal_key(&self, ev: &KeyEvent, viewport_path: &str, total_width: f32, tx: &mut Tx) -> bool {
+        self.columns.step_horizontal_key(ev, viewport_path, total_width, tx)
+    }
+
+    fn update_viewport(&mut self, x: f32, width: f32, height: f32, row_height: f32, tx: &mut Tx) {
+        self.columns.set_viewport_bounds(x, width);
         if self.viewport == height && self.row_height == row_height {
             tx.live_only();
         }
@@ -748,6 +778,7 @@ mod tests {
         let default = TableColumn::new("name", "Name");
         assert_eq!(default.id(), "name");
         assert_eq!(default.title(), "Name");
+        assert_eq!(default.accessible_label(), "Name");
         assert_eq!(default.fixed_width(), None);
         assert_eq!(default.flex_weight(), Some(1.0));
         assert_eq!(default.min_width(), 48.0);
@@ -776,6 +807,21 @@ mod tests {
         let weighted = TableColumn::new("desc", "Description").flex(2.5);
         assert_eq!(weighted.fixed_width(), None);
         assert_eq!(weighted.flex_weight(), Some(2.5));
+        let labelled = TableColumn::new("n", "#").label("Row");
+        assert_eq!(labelled.title(), "#");
+        assert_eq!(labelled.accessible_label(), "Row");
+        assert_eq!(labelled.label("   ").accessible_label(), "#", "blank label falls back to title");
+    }
+
+    #[test]
+    fn a_table_key_names_its_viewport_for_the_wide_layout_measure() {
+        let st = TableState::new();
+        assert_eq!(st.viewport_key, "table/viewport");
+        assert_eq!(st.viewport_bar_key, "table/viewport-scroll-area/viewport");
+        let st = st.key("log-table");
+        assert_eq!(st.key, "log-table");
+        assert_eq!(st.viewport_key, "log-table/viewport");
+        assert_eq!(st.viewport_bar_key, "log-table/viewport-scroll-area/viewport");
     }
 
     #[test]

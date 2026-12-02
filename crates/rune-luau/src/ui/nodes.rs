@@ -17,6 +17,7 @@ pub(crate) const BUILTINS: &[(&str, ffi::lua_CFunction)] = &[
     ("col", ui_col),
     ("box", ui_box),
     ("text", ui_text),
+    ("rich", super::rich::ui_rich),
     ("spacer", ui_spacer),
     ("virtualList", super::rows::ui_virtual_list),
     ("each", super::view::ui_each),
@@ -58,26 +59,33 @@ unsafe extern "C-unwind" fn ui_spacer(state: *mut ffi::lua_State) -> c_int {
 }
 
 
-/// What a node starts from: a box (and which kind, for its template) or a text.
+/// What a node starts from: a box (and which kind, for its template), plain text, or rich text.
 enum Base {
     Box(fn() -> El, u8),
     Text(String),
+    Rich(c_int),
 }
 
 /// Where a node's props tables sit on the stack, 0 for none: its style, decoded once when
 /// frozen, and its own props laid over it.
 #[derive(Clone, Copy)]
-struct Layers {
-    style: c_int,
-    props: c_int,
+pub(crate) struct Layers {
+    pub(crate) style: c_int,
+    pub(crate) props: c_int,
 }
 
 impl Layers {
-    const NONE: Layers = Layers { style: 0, props: 0 };
+    pub(crate) const NONE: Layers = Layers { style: 0, props: 0 };
 
-    fn one(at: c_int) -> Layers {
+    pub(crate) fn one(at: c_int) -> Layers {
         Layers { style: at, props: 0 }
     }
+}
+
+/// Builds a `ui.rich(items, ...)` node from the segments table at `items`.
+pub(crate) unsafe fn build_rich(state: *mut ffi::lua_State, items: c_int, layers: Layers) -> Result<c_int, String> {
+    // SAFETY: caller validated `items` and `layers` are valid slots on `state`.
+    unsafe { build(state, Base::Rich(items), layers, 0) }
 }
 
 /// `ui.row(props?, children?)`, `ui.row(style, props?, children?)`, or `ui.row(children)`.
@@ -111,11 +119,7 @@ unsafe extern "C-unwind" fn ui_text(state: *mut ffi::lua_State) -> c_int {
             (ffi::LUA_TNIL, _) => (Layers::NONE, 3),
             _ => (Layers::NONE, 2),
         };
-        let content = match words(state, values) {
-            Ok(content) => content,
-            Err(message) => return guard(state, || Err(message)),
-        };
-        guard(state, move || build(state, Base::Text(content), layers, 0))
+        guard(state, || build(state, Base::Text(words(state, values)?), layers, 0))
     }
 }
 
@@ -143,16 +147,16 @@ unsafe fn words(state: *mut ffi::lua_State, values: c_int) -> Result<String, Str
             rest = after;
             continue;
         }
-        let n: c_int = after[..digits].parse().unwrap_or(0);
-        let at = values + n - 1;
-        if n < 1 || at > last {
-            return Err(format!("ui.text: {{{n}}} has no value"));
-        }
+        let written = &after[..digits];
+        let at = written.parse::<c_int>().ok().and_then(|n| n.checked_sub(1)).filter(|k| *k >= 0).and_then(|k| values.checked_add(k));
+        let Some(at) = at.filter(|at| *at <= last) else {
+            return Err(format!("ui.text: {{{written}}} has no value"));
+        };
         // SAFETY: `at` is one of this C function's arguments.
         match unsafe { props::read(state, at) } {
             Value::Str(s) => out.push_str(s),
             Value::Num(n) => props::push_num(&mut out, n),
-            other => return Err(format!("ui.text: {{{n}}} must be a string or a number, got {}", props::name(other))),
+            other => return Err(format!("ui.text: {{{written}}} must be a string or a number, got {}", props::name(other))),
         }
         rest = &after[digits + 1..];
     }
@@ -181,40 +185,51 @@ pub(crate) unsafe fn keyed(state: *mut ffi::lua_State, idx: c_int) -> bool {
 /// and only the props laid over it are read.
 unsafe fn build(state: *mut ffi::lua_State, base: Base, layers: Layers, children: c_int) -> Result<c_int, String> {
     top(|frame| {
-        let is_text = matches!(base, Base::Text(_));
+        let is_text = matches!(base, Base::Text(_) | Base::Rich(_));
+        let is_rich = matches!(base, Base::Rich(_));
         let kind = match base {
             Base::Box(_, kind) => kind,
-            Base::Text(_) => u8::MAX,
+            Base::Text(_) | Base::Rich(_) => u8::MAX,
         };
         let Frame { arena, attach, env } = frame;
+        // Decode `ui.rich` segments before any template colour recording begins.
+        let (box_fn, text_content, rich) = match base {
+            Base::Box(f, _) => (Some(f), None, None),
+            Base::Text(s) => (None, Some(s), None),
+            Base::Rich(items) => {
+                // SAFETY: `items` is a validated table slot on `state`'s stack.
+                let (s, r) = unsafe { super::rich::read_segments(state, items, env) }?;
+                (None, Some(s), Some(r))
+            }
+        };
         // SAFETY: `layers.style` is 0 or a table on this stack.
         let template = (layers.style > 0 && unsafe { ffi::lua_getreadonly(state, layers.style) } != 0)
             // SAFETY: as above.
             .then(|| (unsafe { ffi::lua_topointer(state, layers.style) } as usize, kind));
-        let reused = template.and_then(|key| env.templates.borrow().get(key, env, layers.props > 0));
+        let reused = template.and_then(|key| env.templates.borrow().get(key, env, layers.props > 0 || is_rich));
         // The node's props still to apply once its children are in: none for a whole template.
         let (slot, pending) = match reused {
             Some(Reuse::Whole(mut el)) => {
-                if let Base::Text(s) = base {
+                if let Some(s) = text_content {
                     el.set_content(s);
                 }
                 (arena.alloc(el)?, None)
             }
             Some(Reuse::Under(mut el, mut p)) => {
-                if let Base::Text(s) = base {
+                if let Some(s) = text_content {
                     el.set_content(s);
                 }
                 let slot = arena.alloc(el)?;
-                // SAFETY: `layers.props` is a table on `state`'s stack and decoding does not re-enter Luau.
+                // SAFETY: `layers.props` is 0 or a table on `state`'s stack and decoding does not re-enter Luau.
                 let press = unsafe { decode_props(state, layers.props, env, is_text, &mut p, arena.get_mut(slot)) }?;
                 (slot, Some((p, press)))
             }
             None => {
-                let slot = arena.alloc(match base {
-                    Base::Box(f, _) => f(),
+                let slot = arena.alloc(match box_fn {
+                    Some(f) => f(),
                     // A plugin's words read the way they're written (dir="auto"), an English
                     // label in an Arabic window included, unless the node sets `dir`.
-                    Base::Text(s) => text(s).dir(rune::Direction::Auto),
+                    None => text(text_content.unwrap_or_default()).dir(rune::Direction::Auto),
                 })?;
                 let mut p = Props::new(env);
                 if template.is_some() {
@@ -225,13 +240,14 @@ unsafe fn build(state: *mut ffi::lua_State, base: Base, layers: Layers, children
                 let colors = env.recording.take();
                 let mut press = decoded?;
                 // The template is the node without children, words or handlers, finished and not.
-                if let (Some(key), Some(colors), None, None, false) = (template, colors, &press, p.on_hover.as_ref().or(p.on_middle_press.as_ref()).or(p.on_scroll.as_ref()), p.uncacheable) {
+                let has_handler = press.is_some() || p.on_hover.is_some() || p.on_middle_press.is_some() || p.on_drag.is_some() || p.on_link.is_some() || p.on_scroll.is_some();
+                if let (Some(key), Some(colors), false, false) = (template, colors, has_handler, p.uncacheable) {
                     let mut under = arena.get_mut(slot).clone();
                     if is_text {
                         under.set_content(String::new());
                     }
                     let mut el = under.clone();
-                    p.clone().finish(&mut el, env, is_text, None, *attach);
+                    p.clone().finish(&mut el, env, is_text, None, attach);
                     // SAFETY: `layers.style` is the frozen table's slot.
                     unsafe { env.templates.borrow_mut().put(state, layers.style, key, env, el, under, p.clone(), colors) };
                 }
@@ -251,8 +267,15 @@ unsafe fn build(state: *mut ffi::lua_State, base: Base, layers: Layers, children
                 return Err(message);
             }
         }
+        let mut rich_default_color = None;
         if let Some((p, press)) = pending {
-            p.finish(arena.get_mut(slot), env, is_text, press, *attach);
+            if rich.is_some() {
+                rich_default_color = Some(p.resolved_text_color(env));
+            }
+            p.finish(arena.get_mut(slot), env, is_text, press, attach);
+        }
+        if let Some(rich) = rich {
+            rich.apply(arena.get_mut(slot), rich_default_color.unwrap_or_else(|| env.text_color()));
         }
         // SAFETY: pushes the handle as this C function's result.
         unsafe { ffi::lua_pushlightuserdata(state, arena.handle(slot)) };
@@ -289,6 +312,16 @@ unsafe fn decode_props(state: *mut ffi::lua_State, props: c_int, env: &Env, is_t
                         Value::Func => p.on_middle_press = Some(env.reference(state, -1)),
                         Value::Nil => {}
                         other => return Err(format!("onMiddlePress must be a function, got {}", props::name(other))),
+                    },
+                    Ok(Atom::OnDrag) => match v {
+                        Value::Func => p.on_drag = Some(env.reference(state, -1)),
+                        Value::Nil => {}
+                        other => return Err(format!("onDrag must be a function, got {}", props::name(other))),
+                    },
+                    Ok(Atom::OnLink) => match v {
+                        Value::Func => p.on_link = Some(env.reference(state, -1)),
+                        Value::Nil => {}
+                        other => return Err(format!("onLink must be a function, got {}", props::name(other))),
                     },
                     Ok(Atom::OnScroll) => match v {
                         Value::Func => p.on_scroll = Some(env.reference(state, -1)),
@@ -394,8 +427,8 @@ impl Iterator for Children<'_> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        // Holes (`nil`, `false`) are rare; counting every slot reserves the list once.
-        let left = self.len + 1 - self.next;
-        (left, Some(left))
+        // Holes (`nil`, `false`) are rare; cap initial pre-allocation so huge sparse tables stay small.
+        let left = (self.len + 1).saturating_sub(self.next);
+        (left.min(64), Some(left))
     }
 }

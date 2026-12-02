@@ -87,7 +87,7 @@ pub(crate) fn ns_cursor(d: &Decoded) -> Result<Retained<NSObject>, String> {
         if data.is_null() || stride < w * 4 { return Err("the cursor bitmap has no pixels".into()); }
         for (y, row) in d.rgba.chunks_exact(w as usize * 4).enumerate() {
             let out = std::slice::from_raw_parts_mut(data.offset(y as isize * stride), w as usize * 4);
-            for (o, p) in out.chunks_exact_mut(4).zip(row.chunks_exact(4)) {
+            for (o, p) in out.as_chunks_mut::<4>().0.iter_mut().zip(row.as_chunks::<4>().0.iter()) {
                 for i in 0..3 { o[i] = ((p[i] as u32 * p[3] as u32 + 127) / 255) as u8; }
                 o[3] = p[3];
             }
@@ -150,11 +150,13 @@ pub(crate) fn resolve_ns_cursor(cursor: Cursor) -> Option<Retained<NSObject>> {
             // Public from macOS 15; before that only as the private selectors winit uses.
             M::ZoomIn => named(class, &[objc2::sel!(zoomInCursor), objc2::sel!(_zoomInCursor)]),
             M::ZoomOut => named(class, &[objc2::sel!(zoomOutCursor), objc2::sel!(_zoomOutCursor)]),
-            // AppKit has neither in public: the private selectors winit uses, else the arrow.
+            // AppKit has none of these in public: the private selectors winit, Chrome, and Safari
+            // use, else the arrow.
             M::Help => named(class, &[objc2::sel!(_helpCursor)]),
-            M::Progress => named(class, &[objc2::sel!(busyButClickableCursor)]),
+            M::Progress | M::Wait => named(class, &[objc2::sel!(busyButClickableCursor)]),
             // No built-in NSCursor class method: loaded from the system/app image, falling back to
-            // the arrow if unavailable.
+            // the arrow if unavailable. MoveImage backs both Move and AllScroll (matching winit,
+            // Chrome, and Safari).
             M::Transparent => TRANSPARENT.with(Clone::clone).or_else(|| arrow(class)),
             M::MoveImage => MOVE.with(Clone::clone).or_else(|| arrow(class)),
             M::CellImage => CELL.with(Clone::clone).or_else(|| arrow(class)),

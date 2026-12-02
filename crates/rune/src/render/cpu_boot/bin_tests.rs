@@ -1,0 +1,144 @@
+use super::super::{CpuPainter, Scene, Target, paint};
+use super::{Bins, BinsScratch, Show, plan_layers, plan_layers_into};
+use crate::pixels::ImageAtlas;
+use crate::render::{Instance, KIND_BACKDROP_BLUR, KIND_RECT, LayerSpec, NO_CLIP};
+use crate::text::Atlas;
+
+const SIZE: (u32, u32) = (64, 32);
+const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+
+fn quad(bounds: [f32; 4], fill: [f32; 4]) -> Instance {
+    Instance { rect: bounds, radii: [0.0; 4], fill, border: [0.0; 4], params: [0.0, KIND_RECT, 0.0, 1.0], uv: [0.0; 4], clip: NO_CLIP, fade: [0; 4] }
+}
+
+fn layer() -> Instance { Instance::begin_layer([0.0, 0.0, 64.0, 32.0], NO_CLIP, LayerSpec { opacity: 0.5, ..LayerSpec::default() }) }
+
+/// Paints `instances` twice through a painter into one buffer (the second frame diffs against the
+/// first) and once through `paint`, returning the pixel at (4, 4) and the one at (40, 20) of each.
+fn painted(instances: &[Instance]) -> Vec<[[u8; 4]; 2]> {
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let scene = Scene::new(instances, &atlas, &images, SIZE, [0.0, 0.0, 0.0, 1.0]).srgb_blend(true);
+    let at = |buf: &[u8], x: usize, y: usize| { let i = (y * SIZE.0 as usize + x) * 4; [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]] };
+    let mut frames = Vec::new();
+    let mut painter = CpuPainter::new(2);
+    let mut out = vec![0u8; (SIZE.0 * SIZE.1 * 4) as usize];
+    for _ in 0..2 {
+        painter.paint(&scene, &mut Target::new(&mut out, SIZE.0, SIZE.1)).expect("a painter paints the frame");
+        frames.push([at(&out, 4, 4), at(&out, 40, 20)]);
+    }
+    let mut out = vec![0u8; (SIZE.0 * SIZE.1 * 4) as usize];
+    paint(&scene, &mut Target::new(&mut out, SIZE.0, SIZE.1), 2).expect("paint paints the frame");
+    frames.push([at(&out, 4, 4), at(&out, 40, 20)]);
+    frames
+}
+
+/// A layer opened after the frame's first instance and never closed draws nothing, and what came
+/// before it still paints.
+#[test]
+fn an_unclosed_layer_after_the_first_instance_paints_nothing() {
+    let red = quad([0.0, 0.0, 16.0, 16.0], RED);
+    let instances = [red, layer(), quad([32.0, 16.0, 16.0, 16.0], BLUE)];
+    let bins = Bins::of(&Scene::new(&instances, &Atlas::new(), &ImageAtlas::default(), SIZE, [0.0; 4]).srgb_blend(true));
+    assert_eq!((bins.layers[0].show, bins.layers[0].end), (Show::Hidden, 2), "the scope runs to the frame's end, hidden");
+    for [left, right] in painted(&instances) {
+        assert_eq!(left, [0, 0, 255, 255], "the quad before the layer paints");
+        assert_eq!(right, [0, 0, 0, 255], "the unclosed layer's contents don't");
+    }
+}
+
+/// An outer layer left open around a closed inner one hides both; a stray end closes nothing.
+#[test]
+fn unbalanced_layer_ends_paint_what_is_outside_them() {
+    let red = quad([0.0, 0.0, 16.0, 16.0], RED);
+    let blue = quad([32.0, 16.0, 16.0, 16.0], BLUE);
+    for [left, right] in painted(&[red, layer(), layer(), blue, Instance::end_layer()]) {
+        assert_eq!((left, right), ([0, 0, 255, 255], [0, 0, 0, 255]), "only the quad outside the open layer paints");
+    }
+    for [left, right] in painted(&[Instance::end_layer(), red, Instance::end_layer(), blue]) {
+        assert_eq!((left, right), ([0, 0, 255, 255], [255, 0, 0, 255]), "stray ends draw nothing and hide nothing");
+    }
+}
+
+#[test]
+fn bins_refill_and_painter_reuse_match_fresh_bins_across_shrinking_scenes() {
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let blur = Instance {
+        rect: [8.0, 8.0, 48.0, 24.0],
+        radii: [0.0; 4],
+        fill: [0.2, 0.2, 0.2, 0.5],
+        border: [0.0; 4],
+        params: [8.0, KIND_BACKDROP_BLUR, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip: NO_CLIP,
+        fade: [0; 4],
+    };
+    let rich = [
+        quad([0.0, 0.0, 128.0, 64.0], RED),
+        blur,
+        Instance::begin_layer([4.0, 4.0, 60.0, 28.0], NO_CLIP, LayerSpec { opacity: 0.75, ..LayerSpec::default() }),
+        quad([8.0, 8.0, 32.0, 16.0], BLUE),
+        Instance::end_layer(),
+        Instance::begin_layer([0.0, 0.0, 64.0, 32.0], NO_CLIP, LayerSpec { opacity: 1.0, ..LayerSpec::default() }),
+        quad([64.0, 32.0, 64.0, 32.0], BLUE),
+        Instance::end_layer(),
+    ];
+    let small = [quad([2.0, 2.0, 20.0, 10.0], BLUE)];
+    let empty: [Instance; 0] = [];
+
+    let mut reused = Bins::default();
+    let mut scratch = BinsScratch::default();
+    let mut plans_into = Vec::new();
+    let mut scope_into = std::collections::HashMap::new();
+    let mut open_into = Vec::new();
+    for (insts, size) in [(&rich[..], (128, 64)), (&small[..], SIZE), (&empty[..], (32, 16)), (&rich[..], (128, 64))] {
+        let scene = Scene::new(insts, &atlas, &images, size, [0.0, 0.0, 0.0, 1.0]).srgb_blend(true);
+        let fresh = Bins::of(&scene);
+        reused.refill(&scene, &mut scratch);
+        assert_eq!((reused.cols, reused.rows), (fresh.cols, fresh.rows));
+        assert_eq!(reused.bounds, fresh.bounds);
+        assert_eq!(reused.covered, fresh.covered);
+        assert_eq!(reused.within, fresh.within);
+        assert_eq!(reused.quiet, fresh.quiet);
+        assert_eq!(reused.culled, fresh.culled);
+        assert_eq!(reused.blurs.len(), fresh.blurs.len());
+        assert_eq!(reused.scope, fresh.scope);
+        assert_eq!(reused.layers.len(), fresh.layers.len());
+        for (a, b) in reused.layers.iter().zip(&fresh.layers) {
+            assert_eq!((a.begin, a.end, a.show, a.bounds, a.additive, a.hole, a.turn), (b.begin, b.end, b.show, b.bounds, b.additive, b.hole, b.turn));
+        }
+        for t in 0..fresh.tile_count() {
+            assert_eq!(reused.tile(t), fresh.tile(t), "tile {t} mismatch");
+        }
+        let (want_plans, want_scope) = plan_layers(insts, size);
+        plan_layers_into(insts, size, &mut plans_into, &mut scope_into, &mut open_into);
+        assert_eq!(scope_into, want_scope);
+        assert_eq!(plans_into.len(), want_plans.len());
+    }
+
+    // Multi-frame CpuPainter sequence exercising spare_bins swap, redo reuse, prev.instances reuse, and forget().
+    let mut painter = CpuPainter::new(2);
+    let mut retained = vec![0u8; 128 * 64 * 4];
+    let mut fresh_buf = vec![0u8; 128 * 64 * 4];
+    let step2 = [
+        quad([0.0, 0.0, 128.0, 64.0], RED),
+        blur,
+        quad([16.0, 16.0, 48.0, 24.0], BLUE),
+    ];
+    let step3 = [
+        quad([0.0, 0.0, 128.0, 64.0], BLUE),
+        blur,
+        quad([16.0, 16.0, 48.0, 24.0], RED),
+    ];
+    for (idx, insts) in [&rich[..], &step2[..], &step3[..], &small[..]].into_iter().enumerate() {
+        if idx == 2 {
+            painter.forget();
+            retained.fill(0);
+        }
+        let scene = Scene::new(insts, &atlas, &images, (128, 64), [0.0, 0.0, 0.0, 1.0]).srgb_blend(true);
+        painter.paint(&scene, &mut Target::new(&mut retained, 128, 64)).expect("painter frame");
+        fresh_buf.fill(0);
+        paint(&scene, &mut Target::new(&mut fresh_buf, 128, 64), 2).expect("fresh frame");
+        assert_eq!(retained, fresh_buf, "frame {idx} retained paint must match fresh paint");
+    }
+}

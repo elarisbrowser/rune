@@ -1,6 +1,9 @@
+#[cfg(target_os = "windows")]
 use super::warm_frame;
+#[cfg(target_os = "windows")]
 use crate::render::{Gpu, Instance, KIND_RECT, NO_CLIP, Renderer};
 
+#[cfg(target_os = "windows")]
 fn rect_instance() -> Instance {
     Instance {
         rect: [0.0, 0.0, 16.0, 16.0],
@@ -19,6 +22,7 @@ fn rect_instance() -> Instance {
 /// before `warm_frame` draws, or wgpu rejects the render pass with a validation error; likewise
 /// for a parked `Bgra8UnormSrgb` renderer handed to a `Bgra8Unorm` (`srgb_blend == true`) window,
 /// and `srgb_blend` must match the window's mode even when the format already agrees.
+#[cfg(target_os = "windows")]
 #[test]
 fn warm_frame_rebuilds_renderer_for_target_format() {
     let Some(gpu) = Gpu::test_headless() else { return };
@@ -240,39 +244,93 @@ fn urgent_needs_gpu_handover_bypasses_quiet_wait_and_skips_degraded_drift() {
 }
 
 #[test]
+fn a_paused_hand_over_outlives_the_finish_limit_and_resumes_once_input_stops() {
+    use super::{FINISH_LIMIT, NUDGE_EVERY, QUIET_WAIT, WaitingTurn, waiting_turn};
+    use std::time::Duration;
+    let t0 = crate::time::now();
+
+    // Input keeps coming for 10 s: `since` follows each input, and the hand-over waits (nudging
+    // as before) and never fails.
+    let mut since = t0;
+    let mut nudged = None;
+    for ms in (0..=10_000).step_by(16) {
+        let now = t0 + Duration::from_millis(ms);
+        since = now;
+        match waiting_turn(now, since, nudged, true, true) {
+            WaitingTurn::Fail | WaitingTurn::Resume => panic!("a hand-over paused for input gave way at {ms} ms"),
+            WaitingTurn::Nudge => nudged = Some(now),
+            WaitingTurn::Wait => {}
+        }
+    }
+    // The input stops, the window goes on animating: never a failure, past the finish limit too,
+    // while input is still waiting; with none waiting, it resumes `QUIET_WAIT` after the last.
+    for after in [Duration::ZERO, QUIET_WAIT, FINISH_LIMIT, FINISH_LIMIT * 4] {
+        assert_ne!(waiting_turn(since + after, since, None, true, true), WaitingTurn::Fail, "{after:?}");
+        assert_ne!(waiting_turn(since + after, since, None, true, true), WaitingTurn::Resume, "{after:?}");
+    }
+    assert_eq!(waiting_turn(since + QUIET_WAIT - Duration::from_millis(1), since, None, true, false), WaitingTurn::Nudge);
+    assert_eq!(waiting_turn(since + QUIET_WAIT - Duration::from_millis(1), since, Some(since + QUIET_WAIT - NUDGE_EVERY), true, false), WaitingTurn::Wait);
+    assert_eq!(waiting_turn(since + QUIET_WAIT, since, Some(since + QUIET_WAIT), true, false), WaitingTurn::Resume);
+    assert_eq!(waiting_turn(since + FINISH_LIMIT * 2, since, None, true, false), WaitingTurn::Resume);
+}
+
+#[test]
+fn an_unpaused_hand_over_waits_nudges_and_fails_as_on_dev() {
+    use super::{FINISH_LIMIT, NUDGE_EVERY, WaitingTurn, waiting_turn};
+    use std::time::Duration;
+    // The turn before paused counted, for a hand-over not paused.
+    // differs from dev: dev took this turn for a paused hand-over too, failing it 5 s after its
+    // last input; a paused one now never fails and resumes `QUIET_WAIT` after its input stops.
+    fn reference(now: crate::time::Instant, since: crate::time::Instant, nudged: Option<crate::time::Instant>) -> WaitingTurn {
+        if now >= since + FINISH_LIMIT { return WaitingTurn::Fail; }
+        if now < nudged.unwrap_or(since) + NUDGE_EVERY { return WaitingTurn::Wait; }
+        WaitingTurn::Nudge
+    }
+    let since = crate::time::now();
+    let offsets = [0, 1, 50, 99, 100, 101, 1_000, 4_899, 4_900, 4_999, 5_000, 5_001, 10_000];
+    for &now in &offsets {
+        let now = since + Duration::from_millis(now);
+        for nudged in std::iter::once(None).chain(offsets.iter().map(|&n| Some(since + Duration::from_millis(n)))) {
+            for input_pending in [false, true] {
+                assert_eq!(waiting_turn(now, since, nudged, false, input_pending), reference(now, since, nudged), "{:?} {nudged:?} {input_pending}", now - since);
+            }
+        }
+    }
+}
+
+#[test]
 fn opaque_second_window_ignores_software_gpu_in_pool_under_auto_automatic() {
-    use super::super::cpu_frame::win32_opens_on_cpu;
     use crate::gpu::fallback::Policy;
     use crate::window::CpuFirst;
     use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, VirtualGpu};
 
     // Opaque second window on software-only machine whose transparent window/overlay populated
     // gpu_pool with WARP (DeviceType::Cpu): stays on CpuPainter under Auto + Automatic.
-    assert!(win32_opens_on_cpu(CpuFirst::Auto, Policy::Automatic, false, false, Some(Cpu)));
+    assert!(CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
 
     // Pinned WARP (WGPU_ADAPTER_NAME): bit-identical reuse of pooled GPU.
-    assert!(!win32_opens_on_cpu(CpuFirst::Auto, Policy::Pinned, false, false, Some(Cpu)));
+    assert!(!CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Pinned, false, false, Some(Cpu)));
 
     // Hardware GPUs in gpu_pool: bit-identical reuse of pooled hardware GPU.
     for hw in [IntegratedGpu, DiscreteGpu, VirtualGpu] {
-        assert!(!win32_opens_on_cpu(CpuFirst::Auto, Policy::Automatic, false, false, Some(hw)), "{hw:?}");
-        assert!(!win32_opens_on_cpu(CpuFirst::Auto, Policy::Pinned, false, false, Some(hw)), "{hw:?} pinned");
+        assert!(!CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(hw)), "{hw:?}");
+        assert!(!CpuFirst::Auto.opens_on_cpu_with_pool(Policy::Pinned, false, false, Some(hw)), "{hw:?} pinned");
     }
 
     // Transparent windows and overlays always open on GPU regardless of mode/policy/pool.
     for mode in [CpuFirst::Auto, CpuFirst::Only, CpuFirst::Off] {
         for policy in [Policy::Automatic, Policy::Pinned] {
             for pool in [None, Some(Cpu), Some(DiscreteGpu)] {
-                assert!(!win32_opens_on_cpu(mode, policy, true, false, pool), "transparent {mode:?} {policy:?} {pool:?}");
+                assert!(!mode.opens_on_cpu_with_pool(policy, true, false, pool), "transparent {mode:?} {policy:?} {pool:?}");
             }
         }
     }
 
     // CpuFirst::Off never opens on CPU; CpuFirst::Only always opens opaque windows on CPU.
-    assert!(!win32_opens_on_cpu(CpuFirst::Off, Policy::Automatic, false, false, None));
-    assert!(!win32_opens_on_cpu(CpuFirst::Off, Policy::Automatic, false, false, Some(Cpu)));
-    assert!(win32_opens_on_cpu(CpuFirst::Only, Policy::Automatic, false, false, Some(DiscreteGpu)));
-    assert!(win32_opens_on_cpu(CpuFirst::Only, Policy::Automatic, false, false, Some(Cpu)));
+    assert!(!CpuFirst::Off.opens_on_cpu_with_pool(Policy::Automatic, false, false, None));
+    assert!(!CpuFirst::Off.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
+    assert!(CpuFirst::Only.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(DiscreteGpu)));
+    assert!(CpuFirst::Only.opens_on_cpu_with_pool(Policy::Automatic, false, false, Some(Cpu)));
 }
 
 #[test]
@@ -297,6 +355,7 @@ fn vrr_alpha_mode_premultiplies_initial_nvidia_directcomposition_only() {
     }
 }
 
+#[cfg(target_os = "windows")]
 #[test]
 fn dx12_swapchain_flags_omit_allow_tearing_for_vsynced_modes() {
     use windows::Win32::Graphics::Dxgi::{
@@ -321,4 +380,57 @@ fn dx12_swapchain_flags_omit_allow_tearing_for_vsynced_modes() {
         waitable,
         "Immediate omits ALLOW_TEARING when unsupported"
     );
+}
+
+#[test]
+fn prepare_panic_maps_to_failed_outcome_without_unwinding() {
+    use super::{PrepareResult, run_prepare_guarded};
+
+    assert_eq!(run_prepare_guarded(|| PrepareResult::Ready(7u32)), PrepareResult::Ready(7));
+    assert_eq!(
+        run_prepare_guarded(|| PrepareResult::<u32>::SoftwareDeferred),
+        PrepareResult::SoftwareDeferred,
+    );
+    assert_eq!(
+        run_prepare_guarded(|| PrepareResult::<u32>::Failed("no adapter".into())),
+        PrepareResult::Failed("no adapter".into()),
+    );
+
+    assert_eq!(
+        run_prepare_guarded::<u32>(|| panic!("driver surface panic")),
+        PrepareResult::Failed("the GPU thread panicked: driver surface panic".into()),
+    );
+    assert_eq!(
+        run_prepare_guarded::<u32>(|| panic!("{}", String::from("owned prepare panic"))),
+        PrepareResult::Failed("the GPU thread panicked: owned prepare panic".into()),
+    );
+    assert_eq!(
+        run_prepare_guarded::<u32>(|| std::panic::panic_any(404u16)),
+        PrepareResult::Failed("the GPU thread panicked".into()),
+    );
+}
+
+#[test]
+fn count_drift_uses_dib_dimensions_when_smaller_or_larger_than_readback() {
+    use super::measure_handover_drift;
+
+    // CPU DIB (4x3, stride 16 = 48 bytes) smaller than GPU readback (8x6, row 256 = 1536 bytes),
+    // modelling a concurrent resize on the handover frame: must compare only the 4x3 overlap
+    // without indexing past dib_bytes.
+    let mut dib_small = vec![0x20u8; 4 * 3 * 4];
+    dib_small[0] = 0x25; // diff of 5 on one channel at (0, 0)
+    let gpu_large = vec![0x20u8; 256 * 6];
+    let drift_small = measure_handover_drift(&dib_small, (4, 3), 16, &gpu_large, (8, 6), 256);
+    assert_eq!(drift_small.pixels, 12);
+    assert_eq!(drift_small.differ, 1);
+    assert_eq!(drift_small.over_two, 1);
+    assert_eq!(drift_small.max, 5);
+
+    // Normal case: monitor-capacited CPU DIB (16x12, stride 64) larger than GPU readback (6x4).
+    let dib_large = vec![0x40u8; 16 * 12 * 4];
+    let gpu_small = vec![0x40u8; 256 * 4];
+    let drift_large = measure_handover_drift(&dib_large, (16, 12), 64, &gpu_small, (6, 4), 256);
+    assert_eq!(drift_large.pixels, 24);
+    assert_eq!(drift_large.differ, 0);
+    assert_eq!(drift_large.max, 0);
 }

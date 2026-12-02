@@ -3,6 +3,7 @@
 
 use super::app::OverlayApp;
 use super::{Backing, Live};
+use crate::window::DriverBridge;
 use crate::frame::clock::FrameClock;
 use crate::machine::Effects;
 use crate::render::{Gpu, Renderer};
@@ -11,18 +12,8 @@ use crate::time::Instant;
 use crate::window::Presented;
 
 /// Non-generic arguments passed to [`OverlayApp::render_compositor`], which constructs
-/// [`crate::compose::Frame<'_, T>`] in place.
-pub(super) struct OverlayRenderArgs<'a> {
-    pub device: &'a wgpu::Device,
-    pub queue: &'a wgpu::Queue,
-    pub encoder: &'a mut wgpu::CommandEncoder,
-    pub target: &'a wgpu::TextureView,
-    pub format: wgpu::TextureFormat,
-    pub size: (u32, u32),
-    pub dt: f64,
-    pub update_ms: f64,
-    pub ui: &'a mut Renderer,
-}
+/// [`crate::compose::Frame<'_, T>`] in place through [`crate::frame::compositor::render`].
+pub(super) type OverlayRenderArgs<'a> = crate::frame::compositor::CompositorArgs<'a>;
 
 /// Whether nothing asks for the frame after one just presented. `next_tick` is the running
 /// display link's next tick, if one paces the overlay: a timer due by then counts as asking,
@@ -30,7 +21,45 @@ pub(super) struct OverlayRenderArgs<'a> {
 /// at the display's rate instead of the link stopping after each frame. Unpaced, the timer
 /// waits a frame in `wake_deadline` and never keeps the loop turning.
 pub(super) fn idle_after(rt: &RuntimeCore, animating: bool, next_tick: Option<Instant>) -> bool {
-    !(animating || rt.stale() || rt.live_pending() || crate::window::timer_wants_frame_core(rt, next_tick))
+    !(animating || rt.stale() || rt.live_pending() || rt.text.async_fallbacks_ready() || rt.has_pending_subtree_captures() || crate::window::timer_wants_frame_core(rt, next_tick))
+}
+
+/// Host conditions that allow an overlay frame woken only by its own loops to run
+/// `RuntimeCore::loop_step` and `Renderer::arm_loop` instead of an ordinary full frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct LoopGate {
+    pub(super) dirty: bool,
+    pub(super) input_waiting: bool,
+    pub(super) hidden: bool,
+    pub(super) prewarm: bool,
+    pub(super) first_surface_frame: bool,
+    pub(super) awaiting_frame: bool,
+    pub(super) has_compositor: bool,
+    pub(super) app_wake_pending: bool,
+    pub(super) native_blocking: bool,
+}
+
+impl LoopGate {
+    /// Whether this overlay frame may take the loop-only fast path.
+    pub(super) fn allowed(self) -> bool {
+        !self.dirty
+            && !self.input_waiting
+            && !self.hidden
+            && !self.prewarm
+            && !self.first_surface_frame
+            && !self.awaiting_frame
+            && !self.has_compositor
+            && !self.app_wake_pending
+            && !self.native_blocking
+    }
+}
+
+/// Outcome of one overlay runtime step: whether motion continues, seconds stepped, and the
+/// patched instance indices when a loop-only step ran.
+pub(super) struct FrameStep {
+    pub(super) animating: bool,
+    pub(super) dt: f64,
+    pub(super) looped: Option<Vec<u32>>,
 }
 
 /// `draw_frame`'s animation step, apart from the surface so tests can drive it.
@@ -41,6 +70,46 @@ pub(super) fn step(app: &mut dyn OverlayApp, clock: &mut FrameClock, frame_time:
     }
     let animating = app.compositor_animating();
     app.clock_advance(clock, frame_time, animating)
+}
+
+/// A loop-only step for an overlay frame presented at `at` (`RuntimeCore::loop_step`): the
+/// instances it wrote and the seconds it stepped, or why it takes an ordinary frame. The frame
+/// clock advances only when the runtime takes the step.
+pub(super) fn loop_step(clock: &mut FrameClock, rt: &mut RuntimeCore, at: Instant) -> Result<(Vec<u32>, f64), &'static str> {
+    let dt = at.saturating_duration_since(clock.last()).as_secs_f64();
+    let patched = rt.loop_step(dt)?;
+    clock.frame_step(at, true);
+    rt.frame.set_frame_target(at);
+    Ok((patched, dt))
+}
+
+/// `step_runtime`'s stepping decision, shared with tests: rests when only a compositor animates,
+/// takes `RuntimeCore::loop_step` when `only_loops` is true (falling back to an ordinary frame on
+/// `Err`), and otherwise runs an ordinary frame.
+pub(super) fn step_runtime_core(
+    app: &mut dyn OverlayApp,
+    clock: &mut FrameClock,
+    frame_time: Instant,
+    prewarm: bool,
+    runtime_idle: bool,
+    dirty: bool,
+    only_loops: bool,
+) -> FrameStep {
+    let mut looped = None;
+    let (animating, dt) = if !prewarm && rests(app, runtime_idle, dirty) {
+        rest(app, clock, frame_time)
+    } else if only_loops
+        && let Ok((patched, dt)) = loop_step(clock, app.rt_mut(), frame_time)
+    {
+        if !patched.is_empty() {
+            looped = Some(patched);
+        }
+        (app.rt().animating, dt)
+    } else {
+        step(app, clock, frame_time, prewarm)
+    };
+    let _ = app.rt_mut().loop_checked();
+    FrameStep { animating, dt, looped }
 }
 
 /// What a shown overlay's last frame drew while it rests, and whether only a due timer asked
@@ -77,6 +146,8 @@ pub(super) enum QuietEffect {
     TimerFrame,
 }
 
+// Not derived: that would put a `P: Default` bound on the impl, which `Quiet<Presented>` doesn't need.
+#[allow(clippy::derivable_impls)]
 impl<P> Default for Quiet<P> {
     fn default() -> Self { Quiet::Unknown }
 }
@@ -185,6 +256,7 @@ pub(super) struct Gate {
     pub(super) idle: bool,
     pub(super) retry: Option<Instant>,
     pub(super) missed_this_turn: bool,
+    pub(super) held: bool,
 }
 
 /// Until it's uncovered, only the retry (or a due timer, in `wake_due`) steps an occluded
@@ -199,6 +271,7 @@ pub(super) fn turn(gate: Gate, now: impl Fn() -> Instant) -> Turn {
     if !gate.prewarm && gate.occluded {
         return Turn::Occluded { recheck: gate.retry.is_none_or(|retry| retry <= now()) };
     }
+    if !gate.prewarm && gate.held { return Turn::Rest; }
     if !gate.dirty && gate.idle { return Turn::Rest; }
     if !gate.prewarm && gate.awaiting_frame { return Turn::AwaitingFrame; }
     if !gate.prewarm && gate.retry.is_some_and(|retry| retry > now()) { return Turn::BackedOff; }
@@ -289,6 +362,7 @@ pub(super) fn render_frame(app: &mut dyn OverlayApp, f: OverlayRenderArgs<'_>) -
         f.ui.upload_images(f.device, f.queue, &mut rt.images);
         f.ui.build_surfaces(f.device, &rt.surfaces, rt.live_notifier());
         f.ui.prepare_surfaces(f.device, f.queue, &rt.surfaces, f.size);
+        f.ui.set_element_shaders(rt.element_shaders());
         f.ui.set_frame_wake(rt.live_wake());
     }
     if app.has_compositor() {
@@ -296,6 +370,7 @@ pub(super) fn render_frame(app: &mut dyn OverlayApp, f: OverlayRenderArgs<'_>) -
     } else {
         let rt = app.rt_mut();
         f.ui.set_fade_stops(rt.fade_stops());
+        f.ui.set_element_shaders(rt.element_shaders());
         f.ui.prepare_ui(f.device, f.queue, &mut rt.text.atlas, &rt.instances, f.size);
         f.ui.draw(f.encoder, f.target, [0.0; 4]);
         false
@@ -312,6 +387,7 @@ pub(super) fn render_frame(app: &mut dyn OverlayApp, f: OverlayRenderArgs<'_>) -
 /// when the caller should submit synchronously on this thread (all non-macOS platforms, prewarm,
 /// native materials, or `GpuLossPolicy::Terminal`).
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::result_large_err, reason = "the encoder and surface texture must come back to be dropped, not boxed on a failure")]
 pub(super) fn try_submit_on_macos_worker(
     live: &mut Live,
     renderer: &Renderer,
@@ -357,6 +433,8 @@ pub(super) fn present_submitted(
     window_backdrop: crate::WindowBackdrop,
     frame: wgpu::SurfaceTexture,
     prewarm: bool,
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    present_input: Option<crate::window::damage::PresentInput>,
     on_materials: &mut Option<crate::system_material::OnMaterials>,
 ) -> bool {
     crate::system_material::announce(on_materials, rt);
@@ -387,10 +465,19 @@ pub(super) fn present_submitted(
                     (live.config.width, live.config.height),
                     if live.scale > 0.0 { live.scale } else { rt.window_scale() },
                     rt.paint.wayland_material_blurs(),
+                    rt.paint.has_materials(),
                     true,
                 );
             }
             if let Backing::Layer(layer) = &mut live.backing {
+                #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+                if let (Some(planner), Some(input)) = (live.present_damage.as_mut(), present_input) {
+                    if let Some(rects) = planner.plan_and_commit(&rt.instances, input) {
+                        crate::window::damage::vulkan_present::set_present_rects(&live.surface, &rects);
+                    }
+                } else if let Some(planner) = live.present_damage.as_mut() {
+                    planner.reset();
+                }
                 layer.request_frame();
             }
         }
@@ -403,6 +490,10 @@ pub(super) fn present_submitted(
         };
         #[cfg(not(all(target_os = "windows", feature = "windows-system-material")))]
         gpu.queue.present(frame);
+        #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+        if gpu.is_lost() && let Some(planner) = live.present_damage.as_mut() {
+            planner.reset();
+        }
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         { materials_ok }
         #[cfg(not(all(target_os = "windows", feature = "windows-system-material")))]
@@ -429,6 +520,15 @@ impl Live {
     pub(super) fn settle(&mut self) {
         #[cfg(target_os = "macos")]
         if let Some(worker) = &mut self.present { worker.wait(); }
+    }
+
+    /// Resets both loop redraw damage and Wayland incremental-present tracking.
+    pub(super) fn reset_damage(&mut self) {
+        self.damage.reset();
+        #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+        if let Some(present_damage) = &mut self.present_damage {
+            present_damage.reset();
+        }
     }
 }
 

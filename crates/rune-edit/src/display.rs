@@ -17,6 +17,9 @@ impl TextEdit {
         if s >= e {
             return Vec::new();
         }
+        if self.has_display_transforms() {
+            return self.display_map().map_range(s, e);
+        }
         let Some((p, _)) = self.preedit() else {
             return vec![(s as u32, e as u32)];
         };
@@ -42,6 +45,7 @@ impl TextEdit {
     /// Build the [`Span`]s, strikethrough ranges, [`Link`]s, and per-line [`Block`]s for
     /// `self.display()` so `text_input` renders inline marks, pending IME style, and blocks.
     #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
     pub fn rich_display_specs(
         &self,
         base_style: rune_core::tok::TextStyle,
@@ -53,6 +57,51 @@ impl TextEdit {
         let mut spans: Vec<Span> = Vec::new();
         let mut strikes: Vec<(u32, u32, Option<Color>)> = Vec::new();
         let mut links: Vec<Link> = Vec::new();
+
+        // Compute display blocks per `\n`-separated line of `display().0`, and emit block-level
+        // spans (`Block::Heading` size/bold and `Block::Code` mono) BEFORE inline marks so inline
+        // marks layer cleanly on top. Borrow `&self.text` directly when no IME preedit is active.
+        let spliced: String;
+        let disp_text: &str = if self.has_display_transforms() || self.preedit().is_some() {
+            spliced = self.display().0;
+            &spliced
+        } else {
+            &self.text
+        };
+        let display_blocks = self.display_blocks(disp_text);
+        let bold_weight = (base_style.weight + 250.0).clamp(600.0, 900.0);
+        let push_block_span = |line_idx: usize, start: usize, end: usize, spans: &mut Vec<Span>| {
+            if start >= end {
+                return;
+            }
+            match display_blocks.get(line_idx).copied().unwrap_or(Block::Paragraph) {
+                Block::Code => spans.push(Span {
+                    start: start as u32,
+                    end: end as u32,
+                    mono: true,
+                    color: style.code_fg,
+                    ..Span::default()
+                }),
+                blk @ Block::Heading(_) => spans.push(Span {
+                    start: start as u32,
+                    end: end as u32,
+                    weight: Some(bold_weight),
+                    size: blk.heading_size(base_style.size),
+                    ..Span::default()
+                }),
+                _ => {}
+            }
+        };
+        let mut line_start = 0usize;
+        let mut line_idx = 0usize;
+        for (i, b) in disp_text.bytes().enumerate() {
+            if b == b'\n' {
+                push_block_span(line_idx, line_start, i, &mut spans);
+                line_start = i + 1;
+                line_idx += 1;
+            }
+        }
+        push_block_span(line_idx, line_start, disp_text.len(), &mut spans);
 
         let push_mark_span = |r_start: u32,
                               r_end: u32,
@@ -145,9 +194,8 @@ impl TextEdit {
         if let Some((p, _)) = self.preedit()
             && !p.is_empty()
         {
-            let (a, _) = self.range();
-            let ps = a as u32;
-            let pe = (a + p.len()) as u32;
+            let ps = self.display_preedit_start() as u32;
+            let pe = ps + p.len() as u32;
             let active = self.active_marks();
             for m in active.iter().filter(|m| !m.is_pill() && !matches!(m, Mark::Link(_))) {
                 push_mark_span(ps, pe, m, &mut spans, &mut strikes, &mut links);
@@ -155,37 +203,6 @@ impl TextEdit {
             for m in active.iter().filter(|m| matches!(m, Mark::Link(_))) {
                 push_mark_span(ps, pe, m, &mut spans, &mut strikes, &mut links);
             }
-        }
-
-        // Compute display blocks per `\n`-separated line of `display().0`, and add `mono: true`
-        // spans for any `Block::Code` lines.
-        let (disp_text, _) = self.display();
-        let display_blocks = self.display_blocks(&disp_text);
-        let mut line_start = 0usize;
-        let mut line_idx = 0usize;
-        for (i, b) in disp_text.bytes().enumerate() {
-            if b == b'\n' {
-                if display_blocks.get(line_idx) == Some(&Block::Code) && line_start < i {
-                    spans.push(Span {
-                        start: line_start as u32,
-                        end: i as u32,
-                        mono: true,
-                        color: style.code_fg,
-                        ..Span::default()
-                    });
-                }
-                line_start = i + 1;
-                line_idx += 1;
-            }
-        }
-        if display_blocks.get(line_idx) == Some(&Block::Code) && line_start < disp_text.len() {
-            spans.push(Span {
-                start: line_start as u32,
-                end: disp_text.len() as u32,
-                mono: true,
-                color: style.code_fg,
-                ..Span::default()
-            });
         }
 
         (spans, strikes, links, display_blocks)
@@ -197,7 +214,7 @@ impl TextEdit {
         if self.secure {
             return Vec::new();
         }
-        if self.preedit().is_none() {
+        if self.preedit().is_none() && !self.has_display_transforms() {
             let t = &self.text;
             return self
                 .marks
@@ -227,6 +244,21 @@ impl TextEdit {
         if self.blocks.is_empty() {
             return vec![Block::Paragraph; line_count];
         }
+        if self.has_display_transforms() {
+            let map = self.display_map();
+            let mut out = Vec::with_capacity(line_count);
+            let mut line_start = 0usize;
+            for (i, b) in disp_text.bytes().enumerate() {
+                if b == b'\n' {
+                    let ml = self.line_of_byte(map.display_to_model(line_start));
+                    out.push(self.blocks.get(ml).copied().unwrap_or(Block::Paragraph));
+                    line_start = i + 1;
+                }
+            }
+            let ml = self.line_of_byte(map.display_to_model(line_start));
+            out.push(self.blocks.get(ml).copied().unwrap_or(Block::Paragraph));
+            return out;
+        }
         if self.preedit().is_none() {
             let mut out = self.blocks.clone();
             out.resize(line_count, Block::Paragraph);
@@ -243,22 +275,92 @@ impl TextEdit {
         out
     }
 
-    /// The text to lay out: committed text with any preedit spliced in at the caret, and the
-    /// byte range of the preedit within it.
+    /// Soft-break line indices mapped into `self.display().0` when whole lines are concealed.
+    #[doc(hidden)]
+    pub fn display_soft_breaks(&self) -> Vec<u32> {
+        if self.soft_breaks.is_empty() || !self.has_display_transforms() {
+            return self.soft_breaks.clone();
+        }
+        let (disp_text, _) = self.display();
+        let map = self.display_map();
+        let mut out = Vec::new();
+        let mut line_idx = 0u32;
+        for (i, b) in disp_text.bytes().enumerate() {
+            if b == b'\n' {
+                line_idx += 1;
+                let ml = self.line_of_byte(map.display_to_model(i + 1)) as u32;
+                if self.soft_breaks.binary_search(&ml).is_ok() {
+                    out.push(line_idx);
+                }
+            }
+        }
+        out
+    }
+
+    fn push_visible_slice(&self, out: &mut String, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        let transforms = self.active_transforms();
+        let mut cur = start;
+        let first = transforms.partition_point(|(r, _)| r.end <= start);
+        for (r, rep) in &transforms[first..] {
+            if r.start >= end {
+                break;
+            }
+            if r.start >= start && r.end <= end {
+                if r.start > cur {
+                    out.push_str(&self.text[cur..r.start]);
+                }
+                out.push_str(rep);
+                cur = r.end;
+            } else if rep.is_empty() {
+                if r.start > cur {
+                    out.push_str(&self.text[cur..r.start.min(end)]);
+                }
+                cur = r.end.min(end);
+            }
+            if cur >= end {
+                break;
+            }
+        }
+        if cur < end {
+            out.push_str(&self.text[cur..end]);
+        }
+    }
+
+    /// The text to lay out: committed text with any concealed ranges omitted, replacement ranges
+    /// substituted, and any preedit spliced in at the caret, plus the byte range of the preedit
+    /// within it.
     pub fn display(&self) -> (String, Option<(usize, usize)>) {
         if self.secure {
             return (self.masked_display(), None);
+        }
+        if !self.has_display_transforms() {
+            return match self.preedit() {
+                Some((p, _)) => {
+                    let (a, b) = self.range();
+                    let mut s = String::with_capacity(self.text.len() + p.len());
+                    s.push_str(&self.text[..a]);
+                    s.push_str(p);
+                    s.push_str(&self.text[b..]);
+                    (s, Some((a, a + p.len())))
+                }
+                None => (self.text.clone(), None),
+            };
         }
         match self.preedit() {
             Some((p, _)) => {
                 let (a, b) = self.range();
                 let mut s = String::with_capacity(self.text.len() + p.len());
-                s.push_str(&self.text[..a]);
+                self.push_visible_slice(&mut s, 0, a);
+                let pre_start = s.len();
                 s.push_str(p);
-                s.push_str(&self.text[b..]);
-                (s, Some((a, a + p.len())))
+                let pre_end = s.len();
+                self.push_visible_slice(&mut s, b, self.text.len());
+                (s, Some((pre_start, pre_end)))
             }
-            None => (self.text.clone(), None),
+            None => (self.display_plain(), None),
         }
     }
 }

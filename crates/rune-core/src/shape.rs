@@ -11,11 +11,13 @@
 //! it once.
 
 mod area;
+mod gradient;
 mod planar;
 mod svg_path;
 mod triangulate;
 
 pub use area::Area;
+pub use gradient::{Gradient, GradientKind, RadialRadius, rounded_rect_points};
 #[doc(hidden)]
 pub use svg_path::{SvgPathSink, parse_svg_path};
 #[doc(hidden)]
@@ -84,6 +86,28 @@ pub enum Op {
         radii: [f32; 4],
         color: Color,
     },
+    Tris {
+        points: Vec<[f32; 2]>,
+        colors: Vec<Color>,
+    },
+    FillGradient {
+        points: Vec<[f32; 2]>,
+        gradient: Gradient,
+    },
+    FillCompoundGradient {
+        contours: Vec<Vec<[f32; 2]>>,
+        rule: FillRule,
+        gradient: Gradient,
+    },
+    FillAreaGradient {
+        area: Area,
+        gradient: Gradient,
+    },
+    RectGradient {
+        rect: [f32; 4],
+        radii: [f32; 4],
+        gradient: Gradient,
+    },
 }
 
 /// A list of strokes and fills, painted in order over the element's fill and under its text.
@@ -151,6 +175,41 @@ impl Shape {
         let points = points.into();
         if points.len() >= 3 {
             self.ops.push(Op::Fill { points, color });
+        }
+        self
+    }
+
+    /// Paints ready-made triangles: every three points in `points` form one triangle, painted with
+    /// the matching colour in `colors` (the last colour repeats when `colors` is shorter than the
+    /// triangle count). Edges shared by two or more triangles in the list are cut hard so adjacent
+    /// triangles meet without hairline seams; only unshared outer edges are antialiased.
+    ///
+    /// Fewer than three points or an empty `colors` list adds nothing; trailing points past a
+    /// multiple of three are ignored.
+    ///
+    /// ```
+    /// use rune_core::{Color, shape::Shape};
+    ///
+    /// let square = Shape::new().triangles(
+    ///     [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 0.0], [20.0, 20.0], [0.0, 20.0]],
+    ///     [Color::WHITE],
+    /// );
+    /// assert!(!square.is_empty());
+    /// ```
+    pub fn triangles(
+        mut self,
+        points: impl Into<Vec<[f32; 2]>>,
+        colors: impl Into<Vec<Color>>,
+    ) -> Shape {
+        let mut points = points.into();
+        let mut colors = colors.into();
+        let count = points.len() / 3;
+        if count > 0 && !colors.is_empty() {
+            points.truncate(count * 3);
+            if colors.len() > count {
+                colors.truncate(count);
+            }
+            self.ops.push(Op::Tris { points, colors });
         }
         self
     }
@@ -308,7 +367,15 @@ impl Shape {
     pub fn overlaps(&self) -> bool {
         let pieces = |op: &Op| match op {
             Op::Stroke { points, closed, .. } => if *closed { points.len() } else { points.len() - 1 },
-            Op::Fill { .. } | Op::FillCompound { .. } | Op::FillArea { .. } | Op::Rect { .. } => 1,
+            Op::Fill { .. }
+            | Op::FillCompound { .. }
+            | Op::FillArea { .. }
+            | Op::Rect { .. }
+            | Op::Tris { .. }
+            | Op::FillGradient { .. }
+            | Op::FillCompoundGradient { .. }
+            | Op::FillAreaGradient { .. }
+            | Op::RectGradient { .. } => 1,
         };
         self.ops.iter().map(pieces).sum::<usize>() > 1
     }
@@ -390,6 +457,43 @@ impl Shape {
                             radii: *radii,
                             color: Color { a: color.a * a, ..*color },
                         });
+                    }
+                }
+                Op::Tris { points, colors } => {
+                    let a = fill_fade(total, done, at, t);
+                    if a > 0.0 {
+                        ops.push(Op::Tris {
+                            points: points.clone(),
+                            colors: colors.iter().map(|c| Color { a: c.a * a, ..*c }).collect(),
+                        });
+                    }
+                }
+                Op::FillGradient { points, gradient } => {
+                    let a = fill_fade(total, done, at, t);
+                    if a > 0.0 {
+                        ops.push(Op::FillGradient { points: points.clone(), gradient: gradient.with_alpha(a) });
+                    }
+                }
+                Op::FillCompoundGradient { contours, rule, gradient } => {
+                    let a = fill_fade(total, done, at, t);
+                    if a > 0.0 {
+                        ops.push(Op::FillCompoundGradient {
+                            contours: contours.clone(),
+                            rule: *rule,
+                            gradient: gradient.with_alpha(a),
+                        });
+                    }
+                }
+                Op::FillAreaGradient { area, gradient } => {
+                    let a = fill_fade(total, done, at, t);
+                    if a > 0.0 {
+                        ops.push(Op::FillAreaGradient { area: area.clone(), gradient: gradient.with_alpha(a) });
+                    }
+                }
+                Op::RectGradient { rect, radii, gradient } => {
+                    let a = fill_fade(total, done, at, t);
+                    if a > 0.0 {
+                        ops.push(Op::RectGradient { rect: *rect, radii: *radii, gradient: gradient.with_alpha(a) });
                     }
                 }
             }
@@ -558,6 +662,23 @@ impl Path {
             s.closed = true;
         }
         self
+    }
+
+    /// Returns a copy of this path rotated clockwise by `radians` about `pivot`.
+    pub fn rotated(&self, radians: f32, pivot: [f32; 2]) -> Path {
+        if !radians.is_finite() || radians.abs() <= 1e-6 || !pivot[0].is_finite() || !pivot[1].is_finite() {
+            return self.clone();
+        }
+        let (sin, cos) = radians.sin_cos();
+        let subpaths = self
+            .subpaths
+            .iter()
+            .map(|s| Subpath {
+                points: s.points.iter().map(|&p| gradient::rotate_point(p, pivot, sin, cos)).collect(),
+                closed: s.closed,
+            })
+            .collect();
+        Path { subpaths }
     }
 }
 

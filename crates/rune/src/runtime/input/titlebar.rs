@@ -28,6 +28,14 @@ pub(in crate::runtime) struct Titlebar {
     pub(in crate::runtime) insets: crate::ChromeInsets,
     /// The Windows caption buttons the view gets drawn over it, with their state.
     pub(in crate::runtime) caption: Option<crate::titlebar::Caption>,
+    /// Configured Wayland `DecorationMode::Server` interior resize-edge policy.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(in crate::runtime) resize_edges_policy: crate::ResizeEdges,
+    /// Whether the host window was configured `WindowOptions { borderless: true, .. }`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(in crate::runtime) resize_edges_borderless: bool,
+    /// Interior resize bands drawn over the view for Wayland `DecorationMode::Server`.
+    pub(in crate::runtime) server_resize_edges: Option<crate::titlebar::linux::Sides>,
     /// `Tx::toggle_maximized`, for the shell.
     pub(in crate::runtime) toggle_maximized: bool,
     /// `Tx::toggle_full_screen` and `Tx::set_full_screen`, for the shell; last call wins.
@@ -478,8 +486,9 @@ impl RuntimeCore {
     }
 
     /// What [`Cx::chrome_insets`] reports. Native windows set it from their controls on every
-    /// resize, full screen included; a change re-runs the view.
+    /// resize, full screen included; a change re-runs the view and its memos.
     pub fn set_chrome_insets(&mut self, insets: crate::ChromeInsets) {
+        let insets = insets.with_top(insets.top);
         if insets != self.host.titlebar.insets {
             self.host.titlebar.insets = insets;
             self.commit.dirty = true;
@@ -490,11 +499,48 @@ impl RuntimeCore {
         self.host.titlebar.insets
     }
 
+    /// Sets the revealed macOS full-screen menu bar and titlebar height in window points reported
+    /// by [`Cx::full_screen_top_inset`] and `Cx::chrome_insets().top`. Negative and non-finite
+    /// values clamp to `0.0`. A change re-runs the view and its memos.
+    pub fn set_full_screen_top_inset(&mut self, points: f32) {
+        let next = self.host.titlebar.insets.with_top(points);
+        if next != self.host.titlebar.insets {
+            self.host.titlebar.insets = next;
+            self.commit.dirty = true;
+        }
+    }
+
+    pub fn full_screen_top_inset(&self) -> f32 {
+        self.host.titlebar.insets.top
+    }
+
     /// The caption buttons to draw over the view, and their hover and press state; `None`
     /// draws none. A change re-runs the view.
     pub(crate) fn set_caption(&mut self, caption: Option<crate::titlebar::Caption>) {
         if caption == self.host.titlebar.caption { return; }
         self.host.titlebar.caption = caption;
+        self.commit.dirty = true;
+    }
+
+    /// Stores the window's configured [`crate::ResizeEdges`] policy and borderless flag.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn set_resize_edges_config(&mut self, policy: crate::ResizeEdges, borderless: bool) {
+        self.host.titlebar.resize_edges_policy = policy;
+        self.host.titlebar.resize_edges_borderless = borderless;
+    }
+
+    /// The window's configured [`crate::ResizeEdges`] policy and borderless flag.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
+    pub(crate) fn resize_edges_config(&self) -> (crate::ResizeEdges, bool) {
+        (self.host.titlebar.resize_edges_policy, self.host.titlebar.resize_edges_borderless)
+    }
+
+    /// Interior resize bands drawn over the view for Wayland `DecorationMode::Server` windows;
+    /// `None` omits the frame wrapper. A change re-runs the view.
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(crate) fn set_server_resize_edges(&mut self, edges: Option<crate::titlebar::linux::Sides>) {
+        if edges == self.host.titlebar.server_resize_edges { return; }
+        self.host.titlebar.server_resize_edges = edges;
         self.commit.dirty = true;
     }
 
@@ -545,7 +591,8 @@ impl RuntimeCore {
         // caption buttons' is on the left on Windows.
         let (leading, trailing) = if rtl { (0.0, lights) } else { (lights, 0.0) };
         let (leading, trailing) = if caption.is_some_and(|c| c.mirrored) { (leading + buttons, trailing) } else { (leading, trailing + buttons) };
-        self.set_chrome_insets(crate::ChromeInsets::new(leading, trailing, height));
+        let top = self.host.titlebar.insets.top;
+        self.set_chrome_insets(crate::ChromeInsets::new(leading, trailing, height).with_top(top));
         self.set_caption(caption);
         chrome
     }
@@ -689,7 +736,7 @@ impl RuntimeCore {
     /// selectable text, `.no_window_drag()` elements, overlays and tooltips in `HTCLIENT`.
     #[cfg(target_os = "windows")]
     pub(crate) fn window_drag_hits(&self) -> Vec<DragHit> {
-        if self.active_modal().is_some() { return Vec::new(); }
+        if self.has_window_modal() { return Vec::new(); }
         let hits = self.hit.hits();
         let mut bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
         let mut min_idx = None;
@@ -729,6 +776,9 @@ impl RuntimeCore {
     }
 }
 
+#[cfg(test)]
+#[path = "titlebar_press_tests.rs"]
+mod press_tests;
 #[cfg(test)]
 #[path = "titlebar_tests.rs"]
 mod tests;

@@ -1,6 +1,6 @@
 //! Text shaping, layout, font discovery, glyph rasterization, outline filling and icon rendering
 //! for Rune: Parley layout (wrapping, rich spans, registered families) over embedded and system
-//! fonts, with swash and platform pipelines rasterising glyphs and SVG icons into one greyscale
+//! fonts, with skrifa, zeno and platform pipelines rasterising glyphs and SVG icons into one greyscale
 //! atlas. Apps normally reach this crate through `rune::text`.
 //!
 //! Invariants: layouts are in device pixels; every layout is cached by a 64-bit hash of
@@ -15,9 +15,7 @@ use std::rc::Rc;
 
 use parley::fontique::{Collection, CollectionOptions, FallbackKey, FamilyId, Script, SourceCache};
 use parley::{Alignment, FontContext, FontFamilyName, FontStyle, FontWeight, Layout, LayoutContext, PositionedLayoutItem};
-use swash::FontRef;
-use swash::scale::image::Content;
-use swash::scale::{Render, ScaleContext, Source, StrikeWith};
+use skrifa::FontRef;
 
 use rune_core::color::Color;
 use rune_core::{HashMap as FxHashMap, HashSet as FxHashSet};
@@ -41,6 +39,7 @@ pub mod profile;
 mod raster;
 #[doc(hidden)]
 pub mod segmenter;
+mod system;
 
 pub use atlas::ATLAS_SIZE;
 pub use atlas::Atlas;
@@ -54,7 +53,16 @@ pub use atlas::fill_bench;
 pub use atlas::glyph_emit::GLIDE_PHASES;
 pub use atlas::mask_cache;
 pub use block::Block;
+#[doc(hidden)]
+pub use block::CodeBlockLayout;
+#[doc(hidden)]
+pub use block::CodeLineGeometry;
+pub use block::MAX_HEADING_LEVEL;
 pub use block::MAX_LIST_LEVEL;
+#[doc(hidden)]
+pub use block::code_digits_for_count;
+#[doc(hidden)]
+pub use block::code_run_digits;
 pub use direction::Direction;
 #[doc(hidden)]
 pub use direction::Flow;
@@ -82,6 +90,19 @@ pub use fonts::families::resolved_family_of;
 pub use fonts::full_faces;
 pub use fonts::full_faces::add_font;
 pub use fonts::language::set_language;
+#[doc(hidden)]
+pub use fonts::script_fonts::ScriptFallbackMap;
+pub use fonts::script_fonts::ScriptTag;
+#[doc(hidden)]
+pub use fonts::script_fonts::build_script_map;
+#[doc(hidden)]
+pub use fonts::script_fonts::choose_script_fallback;
+#[doc(hidden)]
+pub use fonts::script_fonts::choose_script_fallbacks;
+pub use fonts::script_fonts::clear_script_fonts;
+#[doc(hidden)]
+pub use fonts::script_fonts::parse_script_families;
+pub use fonts::script_fonts::set_script_fonts;
 pub use fonts::system_fonts::InstalledFamily;
 pub use fonts::system_fonts::installed_families;
 pub use fonts::system_fonts::prewarm_system_fonts;
@@ -91,11 +112,16 @@ pub use fonts::system_fonts::system_fonts_enabled;
 pub use icon::Facing;
 pub use icon::Icon;
 #[doc(hidden)]
-pub use icon::anim::{AnimState, AnimatedQuad};
+pub use icon::anim::AnimState;
+#[doc(hidden)]
+pub use icon::anim::AnimatedQuad;
+#[doc(hidden)]
+pub use icon::anim::PlaybackInput;
 #[doc(hidden)]
 pub use icon::color::IconKind;
 pub use icon::icon_coverage;
 pub use icon::icon_coverage_placed;
+pub use icon::icon_coverage_scaled;
 pub use icon::set_icon_swap;
 pub use icon::set_icon_swap_size;
 #[doc(hidden)]
@@ -126,13 +152,23 @@ pub use layout::decorations::Deco;
 pub use layout::decorations::PaintedDeco;
 pub use layout::decorations::SPAN_RADIUS;
 #[doc(hidden)]
+pub use layout::hash::byte_ordered;
+#[doc(hidden)]
 pub use layout::hash::directed;
 #[doc(hidden)]
 pub use layout::hash::elide_key;
 #[doc(hidden)]
+pub use layout::hash::mix_element_features;
+#[doc(hidden)]
 pub use layout::hash::mix_inline_boxes;
 #[doc(hidden)]
+pub use layout::hash::mix_line_widgets;
+#[doc(hidden)]
+pub use layout::hash::mix_no_wrap_ranges;
+#[doc(hidden)]
 pub use layout::hash::mix_span_boxes;
+#[doc(hidden)]
+pub use layout::hash::mix_span_styles;
 #[doc(hidden)]
 pub use layout::hash::shape_key;
 pub use layout::hash::text_hash;
@@ -151,6 +187,7 @@ pub use layout::pill_chips::bare_icons;
 #[doc(hidden)]
 pub use layout::pill_chips::pill_chips;
 #[doc(hidden)]
+pub use layout::pill_chips::PillIcon;
 pub use layout::pill_chips::pill_chips_with_images;
 #[doc(hidden)]
 pub use layout::pretty::pretty_wrap;
@@ -169,6 +206,8 @@ pub use layout::span::InlineAlign;
 pub use layout::span::InlineBox;
 #[doc(hidden)]
 pub use layout::span::InlineBoxRun;
+#[doc(hidden)]
+pub use layout::span::LineWidgetRun;
 pub use layout::span::Link;
 pub use layout::span::LinkPaint;
 #[doc(hidden)]
@@ -181,9 +220,15 @@ pub use layout::span::Span;
 pub use layout::span::SpanBox;
 #[doc(hidden)]
 pub use layout::span::SpanBoxRun;
+pub use layout::span::SpanFamily;
+pub use layout::span::SpanStyle;
 pub use layout::span::TextHighlight;
 #[doc(hidden)]
 pub use layout::span::flatten_spans;
+#[doc(hidden)]
+pub use layout::span::parse_css_features;
+#[doc(hidden)]
+pub use layout::span::push_feature;
 #[doc(hidden)]
 pub use layout::span::is_hidden_size;
 #[doc(hidden)]
@@ -211,10 +256,11 @@ pub use measure::lend;
 #[doc(hidden)]
 pub use measure::line_starts;
 pub use measure::measure;
-#[doc(hidden)]
-pub use measure::measure_lines;
 pub use measure::measure_inline;
 pub use measure::measure_inline_with;
+#[doc(hidden)]
+pub use measure::measure_lines;
+pub use measure::measure_styled;
 pub use measure::measure_with;
 #[doc(hidden)]
 pub use measure::primary_extents;
@@ -235,6 +281,8 @@ pub use paragraphs::ParagraphLayout;
 pub use paragraphs::Piece;
 #[doc(hidden)]
 pub use paragraphs::Pieces;
+#[doc(hidden)]
+pub use paragraphs::PlacedLineWidget;
 pub use paragraphs::TextFlow;
 #[doc(hidden)]
 pub use paragraphs::TextLayout;
@@ -249,12 +297,19 @@ pub use positioned::PositionedText;
 #[doc(hidden)]
 pub use raster::coretext_match;
 pub use raster::coretext_match::FontSmoothing;
+#[doc(hidden)]
+pub use raster::effects::GlyphEffect;
 pub use raster::macos::smoothing::ApplePipeline;
 pub use raster::support::SmoothingSupport;
 #[doc(hidden)]
 pub use raster::support::note_dual_source;
+pub use rune_motion::AnimLoop;
+pub use rune_motion::AnimPlayback;
+pub use rune_motion::AnimRate;
+pub use rune_motion::PlaybackClock;
+pub use rune_motion::PlaybackSample;
 
-use atlas::{AtlasGlyph, COLOR_GLYPH_BUDGET, ColorGlyph, GlyphKey, GlyphMap, Rasterized};
+use atlas::{AtlasGlyph, COLOR_GLYPH_BUDGET, ColorGlyph, GlyphKey, GlyphMap, IconKey, Rasterized};
 #[cfg(test)]
 use atlas::{MAX_OVERFLOW_PAGES, MAX_STEADY_PAGES};
 use atlas::{glyph_cache, glyph_emit};
@@ -288,28 +343,11 @@ use raster::{macos, support, windfoil, windows};
 /// Lean of a synthetic oblique, in degrees, for faces with no italic.
 const SYNTHETIC_OBLIQUE: u8 = 12;
 
-/// The colour image of `glyph` (COLR layers or an embedded bitmap scaled to size), or None
-/// when the font draws it as an outline.
-fn rasterize_color(scaler: &mut swash::scale::Scaler<'_>, glyph: u16) -> Option<(rune_image::pixels::Pixels, swash::zeno::Placement)> {
-    if !scaler.has_color_bitmaps() && !scaler.has_color_outlines() {
-        return None;
-    }
-    let image = Render::new(&[Source::ColorOutline(0), Source::ColorBitmap(StrikeWith::BestFit)]).render(scaler, glyph)?;
-    let (w, h) = (image.placement.width, image.placement.height);
-    if image.content != Content::Color || w == 0 || h == 0 || image.data.len() != (w * h * 4) as usize {
-        return None;
-    }
-    let pixels = rune_image::pixels::Pixels::new();
-    pixels.set(w, h, image.data);
-    Some((pixels, image.placement))
-}
-
 // ---------------------------------------------------------------------------------------------
 
 pub struct TextSystem {
     font_cx: FontContext,
     layout_cx: LayoutContext<Ink>,
-    scale_cx: ScaleContext,
     layouts: Cache<Rc<Layout<Ink>>>,
     /// The `layouts` key of the latest layout of each shaping (see `layout_blocks_inner`), whose
     /// glyphs a new width re-breaks instead of shaping the text again.
@@ -354,6 +392,11 @@ pub struct TextSystem {
     /// Opt-in app-preferred emoji family (`Self::set_emoji_family`), tried ahead of selected
     /// active-stack colour fonts and the lazily loaded system `emoji` family on `Route::Emoji`.
     preferred_emoji: Option<String>,
+    /// Opt-in per-script fallback families (`Self::set_script_fallback`, `set_script_fonts`),
+    /// tried after a run's own families and before mono-script, symbol, math, and system fallbacks.
+    script_fallbacks: fonts::script_fonts::ScriptFallbackMap,
+    /// The `set_script_fonts` / `choose_script_fallback` epoch this text system last followed.
+    script_fonts_epoch: u64,
     /// The installed math families, once a text has needed them.
     math: Option<Vec<&'static str>>,
     /// The installed monospace families with Arabic and Hebrew (`fallback::MONO_SCRIPT_FAMILIES`),
@@ -370,6 +413,8 @@ pub struct TextSystem {
     fallbacks: system_fonts::Fallbacks,
     /// The loaded system faces' families, for the face DirectWrite picks (`system_weight`).
     system_faces: system_weight::Faces,
+    /// Localized and alternate family-name aliases mapping into `font_cx.collection`.
+    family_aliases: fonts::aliases::FamilyAliases,
     /// Installed families looked up by name (`load_installed`), lowercase.
     installed: std::collections::HashSet<String>,
     pub atlas: Atlas,
@@ -414,6 +459,8 @@ pub struct TextSystem {
     glide: [f32; 2],
     /// How the glyphs placed next draw ([`Self::begin_text`], [`Self::set_emit`]).
     emit: outline::Emit,
+    /// Optional outline stroke or drop-shadow mask mode for subsequent glyph placements.
+    glyph_effect: Option<GlyphEffect>,
     /// Each painted text's raster path (`outline::RasterPath`), by node.
     paths: outline::Paths,
     /// What each face (font, index) is, for drawing it from outlines.
@@ -422,531 +469,6 @@ pub struct TextSystem {
     masks: mask_cache::Masks,
 }
 
-impl Default for TextSystem {
-    fn default() -> Self {
-        Self::new(&[], ("Inter", "ui-monospace"))
-    }
-}
-
-impl TextSystem {
-    /// `fonts` replaces the built-in Inter faces when non-empty on native. Web keeps its
-    /// bundled sans and mono fallbacks, since there are no system fonts to discover.
-    /// `families` names the sans and mono slots; others are selectable with `Family::Named`.
-    pub fn new(fonts: &[&'static [u8]], families: (&str, &str)) -> Self {
-        measure::note_fonts(fonts, families);
-        Self::new_local(fonts, families)
-    }
-
-    /// Builds a [`TextSystem`] without updating the process-wide measurement state, for
-    /// [`measure::with_text`]'s thread-local measurer.
-    pub(crate) fn new_local(fonts: &[&'static [u8]], families: (&str, &str)) -> Self {
-        let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
-        // Windows' own word dictionaries for the scripts that need one (loaded when first asked).
-        #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
-        crate::segmenter::install();
-        let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
-        let list: &[&'static [u8]] = if fonts.is_empty() { DEFAULT_FONTS } else { fonts };
-        let mut registered = Vec::new();
-        for data in list {
-            let mut added = face_weights::register(&mut collection, data);
-            added.sort_unstable();
-            registered.extend(added);
-        }
-        // A web app's own fonts first: the embedded faces fill in only a family it brought none
-        // of, so they never stand in for its own, and the full Inter faces are fetched only when
-        // the embedded Inter is in use.
-        #[cfg(all(target_arch = "wasm32", feature = "embedded-fonts"))]
-        {
-            let fill: Vec<bool> = default_fonts::DEFAULT_FAMILIES.iter().map(|f| fonts.is_empty() || collection.family_id(f).is_none()).collect();
-            for (data, _) in DEFAULT_FONTS.iter().zip(&fill).filter(|(_, fill)| **fill && !fonts.is_empty()) {
-                face_weights::register(&mut collection, data);
-            }
-            if fill[0] {
-                full_faces::note_embedded_inter();
-            }
-        }
-        // In a browser, the face the page draws what no other font has (`platform_face`).
-        #[cfg(target_arch = "wasm32")]
-        platform_face::register(&mut collection);
-        // No system font loads here: each comes the first time a text needs it (`load_fallbacks`).
-        #[cfg(target_arch = "wasm32")]
-        let families = if fonts.is_empty() { ("Inter", "IBM Plex Mono") } else { families };
-        let (sans, mono) = families::slots(families.0, families.1);
-        let mut text = TextSystem {
-            font_cx: FontContext { collection, source_cache: SourceCache::default() },
-            families: (families.0.to_owned(), families.1.to_owned()),
-            sans,
-            mono,
-            slot_system_mono: [names_system_mono(families.0), names_system_mono(families.1)],
-            fallbacks: system_fonts::Fallbacks::new(&registered),
-            atlas: Atlas::new(),
-            ..Self::empty()
-        };
-        text.follow_full_faces();
-        text.load_installed(families.0);
-        text.load_installed(families.1);
-        text.sync_cjk_fallbacks();
-        text.load_slot_fallbacks();
-        text
-    }
-
-    /// An unallocated placeholder swapped into a caller's slot while [`measure::lend`] holds the
-    /// live [`TextSystem`] in thread-local storage.
-    pub(crate) fn empty() -> Self {
-        let collection = Collection::new(CollectionOptions { shared: false, system_fonts: false });
-        TextSystem {
-            font_cx: FontContext { collection, source_cache: SourceCache::default() },
-            layout_cx: LayoutContext::new(),
-            scale_cx: ScaleContext::new(),
-            layouts: Default::default(),
-            shapes: Default::default(),
-            superseded: Default::default(),
-            elisions: Default::default(),
-            paragraphs: Default::default(),
-            last_paragraphs: None,
-            last_diff: None,
-            line_scan: None,
-            ascii: HashMap::default(),
-            tabular: Default::default(),
-            runs: Default::default(),
-            generation: 0,
-            shaped_epoch: 0,
-            layout_ids: LayoutIds::default(),
-            families: (String::new(), String::new()),
-            chosen: 0,
-            language: None,
-            language_epoch: 0,
-            faces_taken: 0,
-            sans: String::new(),
-            mono: String::new(),
-            symbol_families: Vec::new(),
-            emoji: None,
-            preferred_emoji: None,
-            math: None,
-            mono_scripts: None,
-            system_mono: None,
-            slot_system_mono: [false; 2],
-            scripts: 0,
-            font_files: LoadedFiles::new(),
-            fallbacks: system_fonts::Fallbacks::default(),
-            system_faces: Default::default(),
-            installed: Default::default(),
-            atlas: Atlas::empty(),
-            color_glyphs: GlyphMap::default(),
-            color_pixels: Vec::new(),
-            color_bytes: 0,
-            color_placed: 0,
-            color_icons: ColorIcons::default(),
-            animated_icons: AnimatedIcons::default(),
-            shaped: 0,
-            rebroken: 0,
-            cluster_scratch: Vec::new(),
-            ink_spans: Vec::new(),
-            coords_scratch: Vec::new(),
-            traks: Traks::new(),
-            smoothing: FontSmoothing::default(),
-            requested: FontSmoothing::default(),
-            respect_user_smoothing: true,
-            primary_traks: Default::default(),
-            primary_axes: Default::default(),
-            apple: Default::default(),
-            windows: Default::default(),
-            glyph_cache: Default::default(),
-            glide: [0.0; 2],
-            emit: outline::Emit::Atlas,
-            paths: Default::default(),
-            masks: Default::default(),
-            face_kinds: Default::default(),
-        }
-    }
-
-    /// The `trak` table of the font text in `family` at `weight` shapes with first.
-    fn primary_trak(&mut self, family: Family, weight: f32, italic: bool) -> Option<Rc<Trak>> {
-        let key = (family, weight.to_bits(), italic);
-        if let Some(trak) = self.primary_traks.get(&key) {
-            return trak.clone();
-        }
-        let font = self.primary_font(family, weight, italic);
-        let trak = font.and_then(|f| font_trak(&mut self.traks, &f.blob, f.index));
-        self.primary_traks.insert(key, trak.clone());
-        trak
-    }
-
-    /// The hidden-axis coordinates (`hidden_axes`) of the font text in `family` at `weight`
-    /// shapes with first.
-    fn primary_axes(&mut self, family: Family, weight: f32, italic: bool) -> Rc<[parley::FontVariation]> {
-        let key = (family, weight.to_bits(), italic);
-        if let Some(axes) = self.primary_axes.get(&key) {
-            return axes.clone();
-        }
-        let font = self.primary_font(family, weight, italic);
-        let axes: Rc<[parley::FontVariation]> = font
-            .and_then(|f| FontRef::from_index(f.blob.as_ref(), f.index as usize).map(|r| hidden_axes(r, weight)))
-            .unwrap_or_default()
-            .into();
-        self.primary_axes.insert(key, axes.clone());
-        axes
-    }
-
-    /// The ascent and descent per em of the font text in `family` at `weight` shapes with first.
-    fn primary_extents(&mut self, family: Family, weight: f32, italic: bool) -> Option<(f32, f32)> {
-        let font = self.primary_font(family, weight, italic)?;
-        let m = FontRef::from_index(font.blob.as_ref(), font.index as usize)?.metrics(&[]);
-        let em = f32::from(m.units_per_em.max(1));
-        Some((m.ascent / em, m.descent / em))
-    }
-
-    /// The font text in `family` at `weight` shapes with first.
-    fn primary_font(&mut self, family: Family, weight: f32, italic: bool) -> Option<parley::fontique::QueryFont> {
-        if self.needs_system_mono(family, false) {
-            self.system_mono();
-        }
-        if let Family::Named(list) = family {
-            self.load_installed(list);
-        }
-        let system = self.system_mono.as_deref().unwrap_or_default();
-        let named = |list: &str| -> Vec<String> {
-            family_list(list, system, &self.sans)
-                .into_iter()
-                .filter_map(|f| match f { FontFamilyName::Named(name) => Some(name.into_owned()), _ => None })
-                .collect()
-        };
-        let names = match family {
-            Family::Sans => named(&self.sans),
-            Family::Mono => named(&self.mono),
-            Family::Named(list) => named_list(list).into_iter().filter_map(|f| match f { FontFamilyName::Named(name) => Some(name.into_owned()), _ => None }).chain(named(&self.sans)).collect(),
-            Family::SystemMono => system.iter().cloned().chain(named(&self.mono)).collect(),
-        };
-        let mut query = self.font_cx.collection.query(&mut self.font_cx.source_cache);
-        query.set_families(names.iter().map(|name| parley::fontique::QueryFamily::Named(name)));
-        let style = if italic { FontStyle::Italic } else { FontStyle::Normal };
-        query.set_attributes(parley::fontique::Attributes::new(parley::fontique::FontWidth::NORMAL, style, FontWeight::new(weight)));
-        query.first_available_font()
-    }
-
-    /// Loads the installed families CSS family list `list` names that aren't registered, by
-    /// name, so a slot or `Family::Named` can be any font on the system.
-    #[doc(hidden)]
-    pub fn load_installed(&mut self, list: &str) {
-        self.load_installed_maybe_async(list, false);
-    }
-
-    /// Loads any installed system font families named by `list` (as configured by
-    /// [`Self::set_emoji_family`]) that are not yet registered in this collection.
-    pub(crate) fn load_installed_emoji(&mut self, list: &str) {
-        self.load_installed_maybe_async(list, true);
-    }
-
-    /// The installed `Family::SystemMono` families, loading them the first time.
-    fn system_mono(&mut self) -> &[String] {
-        self.load_system_mono_maybe_async()
-    }
-
-    /// The RGBA image of a colour glyph quad (`GlyphQuad::color`, nonzero).
-    pub fn color_glyph(&self, color: u32) -> &rune_image::pixels::Pixels {
-        &self.color_pixels[color as usize - 1]
-    }
-
-    /// The colours the next glyphs draw in (`spans` by `Ink`). On macOS they choose each
-    /// glyph's dilation and on Windows its gamma table, so glyphs in light and dark inks
-    /// rasterize separately.
-    pub fn set_glyph_inks(&mut self, element: Color, spans: &[Span]) {
-        self.apple.set_inks(element, spans);
-        self.windows.set_inks(element, spans);
-        glyph_emit::set_ink_spans(&mut self.ink_spans, spans);
-    }
-
-    /// Whether glyphs rasterise with DirectWrite: `FontSmoothing::DirectWrite` where it exists.
-    #[doc(hidden)]
-    pub fn direct_write(&mut self) -> bool {
-        matches!(self.smoothing, FontSmoothing::DirectWrite | FontSmoothing::ClearType) && self.windows.available()
-    }
-
-    /// How glyphs rasterise and place ([`FontSmoothing`]).
-    pub fn font_smoothing(&self) -> FontSmoothing { self.requested }
-
-    /// What the atlas quads of a still, unscaled text depend on besides its layout, origin and
-    /// inks: the atlas's clock (a page evicted or added moves masks) and how glyphs rasterise.
-    /// Quads emitted under one key can be drawn again while it holds (`El::grid` rows).
-    #[doc(hidden)]
-    pub fn emit_key(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = rune_motion::Fx::default();
-        (self.atlas.clock, self.smoothing, self.apple.pipeline(), self.atlas.lcd).hash(&mut h);
-        self.glide.map(f32::to_bits).hash(&mut h);
-        h.finish()
-    }
-
-    /// Marks the atlas page `quad` samples as drawn this frame, as emitting it did, so a quad
-    /// drawn again from a cache keeps its page from eviction.
-    #[doc(hidden)]
-    pub fn touch_quad(&mut self, page: u16, texels: u32) {
-        self.atlas.touch(page, texels);
-    }
-
-    /// How far each gliding glyph mask's ink sits below the top of its quad, in device px, keyed
-    /// as `blend::apron_key` keys its instance: a DirectWrite or Windfoil mask keeps one box across its y
-    /// phases and moves its ink down that box by its phase, so the box moves a whole pixel only
-    /// where the phase wraps. The motion gate's raster, which spreads a glyph over its quad,
-    /// moves its coverage by this so a glide reads as the quarter-pixel steps it draws.
-    #[doc(hidden)]
-    pub fn glyph_shifts(&self) -> std::collections::HashMap<[u32; 3], f32> {
-        self.atlas.map.iter()
-            .filter(|(k, _)| k.subpy != 0 && k.apple & (glyph_emit::DIRECT_WRITE_KEY | glyph_emit::WINDFOIL_KEY) != 0)
-            .filter_map(|(k, a)| a.mask().map(|a| ([(a.x as f32).to_bits(), (a.y as f32).to_bits(), (a.page as f32).to_bits()], k.subpy as f32 / glyph_emit::GLIDE_PHASES as f32)))
-            .collect()
-    }
-
-    /// The exponent a glyph's coverage is raised to when drawn in premultiplied `fill` on this
-    /// platform: 1 (coverage as is) on macOS and iOS, and a browser's text gamma for `Off`
-    /// elsewhere.
-    pub fn coverage_exponent(&self, fill: [f32; 4]) -> f32 {
-        let apple = coretext_match::apple_coverage();
-        coretext_match::coverage_exponent(self.smoothing, fill, apple, coretext_match::windows_gamma())
-    }
-
-    /// Rasterise and place glyphs in `mode` from the next placement on, with its CoreGraphics
-    /// stages ([`FontSmoothing::pipeline`]). Glyphs already rasterised in another mode stay
-    /// cached under their own keys.
-    pub fn set_font_smoothing(&mut self, mode: FontSmoothing) {
-        self.requested = mode;
-        self.smoothing = mode.drawn(self.lcd_ok());
-        self.apple.set_pipeline(self.effective_pipeline(self.smoothing));
-        self.atlas.lcd = self.smoothing.lcd();
-        self.atlas.lcd_wanted = mode.lcd();
-    }
-
-    fn effective_pipeline(&self, mode: FontSmoothing) -> ApplePipeline {
-        if self.respect_user_smoothing {
-            mode.pipeline()
-        } else {
-            mode.pipeline_with_user_smoothing(true)
-        }
-    }
-
-    /// Controls whether [`FontSmoothing::On`] honours the host macOS `AppleFontSmoothing` user
-    /// setting (`true` by default, matching live AppKit/SwiftUI windows; `false` for
-    /// deterministic headless snapshots and explicit `--font-smoothing` overrides so `On`
-    /// always dilates regardless of the machine's `AppleFontSmoothing` preference). Re-applies
-    /// the active mode's pipeline immediately and returns whether it changed.
-    #[doc(hidden)]
-    pub fn set_respect_user_font_smoothing(&mut self, respect: bool) -> bool {
-        if self.respect_user_smoothing == respect {
-            return false;
-        }
-        self.respect_user_smoothing = respect;
-        let next = self.effective_pipeline(self.smoothing);
-        let changed = self.apple.pipeline() != next;
-        self.apple.set_pipeline(next);
-        changed
-    }
-
-    /// Whether [`FontSmoothing::On`] honours the host macOS `AppleFontSmoothing` preference.
-    #[doc(hidden)]
-    pub fn respect_user_font_smoothing(&self) -> bool {
-        self.respect_user_smoothing
-    }
-
-    /// Whether subpixel text draws here now: the renderer draws outlines and blends by channel,
-    /// and for ClearType, DirectWrite is there.
-    fn lcd_ok(&mut self) -> bool {
-        support::lcd_ok(self.atlas.outlines.support())
-            && (self.requested != FontSmoothing::ClearType || self.windows.available())
-    }
-
-    /// The CoreGraphics stages glyphs rasterize with.
-    pub fn apple_pipeline(&self) -> ApplePipeline { self.apple.pipeline() }
-    /// Overrides the stages [`Self::set_font_smoothing`] chose, until the next call to it; for
-    /// measuring the stages one at a time.
-    pub fn set_apple_pipeline(&mut self, pipeline: ApplePipeline) { self.apple.set_pipeline(pipeline); }
-
-    /// Begins a new batch of glyph placements, reclaiming unused atlas storage.
-    /// Previously emitted quads must no longer be sampled after this call. Runtime
-    /// calls this automatically; direct text/renderer users call it before shaping.
-    pub fn begin_frame(&mut self) {
-        let _ = self.begin_frame_pinned(0);
-    }
-
-    /// Forgets every text's raster path and cached glyph runs, so the next paint places every
-    /// glyph as a text seen for the first time would (`RUNE_RASTER_CHECK`).
-    #[doc(hidden)]
-    pub fn forget_raster_state(&mut self) {
-        self.paths = Default::default();
-        self.glyph_cache = Default::default();
-    }
-
-    /// [`Self::begin_frame`] keeping the pages in `pinned_mask`. Returns when the window should
-    /// wake for the glyph mask cache's first write (`mask_cache`).
-    #[doc(hidden)]
-    pub fn begin_frame_pinned(&mut self, pinned_mask: u32) -> Option<std::time::Duration> {
-        // A subpixel mode draws grayscale until the renderer can blend by channel, and after it
-        // says it can't.
-        if self.requested.lcd() && self.requested.drawn(self.lcd_ok()) != self.smoothing {
-            self.set_font_smoothing(self.requested);
-        }
-        self.atlas.begin_frame(pinned_mask);
-        let wake = self.mask_cache_frame(true);
-        self.paths.begin_frame();
-        self.glyph_cache.begin_frame();
-        self.ink_spans.clear();
-        if self.color_bytes > COLOR_GLYPH_BUDGET {
-            let before = self.color_glyphs.len();
-            self.color_glyphs.retain(|_, c| c.used);
-            if self.color_glyphs.len() != before {
-                // Only retire scales unused in the last frame. Clearing active emoji
-                // would rerasterize the entire visible working set every frame once
-                // that working set alone exceeds the soft budget.
-                let old = std::mem::take(&mut self.color_pixels);
-                self.color_bytes = 0;
-                for c in self.color_glyphs.values_mut() {
-                    self.color_pixels.push(old[c.index as usize - 1].clone());
-                    c.index = self.color_pixels.len() as u32;
-                    self.color_bytes += c.w as usize * c.h as usize * 4;
-                }
-            }
-        }
-        for c in self.color_glyphs.values_mut() { c.used = false; }
-        self.color_icons.begin_frame();
-        self.animated_icons.begin_frame();
-        wake
-    }
-
-    /// Size in points, rounded up to whole device pixels so layout stays on the pixel grid.
-    pub fn measure(&mut self, text: &str, style: TextStyle, scale: f32) -> (f32, f32) {
-        let l = self.layout_rich(text, &[], style, scale, None);
-        (crate::text_width(l.full_width()) / scale, layout_height(&l, style, scale) / scale)
-    }
-
-    /// Whether any monochrome animated icon has been classified in this `TextSystem` yet.
-    /// Single boolean guard keeping static-only apps free of any animated-icon check in `El::cache`.
-    #[doc(hidden)]
-    #[inline]
-    pub fn has_animated_icons(&self) -> bool {
-        self.animated_icons.has_any()
-    }
-
-    /// Whether `icon` is a finite-duration animated icon (so callers should track mount-relative
-    /// time rather than sampling the global runtime clock).
-    #[doc(hidden)]
-    #[inline]
-    pub fn icon_anim_is_finite(&mut self, icon: &'static Icon) -> bool {
-        let icon = icon::swapped(icon);
-        self.animated_icons.is_finite(icon as *const Icon as usize)
-    }
-
-    /// Whether animated `icon` is still live (moving or waiting for a future segment) at runtime
-    /// time `t` (with `mount_t` used for finite-duration icons).
-    #[doc(hidden)]
-    pub fn icon_anim_live(&mut self, icon: &'static Icon, t: f64, mount_t: f64) -> bool {
-        if self.icon_kind(icon) != IconKind::AnimatedMono {
-            return false;
-        }
-        let icon = icon::swapped(icon);
-        self.animated_icons.is_live_at(icon as *const Icon as usize, t, mount_t)
-    }
-
-    /// Whether both double-buffered atlas tiles for animated `icon` are already resident on
-    /// non-evicted pages, so a loop-only step can update it in place without allocating or
-    /// evicting a glyph page.
-    #[doc(hidden)]
-    pub fn icon_anim_slots_ready(
-        &self,
-        icon: &'static Icon,
-        sized: (u32, f32),
-        facing: Facing,
-        scope_id: u64,
-    ) -> bool {
-        let icon = icon::swapped(icon);
-        self.animated_icons.slots_ready(&self.atlas, icon as *const Icon as usize, sized, facing, scope_id)
-    }
-
-    /// Evaluates monochrome animated `icon` into a double-buffered glyph-atlas tile, flipping
-    /// between its two slots only when quantized coverage bytes change.
-    #[doc(hidden)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn animated_icon_quad(
-        &mut self,
-        icon: &'static Icon,
-        sized: (u32, f32),
-        origin: [f32; 2],
-        facing: Facing,
-        t: f64,
-        mount_t: f64,
-        scope_id: u64,
-    ) -> Option<AnimatedQuad> {
-        let icon = icon::swapped(icon);
-        self.animated_icons.frame_quad(&mut self.atlas, icon as *const Icon as usize, sized, origin, facing, t, mount_t, scope_id)
-    }
-
-    /// Loop-step variant of [`Self::animated_icon_quad`] that updates only pre-allocated slots in
-    /// place via [`atlas::InPlaceAtlas`] and cannot allocate in or evict from the glyph atlas.
-    #[doc(hidden)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn animated_icon_quad_in_place(
-        &mut self,
-        icon: &'static Icon,
-        sized: (u32, f32),
-        origin: [f32; 2],
-        facing: Facing,
-        t: f64,
-        mount_t: f64,
-        scope_id: u64,
-    ) -> Option<AnimatedQuad> {
-        let icon = icon::swapped(icon);
-        self.animated_icons.frame_quad_in_place(self.atlas.in_place(), icon as *const Icon as usize, sized, origin, facing, t, mount_t, scope_id)
-    }
-
-    /// The atlas quad for `icon` at `px` device pixels square, top-left at `origin`.
-    pub fn icon_quad(&mut self, icon: &'static Icon, px: u32, origin: [f32; 2]) -> Option<GlyphQuad> {
-        self.icon_quad_facing(icon, px, origin, Facing::Upright)
-    }
-
-    /// [`Self::icon_quad`], drawn facing `facing` (`El::mirror_in_rtl` mirrors it).
-    #[doc(hidden)]
-    pub fn icon_quad_facing(&mut self, icon: &'static Icon, px: u32, origin: [f32; 2], facing: Facing) -> Option<GlyphQuad> {
-        self.icon_quad_sized(icon, (px, px as f32), origin, facing)
-    }
-
-    /// [`Self::icon_quad_facing`] for an icon `size` device pixels across on a `px` canvas, `px`
-    /// the size rounded up: the drawing keeps its exact scale where the size isn't whole.
-    #[doc(hidden)]
-    pub fn icon_quad_sized(&mut self, icon: &'static Icon, (px, size): (u32, f32), origin: [f32; 2], facing: Facing) -> Option<GlyphQuad> {
-        let icon = icon::swapped(icon);
-        // A mirrored drawing is cached apart, under the size's top bit; what the size falls short
-        // of the canvas, in 64ths of a pixel, under the seven bits below it.
-        let short = ((px as f32 - size) * 64.0).round().clamp(0.0, 63.0) as u32;
-        let key = (icon as *const Icon as usize, px | (short << 24) | (u32::from(facing == Facing::Mirrored) << 31));
-        let size = px as f32 - short as f32 / 64.0;
-        let entry = match self.atlas.icons.get(&key) {
-            Some(&e) => {
-                if let Some(a) = e {
-                    self.atlas.touch(a.page, a.w * a.h);
-                }
-                e
-            }
-            None => match self.cached_icon(icon, px, key).unwrap_or_else(|| rasterize_icon(icon, (px, size), facing, &mut self.atlas)) {
-                Rasterized::Placed(g) => {
-                    self.atlas.icons.insert(key, Some(g));
-                    Some(g)
-                }
-                Rasterized::Empty => {
-                    self.atlas.icons.insert(key, None);
-                    None
-                }
-                Rasterized::Unplaced => None,
-            },
-        };
-        entry.map(|a| GlyphQuad {
-            rect: [origin[0], origin[1], px as f32, px as f32],
-            uv: [(a.x + 1) as f32, (a.page as u32 * ATLAS_SIZE + a.y + 1) as f32],
-            ink: 0,
-            byte: 0,
-            color: 0,
-            outline: None,
-            lcd: false,
-        })
-    }
-}
 
 #[cfg(all(test, target_os = "macos"))]
 mod core_text_tests;

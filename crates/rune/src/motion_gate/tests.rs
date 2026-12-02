@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Cx, El, Env, Spring, col, el, oklch};
+use crate::{Cx, El, Env, MotionIntent, Spring, col, el, oklch, text};
 
 #[derive(Default)]
 struct S {
@@ -209,4 +209,182 @@ fn a_scroll_that_teleports_a_row_into_view_with_no_input_jumps() {
         r.step();
     });
     assert!(glide.is_empty(), "{glide:#?}");
+}
+
+fn overlap_findings(view: fn(&(), &mut Cx<()>) -> El) -> Vec<Finding> {
+    let mut run = Run::new(Runtime::new((), view, (300.0, 120.0), Env::new(false, 1.0)), 60.0);
+    run.play(0.25);
+    check(&run.rec).into_iter().filter(|f| f.kind == "ink-overlap").collect()
+}
+
+#[test]
+fn empty_text_leaf_over_placeholder_does_not_report_ink_overlap() {
+    fn empty_over_placeholder(_: &(), _: &mut Cx<()>) -> El {
+        el().child(text("").key("empty").absolute(0.0, 0.0).size(120.0, 30.0))
+            .child(text("Placeholder").key("placeholder").absolute(3.0, 0.0))
+    }
+    let findings = overlap_findings(empty_over_placeholder);
+    assert!(findings.is_empty(), "{findings:?}");
+
+    // Wrapped empty text also has no painted ink.
+    fn wrapped_empty_over_placeholder(_: &(), _: &mut Cx<()>) -> El {
+        el().child(text("").wrap().key("empty").absolute(0.0, 0.0).size(120.0, 30.0))
+            .child(text("Placeholder").key("placeholder").absolute(3.0, 0.0))
+    }
+    let wrapped_findings = overlap_findings(wrapped_empty_over_placeholder);
+    assert!(wrapped_findings.is_empty(), "{wrapped_findings:?}");
+
+    // A transparent fill on an empty text node also draws no ink.
+    fn clear_fill_over_placeholder(_: &(), _: &mut Cx<()>) -> El {
+        el().child(text("").key("clear").absolute(0.0, 0.0).size(120.0, 30.0).fill(oklch(0.6, 0.15, 25.0).alpha(0.0)))
+            .child(text("Placeholder").key("placeholder").absolute(3.0, 0.0))
+    }
+    let clear_findings = overlap_findings(clear_fill_over_placeholder);
+    assert!(clear_findings.is_empty(), "{clear_findings:?}");
+
+    // Direct Recording::sample (without Paint snapshots) also skips empty text leaves.
+    let mut rt = Runtime::new((), empty_over_placeholder, (300.0, 120.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let mut rec = Recording::new((300.0, 120.0), 60.0);
+    rec.sample(&rt.elements());
+    let sampled: Vec<_> = check(&rec).into_iter().filter(|f| f.kind == "ink-overlap").collect();
+    assert!(sampled.is_empty(), "{sampled:?}");
+}
+
+#[test]
+fn non_empty_or_painted_text_leaf_over_placeholder_still_reports_ink_overlap() {
+    fn typed_over_placeholder(_: &(), _: &mut Cx<()>) -> El {
+        el().child(text("Typed").key("value").absolute(0.0, 0.0).size(120.0, 30.0))
+            .child(text("Placeholder").key("placeholder").absolute(3.0, 0.0))
+    }
+    let typed = overlap_findings(typed_over_placeholder);
+    assert!(!typed.is_empty(), "non-empty text overlapping placeholder must report ink-overlap");
+
+    fn filled_over_placeholder(_: &(), _: &mut Cx<()>) -> El {
+        el().child(text("").key("filled").absolute(0.0, 0.0).size(120.0, 30.0).fill(oklch(0.6, 0.15, 25.0)))
+            .child(text("Placeholder").key("placeholder").absolute(3.0, 0.0))
+    }
+    let filled = overlap_findings(filled_over_placeholder);
+    assert!(!filled.is_empty(), "filled empty text box overlapping placeholder must report ink-overlap");
+
+    fn bordered_over_placeholder(_: &(), _: &mut Cx<()>) -> El {
+        el().child(text("").key("bordered").absolute(0.0, 0.0).size(120.0, 30.0).border(1.0, oklch(0.6, 0.15, 25.0)))
+            .child(text("Placeholder").key("placeholder").absolute(3.0, 0.0))
+    }
+    let bordered = overlap_findings(bordered_over_placeholder);
+    assert!(!bordered.is_empty(), "bordered empty text box overlapping placeholder must report ink-overlap");
+}
+
+#[test]
+fn motion_intent_composite_exempts_same_visual_layers_but_catches_external_overlaps() {
+    fn word_layers(key: &'static str, composite: bool) -> El {
+        let mut word = el()
+            .key(key)
+            .absolute(20.0, 20.0)
+            .size(160.0, 36.0)
+            .child(text("Hello").key("tap3").absolute(0.0, 0.0).blur(4.0))
+            .child(text("Hello").key("core").absolute(0.0, 0.0));
+        if composite {
+            word = word.motion_intent(MotionIntent::COMPOSITE);
+        }
+        word
+    }
+
+    // Default (unmarked) behavior is unchanged: overlapping blurred trail + sharp core still report.
+    fn unmarked_word(_: &(), _: &mut Cx<()>) -> El {
+        el().child(word_layers("f0", false))
+    }
+    let unmarked = overlap_findings(unmarked_word);
+    assert!(!unmarked.is_empty(), "unmarked overlapping layers must still report ink-overlap");
+
+    // Marking the shared container as MotionIntent::COMPOSITE treats its layers as one visual.
+    fn marked_word(_: &(), _: &mut Cx<()>) -> El {
+        el().child(word_layers("f0", true))
+    }
+    let mut run = Run::new(Runtime::new((), marked_word, (300.0, 120.0), Env::new(false, 1.0)), 60.0);
+    run.play(0.25);
+    let marked: Vec<_> = check(&run.rec).into_iter().filter(|f| f.kind == "ink-overlap").collect();
+    assert!(marked.is_empty(), "layers inside one MotionIntent::COMPOSITE container must not report ink-overlap: {marked:?}");
+    assert_eq!(metrics(&run.rec).ink_overlap_frames, 0);
+
+    // Nested wrappers inside the same COMPOSITE container still count as one visual.
+    fn nested_marked_word(_: &(), _: &mut Cx<()>) -> El {
+        el().child(
+            el().key("f0")
+                .motion_intent(MotionIntent::COMPOSITE)
+                .absolute(20.0, 20.0)
+                .size(160.0, 36.0)
+                .child(el().key("trail").absolute(0.0, 0.0).child(text("Hello").key("tap3").blur(4.0)))
+                .child(text("Hello").key("core").absolute(0.0, 0.0)),
+        )
+    }
+    let nested = overlap_findings(nested_marked_word);
+    assert!(nested.is_empty(), "nested layers under one COMPOSITE ancestor must not report ink-overlap: {nested:?}");
+
+    // An unrelated text element outside the composited container overlapping f0/core still reports.
+    fn composite_overlapping_unrelated(_: &(), _: &mut Cx<()>) -> El {
+        el().child(word_layers("f0", true))
+            .child(text("Unrelated").key("title").absolute(20.0, 20.0))
+    }
+    let external = overlap_findings(composite_overlapping_unrelated);
+    assert!(!external.is_empty(), "unrelated text overlapping a COMPOSITE visual must report ink-overlap");
+    assert!(
+        external.iter().any(|f| f.element.contains("title") || f.detail.contains("title")),
+        "expected overlap involving unrelated title, got: {external:?}",
+    );
+
+    // Two separate COMPOSITE containers overlapping each other still report ink-overlap.
+    fn two_separate_composites(_: &(), _: &mut Cx<()>) -> El {
+        el().child(word_layers("f0", true))
+            .child(word_layers("f1", true))
+    }
+    let separate = overlap_findings(two_separate_composites);
+    assert!(!separate.is_empty(), "two distinct COMPOSITE visuals overlapping each other must report ink-overlap");
+    assert!(
+        separate.iter().all(|f| !(f.element.starts_with("f0/") && f.detail.contains("f0/")
+            || f.element.starts_with("f1/") && f.detail.contains("f1/"))),
+        "only cross-composite pairs should report, got: {separate:?}",
+    );
+
+    // Marking COMPOSITE on a single leaf alone (without marking the shared ancestor) does not exempt siblings.
+    fn leaf_only_marked(_: &(), _: &mut Cx<()>) -> El {
+        el().child(
+            el().key("f0")
+                .absolute(20.0, 20.0)
+                .size(160.0, 36.0)
+                .child(text("Hello").key("tap3").absolute(0.0, 0.0).blur(4.0))
+                .child(text("Hello").key("core").absolute(0.0, 0.0).motion_intent(MotionIntent::COMPOSITE)),
+        )
+    }
+    let leaf_only = overlap_findings(leaf_only_marked);
+    assert!(!leaf_only.is_empty(), "marking only a single leaf must not suppress overlap with unmarked siblings");
+}
+
+#[test]
+fn motion_intent_composite_propagates_through_memo_reuse_and_toggle() {
+    fn view(&composite: &bool, _: &mut Cx<bool>) -> El {
+        let word = crate::memo("word", composite, move || {
+            let mut w = el()
+                .key("f0")
+                .absolute(20.0, 20.0)
+                .size(160.0, 36.0)
+                .child(text("Hello").key("tap3").absolute(0.0, 0.0).blur(4.0))
+                .child(text("Hello").key("core").absolute(0.0, 0.0));
+            if composite {
+                w = w.motion_intent(MotionIntent::COMPOSITE);
+            }
+            w
+        });
+        el().child(word)
+    }
+
+    let mut run = Run::new(Runtime::new(true, view, (300.0, 120.0), Env::new(false, 1.0)), 60.0);
+    run.step_n(6);
+    assert_eq!(metrics(&run.rec).ink_overlap_frames, 0, "memoized COMPOSITE container should stay exempt");
+
+    // Toggle COMPOSITE off on the memoized container: memo must update and overlap must now be caught.
+    run.act("disable composite", |rt| rt.update(|c, tx| { *c = false; tx.instant(); }));
+    run.step_n(6);
+    let after = metrics(&run.rec).ink_overlap_frames;
+    assert!(after >= 6, "disabling COMPOSITE on memoized container must report ink-overlap (got {after} frames)");
 }

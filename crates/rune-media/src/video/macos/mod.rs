@@ -15,7 +15,8 @@ pub(super) use park::{held_capacity, on_kept, parked_free, parked_with};
 
 use super::phases::{Effect, Event, step};
 use super::turn::{self, Turn};
-use super::{Control, Kind, Meta, Shared, playback_enabled};
+use super::{Control, Kind, MediaSource, Meta, Shared, playback_enabled};
+use crate::lock::lock;
 use crate::native_surface::{ByteFrame, NativeSurface, Orient};
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
@@ -25,12 +26,15 @@ use port::Av;
 use rune_core::machine::{Attempt, Effects};
 use rune_core::main_queue::on_main;
 use rune_core::time::Instant;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 /// Posters never need more than this many pixels per side; headless frames keep full size.
 const POSTER_MAX: f64 = 1920.0;
+/// Maximum concurrent background OS threads for poster and audio metadata decodes.
+const MAX_POSTER_WORKERS: usize = 2;
 /// How often playing audio checks for its end, loops and loading.
 const AUDIO_TICK: Duration = Duration::from_millis(50);
 
@@ -48,19 +52,23 @@ pub(crate) struct Native {
 #[cfg(feature = "ogg-audio")]
 pub(super) type Decoded = Arc<std::sync::OnceLock<Result<Option<super::foreign::Wav>, String>>>;
 #[cfg(not(feature = "ogg-audio"))]
-pub(super) type Decoded = ();
+#[derive(Clone, Default)]
+pub(super) struct Decoded;
 // SAFETY: the generator is only used under the Shared mutex. Player objects are created, used and
 // released on the main thread: pulls and audio ticks run there and `Player`'s drop hops to it.
 #[allow(unsafe_code)]
 unsafe impl Send for Native {}
 
+/// A poster decode's answer: a video poster with its actual PTS and the clip's facts, a bare
+/// audio clip's facts, or why it failed.
+pub(super) type PosterDone = Result<(Option<(ByteFrame, f64)>, Meta), String>;
+
 #[derive(Default)]
 pub(super) struct Posters {
     want: Option<(f64, Attempt)>,
     busy: bool,
-    /// The asking attempt, and a video poster (with its actual PTS) and facts, or (no frame) an
-    /// audio clip's facts.
-    pub(super) done: Option<(Attempt, Result<(Option<(ByteFrame, f64)>, Meta), String>)>,
+    /// The asking attempt, and what that decode found.
+    pub(super) done: Option<(Attempt, PosterDone)>,
 }
 
 pub(super) struct Player {
@@ -119,11 +127,15 @@ static TICKING: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn created(shared: &Arc<Shared>) {
     if let Some(e) = asset::unsupported_format(&shared.source, shared.kind) {
-        shared.ctl.lock().unwrap().fail(e);
+        lock(&shared.ctl).fail(e);
         return;
     }
     if shared.kind == Kind::Audio {
-        AUDIO.lock().unwrap().push(Arc::downgrade(shared));
+        {
+            let mut audio = lock(&AUDIO);
+            audio.retain(|w| w.strong_count() > 0);
+            audio.push(Arc::downgrade(shared));
+        }
         if playback_enabled() {
             load_audio(shared);
         }
@@ -132,7 +144,11 @@ pub(super) fn created(shared: &Arc<Shared>) {
 
 /// The window loop is starting: load audio clips made before it.
 pub(super) fn enable() {
-    let clips: Vec<Arc<Shared>> = AUDIO.lock().unwrap().iter().filter_map(Weak::upgrade).collect();
+    let clips: Vec<Arc<Shared>> = {
+        let mut audio = lock(&AUDIO);
+        audio.retain(|w| w.strong_count() > 0);
+        audio.iter().filter_map(Weak::upgrade).collect()
+    };
     for clip in clips {
         load_audio(&clip);
         on_main(move || drive(&clip));
@@ -141,99 +157,272 @@ pub(super) fn enable() {
 
 /// Read an audio clip's duration on a worker, so tiles know it before they play.
 fn load_audio(shared: &Arc<Shared>) {
-    let mut native = shared.native.lock().unwrap();
-    let mut c = shared.ctl.lock().unwrap();
-    let effects = step(&mut c, Event::LoadAudio);
-    drop(c);
-    ask_posters(shared, &mut native, effects);
+    let (posters, decoded, effects) = {
+        let native = lock(&shared.native);
+        let mut c = lock(&shared.ctl);
+        let effects = step(&mut c, Event::LoadAudio);
+        (native.posters.clone(), native.decoded.clone(), effects)
+    };
+    ask_posters(shared, &posters, &decoded, effects);
 }
 
 /// Whether a poster decode has landed, and with a picture.
 #[cfg(test)]
 pub(crate) fn test_poster(shared: &Shared) -> Option<bool> {
-    let native = shared.native.lock().unwrap();
-    let posters = native.posters.lock().unwrap();
+    let native = lock(&shared.native);
+    let posters = lock(&native.posters);
     posters.done.as_ref().map(|(_, d)| matches!(d, Ok((Some(_), _))))
 }
 
 /// An app warming the page it shows next: decode the clip's first frame now, so the first frame
 /// that draws it already has it. Nothing once a poster or player has started, or for audio.
 pub(super) fn preload(shared: &Arc<Shared>) {
-    let mut native = shared.native.lock().unwrap();
-    let mut c = shared.ctl.lock().unwrap();
-    let effects = step(&mut c, Event::Preload);
-    drop(c);
-    ask_posters(shared, &mut native, effects);
+    let (posters, decoded, effects) = {
+        let native = lock(&shared.native);
+        let mut c = lock(&shared.ctl);
+        let effects = step(&mut c, Event::Preload);
+        (native.posters.clone(), native.decoded.clone(), effects)
+    };
+    ask_posters(shared, &posters, &decoded, effects);
 }
 
-/// Starts the worker for a load `step` asked for. Call without the control lock.
-fn ask_posters(shared: &Arc<Shared>, native: &mut Native, effects: Effects<Effect>) {
+/// Starts the worker for a load `step` asked for. Call with no clip locks held.
+fn ask_posters(shared: &Arc<Shared>, posters: &Arc<Mutex<Posters>>, decoded: &Decoded, effects: Effects<Effect>) {
     for effect in effects {
         if let Effect::AskPoster(at, attempt) = effect {
-            request_poster(shared, native, at, attempt);
+            request_poster(shared, posters, decoded, at, attempt);
         }
     }
 }
 
-/// One worker per clip opens it and decodes the newest requested poster (none for audio),
-/// then wakes its windows, or for audio drives it on the main queue. Called only while no
-/// player runs, so a video's poster may land.
-fn request_poster(shared: &Arc<Shared>, native: &mut Native, at: f64, attempt: Attempt) {
-    let mut slot = native.posters.lock().unwrap();
-    slot.want = Some((at, attempt));
-    if slot.busy {
-        return;
+struct PosterJob {
+    posters: Arc<Mutex<Posters>>,
+    clip: Weak<Shared>,
+    source: MediaSource,
+    headers: Vec<(String, String)>,
+    kind: Kind,
+    decoded: Decoded,
+}
+
+struct PosterPoolState<J> {
+    jobs: VecDeque<J>,
+    workers: usize,
+}
+
+/// Bounded on-demand FIFO worker pool: spawns at most `max_workers` OS threads, exits workers
+/// once the queue drains, prunes dead queued jobs on push, and settles stranded jobs without
+/// panicking if thread creation fails.
+struct PosterPool<J> {
+    state: Mutex<PosterPoolState<J>>,
+    max_workers: usize,
+}
+
+struct WorkerGuard<'a, J: Send + 'static> {
+    pool: &'a PosterPool<J>,
+    fail: fn(J),
+    active: bool,
+}
+
+impl<J: Send + 'static> Drop for WorkerGuard<'_, J> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let stranded: Vec<J> = {
+            let mut q = lock(&self.pool.state);
+            q.workers = q.workers.saturating_sub(1);
+            if q.workers == 0 {
+                q.jobs.drain(..).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        for job in stranded {
+            (self.fail)(job);
+        }
     }
-    slot.busy = true;
-    let posters = native.posters.clone();
-    let clip = Arc::downgrade(shared);
-    let (source, headers, kind, decoded) = (shared.source.clone(), shared.headers.clone(), shared.kind, native.decoded.clone());
-    std::thread::Builder::new()
-        .name("rune-media-poster".into())
-        .spawn(move || {
-            let mut opened: Option<(Option<Retained<AVAssetImageGenerator>>, Meta)> = None;
-            loop {
-                let Some((at, attempt)) = ({
-                    let mut slot = posters.lock().unwrap();
-                    let want = slot.want.take();
-                    if want.is_none() {
-                        slot.busy = false;
+}
+
+impl<J: Send + 'static> PosterPool<J> {
+    const fn new(max_workers: usize) -> Self {
+        Self {
+            state: Mutex::new(PosterPoolState { jobs: VecDeque::new(), workers: 0 }),
+            max_workers,
+        }
+    }
+
+    fn enqueue(
+        &'static self,
+        job: J,
+        is_live: fn(&J) -> bool,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+        run: fn(J),
+        fail: fn(J),
+    ) {
+        let mut dropped = Vec::new();
+        let need_worker = {
+            let mut q = lock(&self.state);
+            let mut i = 0;
+            while i < q.jobs.len() {
+                if !is_live(&q.jobs[i]) {
+                    if let Some(dead) = q.jobs.remove(i) {
+                        dropped.push(dead);
                     }
-                    want
-                }) else {
-                    return;
-                };
-                if clip.strong_count() == 0 {
-                    return;
-                }
-                // AVFoundation autoreleases; this thread has no pool of its own.
-                let result = objc2::rc::autoreleasepool(|_| {
-                    if opened.is_none() {
-                        let (asset, meta) = asset::open(&source, &headers, kind, &decoded)?;
-                        opened = Some(((kind == Kind::Video).then(|| asset::generator(&asset, Some(POSTER_MAX))), meta));
-                    }
-                    let (generator, meta) = opened.as_ref().unwrap();
-                    let frame = match generator {
-                        Some(g) => Some(asset::image(g, meta.frame_time(meta.frame_index(at)))?),
-                        None => None,
-                    };
-                    Ok((frame, *meta))
-                });
-                posters.lock().unwrap().done = Some((attempt, result));
-                let Some(clip) = clip.upgrade() else { return };
-                match kind {
-                    Kind::Video => clip.wake_windows(),
-                    Kind::Audio => on_main(move || drive(&clip)),
+                } else {
+                    i += 1;
                 }
             }
-        })
-        .expect("spawn media poster worker");
+            q.jobs.push_back(job);
+            let limit = self.max_workers.min(std::thread::available_parallelism().map_or(1, |n| n.get())).max(1);
+            if q.workers < limit {
+                q.workers += 1;
+                true
+            } else {
+                false
+            }
+        };
+        drop(dropped);
+        if !need_worker {
+            return;
+        }
+        let spawned = spawn(Box::new(move || self.worker_loop(run, fail)));
+        if spawned.is_err() {
+            let stranded: Vec<J> = {
+                let mut q = lock(&self.state);
+                q.workers = q.workers.saturating_sub(1);
+                if q.workers == 0 {
+                    q.jobs.drain(..).collect()
+                } else {
+                    Vec::new()
+                }
+            };
+            for job in stranded {
+                fail(job);
+            }
+        }
+    }
+
+    fn worker_loop(&self, run: fn(J), fail: fn(J)) {
+        let mut guard = WorkerGuard { pool: self, fail, active: true };
+        while let Some(job) = self.next_job(&mut guard) {
+            run(job);
+        }
+    }
+
+    /// The next queued job. The last worker to leave marks its guard inactive, so its `Drop`
+    /// strands whatever it finds rather than leaving it queued for a worker that never comes.
+    fn next_job(&self, guard: &mut WorkerGuard<'_, J>) -> Option<J> {
+        let mut q = lock(&self.state);
+        let job = q.jobs.pop_front();
+        if job.is_none() {
+            q.workers = q.workers.saturating_sub(1);
+            guard.active = false;
+        }
+        job
+    }
+}
+
+static POSTER_POOL: PosterPool<PosterJob> = PosterPool::new(MAX_POSTER_WORKERS);
+
+fn run_poster_job(job: PosterJob) {
+    let PosterJob { posters, clip, source, headers, kind, decoded } = job;
+    let mut opened: Option<(Option<Retained<AVAssetImageGenerator>>, Meta)> = None;
+    while let Some((at, attempt)) = {
+        let mut slot = lock(&posters);
+        let want = slot.want.take();
+        if want.is_none() {
+            slot.busy = false;
+        }
+        want
+    } {
+        if clip.strong_count() == 0 {
+            lock(&posters).busy = false;
+            break;
+        }
+        // AVFoundation autoreleases; this thread has no pool of its own.
+        let result = objc2::rc::autoreleasepool(|_| {
+            if opened.is_none() {
+                let (asset, meta) = asset::open(&source, &headers, kind, &decoded)?;
+                opened = Some(((kind == Kind::Video).then(|| asset::generator(&asset, Some(POSTER_MAX))), meta));
+            }
+            let (generator, meta) = opened.as_ref().unwrap();
+            let frame = match generator {
+                Some(g) => Some(asset::image(g, meta.frame_time(meta.frame_index(at)))?),
+                None => None,
+            };
+            Ok((frame, *meta))
+        });
+        lock(&posters).done = Some((attempt, result));
+        let Some(clip) = clip.upgrade() else {
+            lock(&posters).busy = false;
+            break;
+        };
+        match kind {
+            Kind::Video => clip.wake_windows(),
+            Kind::Audio => on_main(move || drive(&clip)),
+        }
+    }
+    if opened.is_some() {
+        objc2::rc::autoreleasepool(|_| drop(opened));
+    }
+}
+
+fn fail_poster_job(job: PosterJob) {
+    let PosterJob { posters, clip, kind, .. } = job;
+    let failed = {
+        let mut slot = lock(&posters);
+        slot.busy = false;
+        if let Some((_, attempt)) = slot.want.take() {
+            slot.done = Some((attempt, Err("failed to spawn media poster worker".into())));
+            true
+        } else {
+            false
+        }
+    };
+    if !failed {
+        return;
+    }
+    let Some(clip) = clip.upgrade() else { return };
+    match kind {
+        Kind::Video => clip.wake_windows(),
+        Kind::Audio => on_main(move || drive(&clip)),
+    }
+}
+
+/// Enqueues a clip on the bounded poster worker pool so it opens and decodes the newest
+/// requested poster (none for audio), then wakes its windows, or for audio drives it on the
+/// main queue. Called only while no player runs, with no clip locks held, so a video's poster
+/// may land.
+fn request_poster(shared: &Arc<Shared>, posters: &Arc<Mutex<Posters>>, decoded: &Decoded, at: f64, attempt: Attempt) {
+    {
+        let mut slot = lock(posters);
+        slot.want = Some((at, attempt));
+        if slot.busy {
+            return;
+        }
+        slot.busy = true;
+    }
+    let job = PosterJob {
+        posters: posters.clone(),
+        clip: Arc::downgrade(shared),
+        source: shared.source.clone(),
+        headers: shared.headers.clone(),
+        kind: shared.kind,
+        decoded: decoded.clone(),
+    };
+    POSTER_POOL.enqueue(
+        job,
+        |job| job.clip.strong_count() > 0,
+        |work| std::thread::Builder::new().name("rune-media-poster".into()).spawn(work).map(|_| ()),
+        run_poster_job,
+        fail_poster_job,
+    );
 }
 
 /// Applies a handle edit at once on the main thread, so a paused, undrawn video stops (and goes
 /// quiet) without waiting for a frame that draws it. Edits from other threads hop to it.
 pub(super) fn apply(shared: &Arc<Shared>) {
-    if !playback_enabled() || shared.ctl.lock().unwrap().failed() {
+    if !playback_enabled() || lock(&shared.ctl).failed() {
         return;
     }
     let Some(mtm) = MainThreadMarker::new() else {
@@ -255,7 +444,7 @@ pub(super) fn apply(shared: &Arc<Shared>) {
         return;
     }
     let playing = {
-        let mut c = shared.ctl.lock().unwrap();
+        let mut c = lock(&shared.ctl);
         turn::reconcile(&mut c, &mut Av::new(shared, &mut native, Some(mtm), None), rune_core::time::now());
         c.playing()
     };
@@ -274,12 +463,12 @@ pub(super) fn snap_done(shared: &Arc<Shared>, attempt: Attempt, finished: bool) 
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    let mut native = shared.native.lock().unwrap();
+    let mut native = lock(&shared.native);
     if native.player.is_none() {
         return;
     }
     {
-        let mut c = shared.ctl.lock().unwrap();
+        let mut c = lock(&shared.ctl);
         turn::snap_done(&mut c, &mut Av::new(shared, &mut native, Some(mtm), None), attempt, finished);
     }
     drop(native);
@@ -290,14 +479,14 @@ pub(super) fn is_seeking(shared: &Shared) -> bool {
     if !playback_enabled() {
         return false;
     }
-    shared.ctl.lock().unwrap().is_seeking()
+    lock(&shared.ctl).is_seeking()
 }
 
 pub(super) fn presented_time(shared: &Shared) -> Option<f64> {
     if shared.kind == Kind::Audio {
         return None;
     }
-    let c = shared.ctl.lock().unwrap();
+    let c = lock(&shared.ctl);
     if c.failed() {
         return None;
     }
@@ -315,14 +504,14 @@ pub(super) fn live_time(shared: &Shared, live: bool) -> Option<f64> {
     let p = native.player.as_ref()?;
     // SAFETY: on the main thread (checked above) under `shared.native` lock; `player` is a live `AVPlayer`.
     let time = asset::seconds(unsafe { p.objects.as_ref()?.player.currentTime() });
-    let c = shared.ctl.lock().unwrap();
+    let c = lock(&shared.ctl);
     c.playing().then(|| c.duration.map_or(time, |d| time.clamp(0.0, d)))
 }
 
 pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, target: Instant) -> bool {
     let now = rune_core::time::now();
-    let mut native = shared.native.lock().unwrap();
-    let mut c = shared.ctl.lock().unwrap();
+    let mut native = lock(&shared.native);
+    let mut c = lock(&shared.ctl);
     let mut av = Av::new(shared, &mut native, None, Some((surface, target)));
     let turn = turn::turn(&mut c, &mut av, now);
     let asked = av.asked;
@@ -336,12 +525,14 @@ pub(super) fn due(_: &Shared) -> Option<Instant> {
 
 /// Poster requests and parking, shared by video pulls and audio drives. Returns whether the
 /// clip is playing, seeking or loading (a seek waits for it).
-fn finish(shared: &Arc<Shared>, mut native: MutexGuard<'_, Native>, c: MutexGuard<'_, Control>, turn: Turn, asked: Option<(f64, Attempt)>) -> bool {
+fn finish(shared: &Arc<Shared>, native: MutexGuard<'_, Native>, c: MutexGuard<'_, Control>, turn: Turn, asked: Option<(f64, Attempt)>) -> bool {
     match turn {
         Turn::Idle => {
             drop(c);
             if let Some((at, attempt)) = asked {
-                request_poster(shared, &mut native, at, attempt);
+                let (posters, decoded) = (native.posters.clone(), native.decoded.clone());
+                drop(native);
+                request_poster(shared, &posters, &decoded, at, attempt);
             }
             false
         }
@@ -372,7 +563,7 @@ fn step_audio(shared: &Arc<Shared>) -> bool {
     let now = rune_core::time::now();
     // Already being driven further up this stack (a waker that edits the clip).
     let Ok(mut native) = shared.native.try_lock() else { return true };
-    let mut c = shared.ctl.lock().unwrap();
+    let mut c = lock(&shared.ctl);
     let mut av = Av::new(shared, &mut native, Some(mtm), None);
     let turn = turn::turn(&mut c, &mut av, now);
     let asked = av.asked;
@@ -382,7 +573,7 @@ fn step_audio(shared: &Arc<Shared>) -> bool {
 /// Main thread: drive every audio clip that might be playing.
 fn tick() {
     let clips: Vec<Arc<Shared>> = {
-        let mut audio = AUDIO.lock().unwrap();
+        let mut audio = lock(&AUDIO);
         audio.retain(|w| w.strong_count() > 0);
         audio.iter().filter_map(Weak::upgrade).collect()
     };
@@ -400,7 +591,7 @@ fn start_ticking() {
     if TICKING.swap(true, Ordering::SeqCst) {
         return;
     }
-    std::thread::Builder::new()
+    if std::thread::Builder::new()
         .name("rune-audio-tick".into())
         .spawn(|| {
             loop {
@@ -416,5 +607,11 @@ fn start_ticking() {
                 on_main(tick);
             }
         })
-        .expect("spawn audio tick");
+        .is_err()
+    {
+        TICKING.store(false, Ordering::SeqCst);
+    }
 }
+
+#[cfg(test)]
+mod tests;

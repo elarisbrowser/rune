@@ -87,21 +87,29 @@ fn layer_shell_initial_interactivity_honors_hold_keys_policy_and_protocol_versio
     use super::keyboard::{Interactivity, interactivity};
     use crate::KeyPolicy;
 
-    // When not holding keys, every policy and layer-shell version starts at None.
-    for policy in [KeyPolicy::None, KeyPolicy::OnDemand, KeyPolicy::Exclusive] {
-        for version in [1, 3, 4] {
-            assert_eq!(interactivity(policy, version, false), Interactivity::None);
-        }
+    // KeyPolicy::None never requests keyboard interactivity on any version.
+    for version in [1, 3, 4, 5] {
+        assert_eq!(interactivity(KeyPolicy::None, version, false), Interactivity::None);
+        assert_eq!(interactivity(KeyPolicy::None, version, true), Interactivity::None);
     }
 
-    // Holding keys picks the policy's interactivity only when the layer-shell version supports it.
-    assert_eq!(interactivity(KeyPolicy::None, 4, true), Interactivity::None);
-    assert_eq!(interactivity(KeyPolicy::Exclusive, 1, true), Interactivity::Exclusive);
-    assert_eq!(interactivity(KeyPolicy::Exclusive, 3, true), Interactivity::Exclusive);
-    assert_eq!(interactivity(KeyPolicy::Exclusive, 4, true), Interactivity::Exclusive);
+    // KeyPolicy::OnDemand commits OnDemand on layer-shell v4+ even when hold_keys is false so
+    // clicks can focus the surface without stealing focus on map; v1-3 lack the enum value.
+    assert_eq!(interactivity(KeyPolicy::OnDemand, 1, false), Interactivity::None);
+    assert_eq!(interactivity(KeyPolicy::OnDemand, 3, false), Interactivity::None);
+    assert_eq!(interactivity(KeyPolicy::OnDemand, 4, false), Interactivity::OnDemand);
+    assert_eq!(interactivity(KeyPolicy::OnDemand, 5, false), Interactivity::OnDemand);
     assert_eq!(interactivity(KeyPolicy::OnDemand, 1, true), Interactivity::None);
     assert_eq!(interactivity(KeyPolicy::OnDemand, 3, true), Interactivity::None);
     assert_eq!(interactivity(KeyPolicy::OnDemand, 4, true), Interactivity::OnDemand);
+    assert_eq!(interactivity(KeyPolicy::OnDemand, 5, true), Interactivity::OnDemand);
+
+    // KeyPolicy::Exclusive stays None until hold_keys is true so showing alone never grabs
+    // exclusive focus, and uses Exclusive across every layer-shell version once held.
+    for version in [1, 3, 4, 5] {
+        assert_eq!(interactivity(KeyPolicy::Exclusive, version, false), Interactivity::None);
+        assert_eq!(interactivity(KeyPolicy::Exclusive, version, true), Interactivity::Exclusive);
+    }
 }
 
 #[test]
@@ -350,11 +358,12 @@ fn dead_key_compose_emits_composed_text_and_suppresses_composing_and_cancelled()
     assert_eq!(key_event_with_compose(ComposeOutcome::Composed(Some(String::new())), None, 'a' as u32, "a".into(), none, Some(PhysicalKeyCode::KeyA)), None);
     assert_eq!(key_event_with_compose(ComposeOutcome::Composed(Some("\x07".into())), None, 'a' as u32, "a".into(), none, Some(PhysicalKeyCode::KeyA)), None);
 
-    // Cancelled compose suppresses uncomposed letters (e.g. dead_acute + q) but still delivers named keys (Escape/Backspace).
+    // Cancelled compose suppresses uncomposed letters (e.g. dead_acute + q) and Escape (which only
+    // cancels the pending dead key), while still delivering other named keys such as Backspace.
     assert_eq!(key_event_with_compose(ComposeOutcome::Cancelled, None, 'q' as u32, "q".into(), none, Some(PhysicalKeyCode::KeyQ)), None);
     assert_eq!(
         key_event_with_compose(ComposeOutcome::Cancelled, Some(Key::Escape), 0x1b, "\x1b".into(), none, Some(PhysicalKeyCode::Escape)),
-        Some(KeyEvent { key: Key::Escape, mods: none })
+        None
     );
     assert_eq!(
         key_event_with_compose(ComposeOutcome::Cancelled, Some(Key::Backspace), 0x08, "\x08".into(), none, Some(PhysicalKeyCode::Backspace)),
@@ -460,4 +469,20 @@ fn physical_text_matches_window_host_for_chords_control_keys_and_compose() {
     assert_eq!(composed_shift.as_deref(), Some("É"));
     assert_eq!(consumed_from(false, shift, composed_shift.as_deref(), Some("e")), shift);
     assert_eq!(physical_text(false, &ComposeOutcome::Composed(Some("é".into())), "e", "e"), None);
+}
+
+#[test]
+fn a_wire_key_that_overflows_the_xkb_offset_is_dropped() {
+    use super::keyboard::xkb_keycode;
+
+    // Wire keys are evdev codes, offset by 8 into XKB's keycode space.
+    assert_eq!(xkb_keycode(0), Some(8));
+    assert_eq!(xkb_keycode(1), Some(9));
+    assert_eq!(xkb_keycode(30), Some(38));
+
+    // The last eight values would overflow and alias keycode 7 (or panic on the addition).
+    assert_eq!(xkb_keycode(u32::MAX), None);
+    assert_eq!(xkb_keycode(u32::MAX - 7), None);
+    assert_eq!(xkb_keycode(u32::MAX - 8), Some(u32::MAX));
+    assert_eq!(xkb_keycode(u32::MAX - 9), Some(u32::MAX - 1));
 }

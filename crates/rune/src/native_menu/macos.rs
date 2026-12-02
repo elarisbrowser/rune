@@ -38,16 +38,24 @@ thread_local! {
     static OWNED: Cell<bool> = const { Cell::new(false) };
     static DOCK: RefCell<Option<Retained<NSMenu>>> = const { RefCell::new(None) };
     /// The jump list's Dock menu (`set_jump_list`), shown when the app's menus put nothing there.
+    #[allow(clippy::type_complexity)]
     static JUMP: RefCell<Option<(Retained<NSMenu>, Vec<Retained<MenuTarget>>)>> = const { RefCell::new(None) };
     static HOOKED: Cell<*const AnyClass> = const { Cell::new(std::ptr::null()) };
 }
 unsafe extern "C" {
     fn class_addMethod(class: *const AnyClass, selector: Sel, implementation: *const c_void, types: *const c_char) -> Bool;
 }
+/// `-applicationDockMenu:`. The menu goes back autoreleased, so replacing `DOCK` or `JUMP` while
+/// AppKit still reads it can't free it; a panic or a thread already tearing down answers nil.
 extern "C" fn dock_menu(_: *mut AnyObject, _: Sel, _: *mut AnyObject) -> *mut AnyObject {
-    DOCK.with(|slot| slot.try_borrow().ok().and_then(|s| s.as_ref().map(|m| &**m as *const NSMenu as *mut AnyObject)))
-        .or_else(|| JUMP.with(|slot| slot.try_borrow().ok().and_then(|s| s.as_ref().map(|(m, _)| &**m as *const NSMenu as *mut AnyObject))))
-        .unwrap_or(std::ptr::null_mut())
+    std::panic::catch_unwind(|| {
+        let dock = DOCK.try_with(|slot| slot.try_borrow().ok().and_then(|s| s.clone())).ok().flatten();
+        let menu = dock.or_else(|| {
+            JUMP.try_with(|slot| slot.try_borrow().ok().and_then(|s| s.as_ref().map(|(m, _)| m.clone()))).ok().flatten()
+        });
+        menu.map_or(std::ptr::null_mut(), |m| Retained::autorelease_return(m).cast::<AnyObject>())
+    })
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// The jump list as the Dock menu: its tasks, then each category under a disabled title. A pick
@@ -56,6 +64,11 @@ pub(crate) fn set_jump_menu(list: &crate::jump_list::JumpList) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let app = NSApplication::sharedApplication(mtm);
     if install_dock_hook(&app).is_err() { return; }
+    install_jump_menu(mtm, list);
+}
+
+/// Builds the jump list's Dock menu and puts it in `JUMP`, detaching the menu it replaces.
+pub(super) fn install_jump_menu(mtm: MainThreadMarker, list: &crate::jump_list::JumpList) {
     let sink: Sink = Arc::new(|argument: &str| crate::open_url::incoming::receive(argument.to_owned()));
     let menu = NSMenu::new(mtm);
     let mut targets = Vec::new();
@@ -80,7 +93,26 @@ pub(crate) fn set_jump_menu(list: &crate::jump_list::JumpList) {
             for item in items { add(&item.title, Some(&item.argument)); }
         }
     }
-    JUMP.with(|slot| *slot.borrow_mut() = Some((menu, targets)));
+    let previous = JUMP.with(|slot| slot.borrow_mut().replace((menu, targets)));
+    // AppKit's item targets don't retain them, and the Dock may still hold the old menu: detach
+    // its items before its targets go, as `Native::clear` does.
+    if let Some((old, _targets)) = previous {
+        for i in 0..old.numberOfItems() {
+            if let Some(item) = old.itemAtIndex(i) {
+                // SAFETY: main-thread AppKit item of a menu this module built.
+                unsafe { clear_item_targets(&item) };
+            }
+        }
+    }
+}
+/// What `-applicationDockMenu:` answers now, retained past the pool it was autoreleased into.
+#[cfg(test)]
+pub(super) fn answered_dock_menu() -> Option<Retained<NSMenu>> {
+    objc2::rc::autoreleasepool(|_| {
+        let raw = dock_menu(std::ptr::null_mut(), sel!(applicationDockMenu:), std::ptr::null_mut());
+        // SAFETY: `dock_menu` returns nil or an autoreleased `NSMenu`, live in this pool.
+        unsafe { Retained::retain(raw.cast::<NSMenu>()) }
+    })
 }
 fn install_dock_hook(app: &NSApplication) -> Result<(), MenuError> {
     // SAFETY: AppKit calls and Objective-C runtime mutation occur only on the main thread.

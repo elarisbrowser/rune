@@ -97,15 +97,26 @@ fn script_events_close_request_reaches_headless_host() {
 fn script_events_quit_request_reaches_headless_host() {
     let script = parse_script(json!([
         {"t": 0.25, "quit_request": true},
+        {"t": 0.50, "quit_request": "user"},
+        {"t": 0.75, "quit_request": "session_end"},
+        {"t": 1.00, "quit_request": "session-end"},
+        {"t": 1.25, "quit_request": "unknown"},
+        {"t": 1.50, "quit_request": true, "reason": "session_end"},
     ]));
-    assert_eq!(script.len(), 1);
+    assert_eq!(script.len(), 6);
     assert_eq!(script[0].t, 0.25);
     assert!(matches!(script[0].public().event, ScriptEvent::QuitRequest));
-    assert!(matches!(script[0].kind, Kind::QuitRequest));
+    assert!(matches!(script[0].kind, Kind::QuitRequest(None)));
+    assert!(matches!(script[1].public().event, ScriptEvent::QuitRequestWithReason(crate::QuitReason::User)));
+    assert!(matches!(script[2].public().event, ScriptEvent::QuitRequestWithReason(crate::QuitReason::SessionEnd)));
+    assert!(matches!(script[3].public().event, ScriptEvent::QuitRequestWithReason(crate::QuitReason::SessionEnd)));
+    assert!(matches!(script[4].public().event, ScriptEvent::QuitRequestWithReason(crate::QuitReason::Unknown)));
+    assert!(matches!(script[5].public().event, ScriptEvent::QuitRequestWithReason(crate::QuitReason::SessionEnd)));
 
     let mut rt = Runtime::new((), |_: &(), _: &mut crate::Cx<()>| crate::el(), (100.0, 100.0), Env::default());
     let (core, mut app) = rt.split_mut();
     assert!(!script_input(core, &mut app, &script[0].kind, (0.0, 0.0)), "quit_request is handled at the headless host, not script_input");
+    assert!(!script_input(core, &mut app, &script[2].kind, (0.0, 0.0)), "quit_request with reason is handled at the headless host");
 }
 
 #[test]
@@ -306,4 +317,13 @@ fn keyed_events_with_wait_s_emit_await_key_before_the_event() {
     let mut rt = Runtime::new((), |_: &(), _: &mut crate::Cx<()>| crate::el(), (100.0, 100.0), Env::default());
     let (core, mut app) = rt.split_mut();
     assert!(!script_input(core, &mut app, &script[0].kind, (0.0, 0.0)));
+}
+
+#[test]
+fn a_script_wait_is_held_to_a_deadline_the_clock_can_reach() {
+    let now = crate::time::now();
+    assert_eq!(script::wait_until(now, 3.5), Ok(now + std::time::Duration::from_secs_f64(3.5)));
+    assert!(script::wait_until(now, 1e300).is_err(), "a wait too long for a Duration reports");
+    assert!(script::wait_until(now, f64::INFINITY).is_err(), "an infinite wait reports");
+    assert!(script::wait_until(now, -5.0).is_ok(), "a negative wait becomes no wait");
 }

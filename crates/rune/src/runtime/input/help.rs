@@ -16,9 +16,10 @@
 //! element dismisses its tooltip; a popup or modal over the element suppresses it until
 //! the pointer leaves. The look's fade (`HelpLook::fade`) plays as the tooltip opens and
 //! closes, the closing one fading out under the next.
-use crate::machine::Effects;
-
 use super::*;
+
+mod machine;
+use machine::*;
 
 #[derive(Default)]
 pub(in crate::runtime) struct HelpState {
@@ -34,162 +35,31 @@ pub(in crate::runtime) struct HelpState {
     regions: Vec<([f32; 4], String)>,
 }
 
-/// A help element, or one link or inline icon of its text, by path.
-#[derive(Clone, Debug, PartialEq)]
-struct Target {
-    path: String,
-    /// A link's index, or from [`ICON_HELP`] on an inline icon's (its pill's index).
-    link: Option<usize>,
-}
-
 /// A help hit's or target's `link` from here on names an inline icon of the text, by its
 /// pill's index, not one of its links.
 pub(in crate::runtime) const ICON_HELP: usize = 1 << 24;
 
-/// Where the tooltip is in its life. Times are clock seconds.
-#[derive(Clone, Debug, Default, PartialEq)]
-enum Tip {
-    /// No help element under the pointer, or a tooltip hid more than the skip delay ago.
-    #[default]
-    Idle,
-    /// A tooltip hid as the pointer left its element: until `until`, the next one opens at once.
-    Warm { until: f64 },
-    /// The pointer has rested on `target` since this clock time.
-    Waiting { target: Target, since: f64 },
-    /// `target`'s tooltip shows, fading in from `since`.
-    Open { target: Target, since: f64 },
-    /// A press, a scroll or key, or a popup over `target` hid its tooltip until the
-    /// pointer leaves it.
-    Suppressed { target: Target },
-}
-
-impl Tip {
-    fn target(&self) -> Option<&Target> {
-        match self {
-            Tip::Waiting { target, .. } | Tip::Open { target, .. } | Tip::Suppressed { target } => Some(target),
-            Tip::Idle | Tip::Warm { .. } => None,
-        }
-    }
-}
-
-/// What the pointer is over as a frame draws.
-#[derive(Debug, PartialEq)]
-enum Over {
-    /// No pointer in the window: it left, or a menu took it.
-    Away,
-    /// No help element.
-    Nothing,
-    Help(Target),
-    /// A help element, under a popup or modal that the pointer can't reach it through.
-    Covered(Target),
-    /// The help element the keyboard focused, with the pointer on no other (`HelpLook::on_focus`).
-    Focused(Target),
-    /// A help element held open (`El::help_open`), whatever the pointer does.
-    Forced(Target),
-}
-
-#[derive(Debug, PartialEq)]
-enum Event {
-    Frame { over: Over, now: f64 },
-    /// A press, a scroll or a key.
-    Dismiss,
-}
-
-#[derive(Debug, PartialEq)]
-enum Effect {
-    /// Wake at this clock time, when a wait ends.
-    WakeAt(f64),
-    /// The open tooltip closed: fade it out.
-    FadeOut,
-}
-
-/// The look's open and skip delays, in seconds.
-#[derive(Clone, Copy)]
-struct Delays {
-    open: f64,
-    skip: f64,
-}
-
-fn step(tip: &mut Tip, event: Event, delays: Delays) -> Effects<Effect> {
-    let (over, now) = match event {
-        Event::Dismiss => return suppress(tip),
-        Event::Frame { over, now } => (over, now),
-    };
-    let effects = match over {
-        // A menu the element opened took the pointer: the tooltip stays hidden over it after.
-        Over::Away if matches!(tip, Tip::Suppressed { .. }) => Effects::none(),
-        Over::Forced(at) if matches!(tip, Tip::Open { target, .. } if *target == at) => Effects::none(),
-        Over::Forced(at) => open_now(tip, at, now),
-        Over::Focused(at) if tip.target() == Some(&at) => Effects::none(),
-        Over::Focused(at) => open_now(tip, at, now),
-        Over::Covered(at) if tip.target() == Some(&at) => suppress(tip),
-        Over::Help(at) if tip.target() == Some(&at) => Effects::none(),
-        Over::Help(at) => leave(tip, Some(at), now, delays),
-        Over::Away | Over::Nothing | Over::Covered(_) => leave(tip, None, now, delays),
-    };
-    match std::mem::take(tip) {
-        Tip::Warm { until } if now > until => {}
-        // The wait is over (or there was none: a zero delay opens in the frame it starts).
-        Tip::Waiting { target, since } if now + 1e-6 >= since + delays.open => *tip = Tip::Open { target, since: now },
-        other => *tip = other,
-    }
-    effects
-}
-
-/// The pointer left the tooltip's element for `at` (or nothing): an open tooltip closes, and
-/// within the skip delay of one closing the next opens at once.
-fn leave(tip: &mut Tip, at: Option<Target>, now: f64, delays: Delays) -> Effects<Effect> {
-    let open = matches!(tip, Tip::Open { .. });
-    let warm = (open && delays.skip > 0.0) || matches!(tip, Tip::Warm { until } if now <= *until);
-    let mut effects = if open { Effects::one(Effect::FadeOut) } else { Effects::none() };
-    *tip = match at {
-        Some(target) if warm => Tip::Open { target, since: now },
-        Some(target) => {
-            let due = now + delays.open;
-            effects.push(Effect::WakeAt(due));
-            Tip::Waiting { target, since: now }
-        }
-        None if open && delays.skip > 0.0 => Tip::Warm { until: now + delays.skip },
-        None if warm => std::mem::take(tip),
-        None => Tip::Idle,
-    };
-    effects
-}
-
-/// `at`'s tooltip shows now, with no wait: the one open closes.
-fn open_now(tip: &mut Tip, at: Target, now: f64) -> Effects<Effect> {
-    let effects = if matches!(tip, Tip::Open { .. }) { Effects::one(Effect::FadeOut) } else { Effects::none() };
-    *tip = Tip::Open { target: at, since: now };
-    effects
-}
-
-/// Hide the tooltip until the pointer leaves its element.
-fn suppress(tip: &mut Tip) -> Effects<Effect> {
-    match std::mem::take(tip) {
-        Tip::Open { target, .. } => {
-            *tip = Tip::Suppressed { target };
-            Effects::one(Effect::FadeOut)
-        }
-        Tip::Waiting { target, .. } | Tip::Suppressed { target } => {
-            *tip = Tip::Suppressed { target };
-            Effects::none()
-        }
-        idle @ (Tip::Idle | Tip::Warm { .. }) => {
-            *tip = idle;
-            Effects::none()
-        }
-    }
-}
-
-/// A tooltip as drawn: its text, the box it hangs from (window points, x0 y0 x1 y1), the side
-/// of that box it asks for, and its opacity.
+/// A tooltip as drawn: its text, per-keycap icons, the box it hangs from (window points,
+/// x0 y0 x1 y1), the side of that box it asks for, and its opacity.
 #[derive(Clone, Debug)]
 struct Drawn {
     text: String,
+    icons: Vec<(u32, crate::el::HelpKeyIcon)>,
     anchor: [f32; 4],
     side: crate::Side,
     alpha: f32,
     scale: f32,
+}
+
+/// One laid-out keycap in a tooltip row: either shaped text or a vector icon.
+enum TipCap {
+    Text(std::rc::Rc<parley::Layout<crate::text::Ink>>, f32),
+    Icon { icon: &'static crate::Icon, size: f32, width: f32 },
+}
+
+impl TipCap {
+    #[inline]
+    fn width(&self) -> f32 { match *self { TipCap::Text(_, w) | TipCap::Icon { width: w, .. } => w } }
 }
 
 /// One row of a tooltip as laid out: its words (when it has any) `tw` by `th` points, its
@@ -200,7 +70,7 @@ struct TipRow {
     tw: f32,
     th: f32,
     ch: f32,
-    caps: Vec<(std::rc::Rc<parley::Layout<crate::text::Ink>>, f32)>,
+    caps: Vec<TipCap>,
     keys_w: f32,
 }
 
@@ -245,26 +115,37 @@ impl capture::PointerState {
         opening || self.help.leaving.as_ref().is_some_and(|(_, at)| clock < at + fade[1])
     }
 
+    /// Next wake deadline on the runtime clock for a waiting tooltip, or `None`.
+    #[inline]
+    pub(in crate::runtime) fn help_wake_deadline(&self, clock: f64) -> Option<f64> {
+        match self.help.state {
+            Tip::Waiting { since, open, .. } if self.pos.is_some() && clock + 1e-6 < since + open => Some(since + open),
+            _ => None,
+        }
+    }
+
+    /// Whether a waiting tooltip's delay has elapsed by `clock`.
+    #[inline]
+    pub(in crate::runtime) fn help_wait_due(&self, clock: f64) -> bool {
+        matches!(self.help.state, Tip::Waiting { since, open, .. } if clock + 1e-6 >= since + open)
+    }
+
     /// A tooltip waits for a frame at or after its delay to draw, or fades in or out.
     #[inline]
-    pub(super) fn tooltip_waiting(&self, clock: f64, open_delay: f64, fade: [f64; 2]) -> bool {
-        matches!(self.help.state, Tip::Waiting { since, .. } if clock + 1e-6 < since + open_delay)
+    pub(super) fn tooltip_waiting(&self, clock: f64, fade: [f64; 2]) -> bool {
+        matches!(self.help.state, Tip::Waiting { since, open, .. } if clock + 1e-6 < since + open)
             || self.tooltip_fading(clock, fade)
     }
 
-    /// Steps the tooltip's state; returns a wake delay when a wait starts.
-    fn step_help(&mut self, event: Event, delays: Delays, clock: f64, fade_out: bool) -> Option<std::time::Duration> {
-        let mut wake = None;
+    /// Steps the tooltip's state. `help_wake_deadline` exposes `Tip::Waiting` directly to
+    /// `wake_deadline`, so resetting, leaving or dismissing leaves no stale wake behind.
+    fn step_help(&mut self, event: Event, delays: Delays, clock: f64, fade_out: bool) {
         for effect in step(&mut self.help.state, event, delays) {
-            match effect {
-                Effect::WakeAt(due) => wake = Some(std::time::Duration::from_secs_f64((due - clock).max(0.0))),
-                Effect::FadeOut => {
-                    self.help.tip = None;
-                    self.help.leaving = self.help.drawn.take().filter(|_| fade_out).map(|d| (d, clock));
-                }
+            if matches!(effect, Effect::FadeOut) {
+                self.help.tip = None;
+                self.help.leaving = self.help.drawn.take().filter(|_| fade_out).map(|d| (d, clock));
             }
         }
-        wake
     }
 }
 
@@ -290,14 +171,40 @@ impl RuntimeCore {
 
     /// A tooltip waits for a frame at or after its delay to draw, or fades in or out.
     pub(in crate::runtime) fn tooltip_waiting(&self) -> bool {
-        let look = self.help_look();
-        self.pointer.tooltip_waiting(self.clock, look.delay.unwrap_or(self.help_delay), look.fade)
+        self.pointer.tooltip_waiting(self.clock, self.help_look().fade)
     }
 
-    /// The look's delays, the runtime's `help_delay` where it sets none.
-    fn help_delays(&self) -> Delays {
-        let look = self.help_look();
-        Delays { open: look.delay.unwrap_or(self.help_delay), skip: look.skip }
+    /// The open and skip delays for `node` (and `link`), honouring `El::help_delay` when set.
+    fn help_delays(&self, node: Option<usize>, link: Option<usize>, look: &super::HelpLook) -> Delays {
+        let open = link.is_none().then(|| node.and_then(|i| self.tree.nodes.get(i)?.cold.get()?.help_delay)).flatten();
+        Delays { open: open.unwrap_or_else(|| look.delay.unwrap_or(self.help_delay)), skip: look.skip }
+    }
+
+    /// Resolves an `El::help_anchor` key for help node `i`, preferring a live (non-exiting,
+    /// mounted) match inside `i`'s own subtree so repeated controls can use a local key (such as
+    /// `"face"`), then falling back to window-wide [`Self::live_named`] (plain key, full path,
+    /// or key path such as `"row-3/face"`, matching [`PopupAnchor::Key`](crate::PopupAnchor::Key)).
+    fn help_anchor_node(&self, i: usize, key: &str) -> Option<usize> {
+        if key.is_empty() { return None; }
+        let has_slash = key.contains('/');
+        let matches = |j: usize| self.live_node_matches(j, key, has_slash);
+        let in_subtree = |j: &usize| {
+            std::iter::successors(self.tree.nodes[*j].parent, |&p| self.tree.nodes[p].parent)
+                .any(|p| p == i)
+        };
+        (i + 1..self.tree.nodes.len())
+            .take_while(in_subtree)
+            .find(|&j| matches(j))
+            .or_else(|| self.live_named(None, key))
+    }
+
+    /// Drawn border box `[x0, y0, x1, y1]` (window points) of node `i`'s `El::help_anchor`
+    /// target, or `None` when unset, missing, exiting, unmounted, or not drawn (empty rect).
+    fn help_anchor_box(&self, i: usize) -> Option<[f32; 4]> {
+        let key = self.tree.nodes[i].cold.get()?.help_anchor.as_deref()?;
+        let j = self.help_anchor_node(i, key)?;
+        let d = self.paint.drawn.get(j).copied().filter(|r| r[2] > 0.0 || r[3] > 0.0)?;
+        Some([d[0], d[1], d[0] + d[2], d[1] + d[3]])
     }
 
     /// During `build`: the line boxes of node `i`'s links that have help, for border box
@@ -339,9 +246,7 @@ impl RuntimeCore {
             let look = self.help_look();
             let delays = Delays { open: look.delay.unwrap_or(self.help_delay), skip: look.skip };
             let fade_out = look.fade[1] > 0.0 && !self.reduced_motion;
-            if let Some(delay) = self.pointer.step_help(Event::Dismiss, delays, self.clock, fade_out) {
-                self.schedule_wakes([delay]);
-            }
+            self.pointer.step_help(Event::Dismiss, delays, self.clock, fade_out);
         }
     }
 
@@ -369,7 +274,11 @@ impl RuntimeCore {
         }
         match self.help_over().0 {
             Over::Forced(at) => !matches!(tip, Tip::Open { target, .. } if *target == at),
-            Over::Focused(at) | Over::Help(at) => tip.target() != Some(&at),
+            Over::Focused(at) => tip.target() != Some(&at),
+            Over::Help(at, pos) => match tip {
+                Tip::Waiting { target, at: wait_at, .. } if *target == at => moved_past_rest(*wait_at, pos),
+                _ => tip.target() != Some(&at),
+            },
             Over::Covered(at) if tip.target() == Some(&at) => !matches!(tip, Tip::Suppressed { .. }),
             Over::Away if matches!(tip, Tip::Suppressed { .. }) => false,
             Over::Away | Over::Nothing | Over::Covered(_) => tip.target().is_some(),
@@ -408,7 +317,7 @@ impl RuntimeCore {
         // under the pointer starts a wait.
         if self.held_hover().is_some() {
             let kept = self.pointer.help.state.target().and_then(|t| Some((self.hover_live(&t.path)?, t.link)));
-            return kept.map_or((Over::Nothing, None), |(i, k)| (Over::Help(target(i, k)), Some(i)));
+            return kept.map_or((Over::Nothing, None), |(i, k)| (Over::Help(target(i, k), (x, y)), Some(i)));
         }
         let Some((i, link, reaches)) = self.help_under(x, y) else { return (Over::Nothing, None) };
         let at = target(i, link);
@@ -416,7 +325,7 @@ impl RuntimeCore {
         if self.pointer.captured() && self.pointer.help.state.target() != Some(&at) {
             return (Over::Nothing, None);
         }
-        if reaches { (Over::Help(at), Some(i)) } else { (Over::Covered(at), None) }
+        if reaches { (Over::Help(at, (x, y)), Some(i)) } else { (Over::Covered(at), None) }
     }
 
     /// The parts of help element `h`'s rect `r` that nothing interactive drawn over it (not
@@ -455,11 +364,13 @@ impl RuntimeCore {
         }
         let (over, under) = self.help_over();
         let look = self.help_look();
-        let delays = self.help_delays();
+        let over_link = match &over {
+            Over::Help(t, _) | Over::Covered(t) | Over::Focused(t) | Over::Forced(t) => t.link,
+            Over::Away | Over::Nothing => None,
+        };
+        let delays = self.help_delays(under, over_link, &look);
         let fade_out = look.fade[1] > 0.0 && !self.reduced_motion;
-        if let Some(delay) = self.pointer.step_help(Event::Frame { over, now: self.clock }, delays, self.clock, fade_out) {
-            self.schedule_wakes([delay]);
-        }
+        self.pointer.step_help(Event::Frame { over, now: self.clock }, delays, self.clock, fade_out);
         self.pointer.help.tip = None;
         let motion = !self.reduced_motion;
         // The closed tooltip fades out first, under the next one.
@@ -478,14 +389,17 @@ impl RuntimeCore {
             let node = under.or_else(|| self.hover_live(&target.path));
             if let Some(i) = node && let Some(text) = self.help_text(i, link).cloned() {
                 let e = self.drawn_box(i);
-                let anchor = link.and_then(|k| {
-                    let boxes = if k >= ICON_HELP {
-                        self.inline_icon_boxes(i, e).into_iter().filter(|(j, _)| *j == k - ICON_HELP).collect()
-                    } else {
-                        self.link_boxes_for(i, k, e)
-                    };
-                    boxes.into_iter().map(|(_, r)| r).reduce(|u, r| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])])
-                });
+                let anchor = match link {
+                    Some(k) => {
+                        let boxes = if k >= ICON_HELP {
+                            self.inline_icon_boxes(i, e).into_iter().filter(|(j, _)| *j == k - ICON_HELP).collect()
+                        } else {
+                            self.link_boxes_for(i, k, e)
+                        };
+                        boxes.into_iter().map(|(_, r)| r).reduce(|u, r| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])])
+                    }
+                    None => self.help_anchor_box(i),
+                };
                 let box_rect = anchor.unwrap_or(e);
                 if box_rect[2] <= box_rect[0] && box_rect[3] <= box_rect[1] {
                     let path = self.tree.nodes[i].path.clone();
@@ -499,7 +413,12 @@ impl RuntimeCore {
                         .unwrap_or_else(|| if self.tree.nodes[i].flow == crate::el::Flow::Rtl { crate::el::mirror_side(look.side) } else { look.side });
                     let t = if motion && look.fade[0] > 0.0 { ((self.clock - since) / look.fade[0]) as f32 } else { 1.0 };
                     let e_in = rune_motion::Easing::EASE_OUT.eval(t.clamp(0.0, 1.0));
-                    let d = Drawn { text, anchor: box_rect, side, alpha: e_in, scale: look.fade_scale + (1.0 - look.fade_scale) * e_in };
+                    let icons = if link.is_none() {
+                        self.tree.nodes[i].cold.get().map(|c| c.help_icons.clone()).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let d = Drawn { text, icons, anchor: box_rect, side, alpha: e_in, scale: look.fade_scale + (1.0 - look.fade_scale) * e_in };
                     let [x, y, w, h] = self.draw_tooltip(&d);
                     self.pointer.help.tip = Some((crate::el::help_words(&d.text).into_owned(), [x, y, w, h]));
                     self.pointer.help.drawn = Some(d);
@@ -526,17 +445,27 @@ impl RuntimeCore {
         let wrap = look.max_w.unwrap_or(vw - 2.0 * margin - 2.0 * pad_x).max(1.0);
         // Each row (`El::help_row`) is its words, then its keycaps.
         let mut rows = Vec::new();
+        let mut key_idx: u32 = 0;
         for row in d.text.split(crate::el::HELP_ROW) {
             let mut parts = row.split(crate::el::HELP_KEY);
             let words = parts.next().unwrap_or_default();
             let caps: Vec<_> = parts.map(|k| {
-                let k = if key.upper { k.to_uppercase() } else { k.to_owned() };
-                let l = self.text.layout_rich(&k, &[], key.font, s, None);
-                let w = ((l.full_width() / s).ceil() + 2.0 * key.pad_x).max(key.height);
-                (l, w)
+                let explicit = d.icons.iter().find(|&&(idx, _)| idx == key_idx).map(|&(_, ic)| ic);
+                key_idx += 1;
+                let resolved = explicit.or_else(|| key.icon.and_then(|f| f.call(k)).map(|icon| crate::el::HelpKeyIcon { icon, size: None }));
+                if let Some(ic) = resolved {
+                    let size = ic.size.or(key.icon_size).unwrap_or_else(|| key.font.size.min(key.height));
+                    let width = size.ceil().max(key.height);
+                    TipCap::Icon { icon: ic.icon, size, width }
+                } else {
+                    let label = if key.upper { k.to_uppercase() } else { k.to_owned() };
+                    let l = self.text.layout_rich(&label, &[], key.font, s, None);
+                    let w = ((l.full_width() / s).ceil() + 2.0 * key.pad_x).max(key.height);
+                    TipCap::Text(l, w)
+                }
             }).collect();
             let keys_w = if caps.is_empty() { 0.0 } else {
-                caps.iter().map(|(_, w)| w).sum::<f32>() + key.gap * (caps.len() - 1) as f32 + if words.is_empty() { 0.0 } else { key.lead }
+                caps.iter().map(TipCap::width).sum::<f32>() + key.gap * (caps.len() - 1) as f32 + if words.is_empty() { 0.0 } else { key.lead }
             };
             let layout = self.text.layout_rich(words, &[], look.font, s, Some((wrap - keys_w).max(1.0) * s));
             let (tw, th) = if words.is_empty() { (0.0, 0.0) } else { ((layout.full_width() / s).ceil(), (layout.height() / s).ceil()) };
@@ -684,7 +613,8 @@ impl RuntimeCore {
             }
             // Right to left, the keycaps end the lead short of the words (`keys_w` holds it).
             if rtl { at = words_at - row.keys_w * s; }
-            for (l, cw) in &row.caps {
+            for cap_item in &row.caps {
+                let cw = cap_item.width();
                 let cap = [at, top + ((row.ch - key.height) * 0.5 * s).round(), cw * s, key.height * s].map(|v| v.round());
                 self.instances.push(Instance {
                     rect: rect_k(cap),
@@ -696,9 +626,20 @@ impl RuntimeCore {
                     clip: NO_CLIP,
                     fade: crate::render::pack_fade([0.0; 4], NO_CLIP, NO_CLIP),
                 });
-                let lw = l.full_width();
-                let origin = [cap[0] + ((cap[2] - lw) * 0.5).round(), cap[1] + ((cap[3] - l.height()) * 0.5).round()];
-                self.draw_tip_text(l, at_k(origin), k, key.ink, alpha);
+                match cap_item {
+                    TipCap::Text(l, _) => {
+                        let lw = l.full_width();
+                        let origin = [cap[0] + ((cap[2] - lw) * 0.5).round(), cap[1] + ((cap[3] - l.height()) * 0.5).round()];
+                        self.draw_tip_text(l, at_k(origin), k, key.ink, alpha);
+                    }
+                    TipCap::Icon { icon, size, .. } => {
+                        let exact = *size * s;
+                        if exact > 1e-4 {
+                            let origin = [cap[0] + ((cap[2] - exact) * 0.5).round(), cap[1] + ((cap[3] - exact) * 0.5).round()];
+                            self.draw_tip_icon(icon, exact, at_k(origin), k, key.ink, alpha);
+                        }
+                    }
+                }
                 at += (cw + key.gap) * s;
             }
             top += (row.ch + look.row_gap) * s;
@@ -717,8 +658,49 @@ impl RuntimeCore {
             self.instances.extend(glyph_or_image(q, &self.text, &mut self.images, premul(ink, alpha, srgb), NO_CLIP, [0.0; 4]));
         }
     }
+
+    /// Draws an icon keycap's vector icon `exact` device pixels across with its top left at
+    /// `pos`, scaled by `k` and at `alpha`.
+    fn draw_tip_icon(&mut self, icon: &'static crate::Icon, exact: f32, pos: [f32; 2], k: f32, ink: Color, alpha: f32) {
+        let srgb = self.paint.srgb_blend;
+        if self.text.icon_kind(icon) == crate::text::IconKind::Color {
+            let px = exact.round().max(1.0) as u32;
+            let drawn = exact * k;
+            if let Some(pixels) = self.text.color_icon(icon, px, ink, false)
+                && let Some(image) = self.images.place(pixels, [drawn, drawn])
+            {
+                self.instances.push(Instance {
+                    rect: [pos[0], pos[1], drawn, drawn],
+                    radii: [0.0; 4],
+                    fill: [0.0, 0.0, 0.0, premul(ink, alpha, srgb)[3]],
+                    border: [0.0; 4],
+                    params: [image.page as f32, KIND_IMAGE, image.premultiplied as u8 as f32, 1.0],
+                    uv: image.rect.map(|v| v as f32),
+                    clip: NO_CLIP,
+                    fade: crate::render::pack_fade([0.0; 4], NO_CLIP, NO_CLIP),
+                });
+            }
+            return;
+        }
+        let canvas = (exact - 1.0 / 64.0).ceil().max(1.0) as u32;
+        if let Some(q) = self.text.icon_quad_sized(icon, (canvas, exact), pos, crate::text::Facing::Upright) {
+            self.instances.push(icon_inst(&q, pos, canvas as f32 * k, 0.0, premul(ink, alpha, srgb), NO_CLIP, [0.0; 4]));
+        }
+    }
 }
 
 #[cfg(test)]
 #[path = "help_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "help_keys_tests.rs"]
+mod key_tests;
+
+#[cfg(test)]
+#[path = "help_wait_tests.rs"]
+mod wait_tests;
+
+#[cfg(test)]
+#[path = "help_anchor_tests.rs"]
+mod anchor_tests;

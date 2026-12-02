@@ -8,6 +8,10 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
+#[cfg(test)]
+#[path = "pool_tests.rs"]
+mod tests;
+
 /// A job: run by every thread of the pool and by the caller.
 type Job = dyn Fn() + Sync;
 
@@ -40,14 +44,34 @@ pub struct Pool {
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
+struct Worker {
+    shared: Arc<Shared>,
+    k: usize,
+}
+
+impl Worker {
+    fn run(self) { work(&self.shared, self.k); }
+}
+
 impl Pool {
     /// A pool that runs jobs on `threads` threads in all: the caller and `threads - 1` workers.
     pub fn new(threads: usize) -> Pool {
+        Self::new_with(threads, |name, worker| {
+            std::thread::Builder::new().name(name).spawn(move || worker.run())
+        })
+    }
+
+    fn new_with(
+        threads: usize,
+        mut spawn: impl FnMut(String, Worker) -> std::io::Result<std::thread::JoinHandle<()>>,
+    ) -> Pool {
         let shared = Arc::new(Shared { state: Mutex::new(State::Idle { round: 0 }), wake: Condvar::new(), done: Condvar::new(), running: AtomicUsize::new(0) });
-        let workers = (1..threads.max(1)).map(|k| {
-            let shared = shared.clone();
-            std::thread::Builder::new().name(format!("rune-cpu-paint-{k}")).spawn(move || work(&shared, k)).expect("a painting thread")
-        }).collect();
+        let mut workers = Vec::with_capacity(threads.saturating_sub(1));
+        for k in 1..threads.max(1) {
+            let worker = Worker { shared: shared.clone(), k };
+            let Ok(handle) = spawn(format!("rune-cpu-paint-{k}"), worker) else { break };
+            workers.push(handle);
+        }
         Pool { shared, workers }
     }
 
@@ -59,20 +83,37 @@ impl Pool {
     pub fn run(&self, extra: usize, job: &(dyn Fn() + Sync + '_)) {
         let extra = extra.min(self.workers.len());
         if extra == 0 { return job(); }
-        // SAFETY: only the lifetime is erased; `run` doesn't return before `running` is back to
-        // zero, so no worker holds the pointer past this call.
+        // SAFETY: only the lifetime is erased; `run` doesn't return or unwind before `running` is
+        // back to zero (`Join`), so no worker holds the pointer past this call.
         let erased: *const Job = unsafe { std::mem::transmute::<&(dyn Fn() + Sync + '_), &'static Job>(job) };
         {
             let mut s = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            let round = match *s { State::Idle { round } => round + 1, _ => return job() };
+            let State::Idle { round } = *s else {
+                // A job already in flight (this call is inside it): run this one in place, without
+                // the lock, which it may need to run the pool again.
+                drop(s);
+                return job();
+            };
             self.shared.running.store(extra, Ordering::Release);
-            *s = State::Working { round, job: JobRef(erased), wanted: extra };
+            *s = State::Working { round: round + 1, job: JobRef(erased), wanted: extra };
         }
+        // From here the workers may hold the pointer: however `run` leaves, panicking included,
+        // `Join` waits for them first.
+        let _join = Join(&self.shared);
         self.shared.wake.notify_all();
         job();
-        let mut s = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        while self.shared.running.load(Ordering::Acquire) > 0 {
-            s = self.shared.done.wait(s).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Waits, when dropped, until every worker has finished the round in flight, then parks the pool.
+struct Join<'a>(&'a Shared);
+
+impl Drop for Join<'_> {
+    fn drop(&mut self) {
+        let shared = self.0;
+        let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        while shared.running.load(Ordering::Acquire) > 0 {
+            s = shared.done.wait(s).unwrap_or_else(|e| e.into_inner());
         }
         if let State::Working { round, .. } = *s { *s = State::Idle { round }; }
     }

@@ -21,12 +21,12 @@ fn periodic_phase(t: &Track, n: usize) -> bool {
     let ph: Vec<(usize, f32)> = t.frames.iter().filter(|f| !f.1.phase.is_nan()).map(|f| (f.0, f.1.phase)).collect();
     let steps = || ph.windows(2).filter(|w| w[1].0 == w[0].0 + 1);
     let wraps = steps().any(|w| w[1].1 < w[0].1 - 0.5);
-    let to_end = ph.last().is_some_and(|l| l.0 + 1 == n) && steps().last().is_some_and(|w| w[1].1 != w[0].1);
+    let to_end = ph.last().is_some_and(|l| l.0 + 1 == n) && steps().next_back().is_some_and(|w| w[1].1 != w[0].1);
     wraps || (to_end && !plays_out(t))
 }
 
 /// Every track that loops, with everything inside one.
-pub(super) fn loops(rec: &Recording) -> HashSet<usize> {
+pub(crate) fn loops(rec: &Recording) -> HashSet<usize> {
     let tr = &rec.tracks;
     // How long an input's answer may take: its spring, the scroll that follows it.
     let answer = (0.5 * rec.hz) as usize;

@@ -67,7 +67,16 @@ impl RuntimeCore {
             let mut dirty = false;
             for f in to_fire {
                 let mut one = self.transaction(app);
-                f(app.states(), &mut one);
+                if self.panic_recovery_enabled() {
+                    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app.states(), &mut one))) {
+                        drop(one);
+                        self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
+                        dirty = true;
+                        break;
+                    }
+                } else {
+                    f(app.states(), &mut one);
+                }
                 if std::mem::take(&mut one.live_only) {
                     one.commit = Commit::Animate;
                     one.motion = None;
@@ -94,11 +103,7 @@ impl RuntimeCore {
             let motion = round_tx.motion.take();
             let color_motion = round_tx.color_motion.take();
             let follow_edge = std::mem::take(&mut round_tx.follow_edge);
-            let unclipped_flights = std::mem::take(&mut round_tx.unclipped_flights);
-            let live_growth = std::mem::take(&mut round_tx.live_growth);
-            let tail_rooms = std::mem::take(&mut round_tx.tail_rooms);
-            let text_flights = std::mem::take(&mut round_tx.text_flights);
-            let launches = std::mem::take(&mut round_tx.launches);
+            let follow_cold = round_tx.cold.as_deref_mut().and_then(|cold| cold.take_follow());
             merge(tx, round_tx);
 
             if !needs_commit {
@@ -107,7 +112,7 @@ impl RuntimeCore {
             }
 
             let commit = if self.settled {
-                Commit::Settle
+                Commit::SettleKeepScroll.merge(commit_mode)
             } else if commits0 == 0 || tx.commit.snaps() || tx.unprompted || !asked_motion {
                 Commit::Instant.merge(commit_mode)
             } else {
@@ -121,14 +126,10 @@ impl RuntimeCore {
                 motion,
                 color_motion,
                 follow_edge,
-                unclipped_flights,
-                live_growth,
-                tail_rooms,
-                text_flights,
-                launches,
+                cold: follow_cold,
                 ..Tx::default()
             };
-            if self.tree.built && (!follow_tx.text_flights.is_empty() || !follow_tx.launches.is_empty()) {
+            if self.tree.built && follow_tx.cold().is_some_and(|cold| !cold.text_flights.is_empty() || !cold.launches.is_empty()) {
                 self.motion.capture_flights(
                     &self.tree.nodes,
                     &mut self.paint,

@@ -89,11 +89,21 @@ pub(in crate::window) fn sync_chrome_core(rt: &mut RuntimeCore, w: &Win, chrome:
     // buttons' is on the left on Windows.
     let (left, right) = if lights_right(w) { (0.0, leading) } else { (leading, 0.0) };
     let (left, right) = if caption.is_some_and(|c| c.mirrored) { (left + buttons, right) } else { (left, right + buttons) };
-    rt.set_chrome_insets(crate::ChromeInsets::new(left, right, height));
+    #[cfg(target_os = "macos")]
+    let top = mac::full_screen_top_inset(&w.window, w.full_screen_state());
+    #[cfg(not(target_os = "macos"))]
+    let top = 0.0;
+    rt.set_chrome_insets(crate::ChromeInsets::new(left, right, height).with_top(top));
     rt.set_caption(caption);
     rt.set_maximized(w.is_maximized());
     rt.set_full_screen(full_screen);
     let _ = sync_wm_state_core(rt, w);
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    {
+        let (policy, borderless) = rt.resize_edges_config();
+        let edges = server_resize_edges(w, rt.window_manager_state().decoration_mode, policy, borderless, caption.is_some());
+        rt.set_server_resize_edges(edges);
+    }
     #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     rt.set_window_menu_trigger(resolve_window_menu_trigger(false, None, cfg!(target_os = "windows") && caption.is_some()));
 }
@@ -110,7 +120,7 @@ pub(in crate::window) fn sync_wm_state_core(rt: &mut RuntimeCore, w: &Win) -> bo
         let state = if wayland {
             linux_wm_state::read_wayland(&w.window)
         } else {
-            crate::platform::x11::wm_state::read(&w.window, rt.window_manager_state().decoration_mode)
+            x11_wm_state(&w.window, rt.window_manager_state().decoration_mode)
         };
         rt.set_window_menu_trigger(resolve_window_menu_trigger(wayland, state.actions.window_menu, false));
         rt.sync_window_manager_state(state)
@@ -175,6 +185,35 @@ fn caption(w: &Win, titlebar: Option<crate::Titlebar>) -> Option<crate::titlebar
     });
     #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
     { let _ = (w, titlebar); None }
+}
+
+/// Interior resize bands for a Wayland `DecorationMode::Server` window.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+fn server_resize_edges(
+    w: &Win,
+    decoration_mode: crate::DecorationMode,
+    policy: crate::ResizeEdges,
+    borderless: bool,
+    own_frame: bool,
+) -> Option<crate::titlebar::linux::Sides> {
+    let wayland = is_wayland_window(&w.window);
+    let window = crate::titlebar::linux::WindowState {
+        maximized: w.is_maximized(),
+        full_screen: w.is_full_screen(),
+        resizable: w.window.is_resizable(),
+        minimizable: true,
+        maximizable: true,
+        tiled: crate::titlebar::linux::Sides::NONE,
+    };
+    crate::titlebar::linux::server_resize_edges(
+        policy,
+        wayland,
+        decoration_mode,
+        crate::titlebar::linux::no_grab_compositor(),
+        borderless,
+        own_frame,
+        window,
+    )
 }
 
 /// Which native target carries out a titlebar action. Adopted macOS panels drag the `NSPanel`
@@ -249,20 +288,23 @@ pub(in crate::window) fn window_menu(window: &Window, menu: crate::runtime::Wind
     // pointer, or the window's top-left corner.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     {
-        use crate::platform::x11::window_menu::{At, show_window_menu};
         use crate::runtime::WindowMenu;
         if is_wayland_window(window) {
             let (x, y) = match menu { WindowMenu::Keyboard => (0.0, 0.0), WindowMenu::Pointer => at.unwrap_or((0.0, 0.0)) };
             window.show_window_menu(winit::dpi::LogicalPosition::new(f64::from(x.max(0.0)), f64::from(y.max(0.0))));
             return;
         }
-        let scale = window.scale_factor();
-        let at = match (menu, at) {
-            (WindowMenu::Keyboard, _) => At::Window(0, 0),
-            (WindowMenu::Pointer, Some((x, y))) => At::Window((f64::from(x) * scale).round() as i32, (f64::from(y) * scale).round() as i32),
-            (WindowMenu::Pointer, None) => At::Pointer,
-        };
-        show_window_menu(window, at);
+        #[cfg(x11)]
+        {
+            use crate::platform::x11::window_menu::{At, show_window_menu};
+            let scale = window.scale_factor();
+            let at = match (menu, at) {
+                (WindowMenu::Keyboard, _) => At::Window(0, 0),
+                (WindowMenu::Pointer, Some((x, y))) => At::Window((f64::from(x) * scale).round() as i32, (f64::from(y) * scale).round() as i32),
+                (WindowMenu::Pointer, None) => At::Pointer,
+            };
+            show_window_menu(window, at);
+        }
     }
     #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
     let _ = (window, menu, at);
@@ -291,13 +333,29 @@ pub(in crate::window) const fn resolve_window_menu_trigger(
     }
 }
 
+/// X11 EWMH/GTK window-manager state, or default unknown state when built without `x11`.
+#[cfg(x11)]
+fn x11_wm_state(window: &Window, previous: crate::DecorationMode) -> crate::WindowManagerState {
+    crate::platform::x11::wm_state::read(window, previous)
+}
+#[cfg(wayland_only)]
+fn x11_wm_state(_: &Window, _: crate::DecorationMode) -> crate::WindowManagerState {
+    crate::WindowManagerState::default()
+}
+
+/// Whether the X11 window manager advertises `_GTK_SHOW_WINDOW_MENU` for `window`.
+#[cfg(x11)]
+fn x11_window_menu(window: &Window) -> bool { crate::platform::x11::window_menu::has_window_menu(window) }
+#[cfg(wayland_only)]
+fn x11_window_menu(_: &Window) -> bool { false }
+
 /// Whether Alt+Space opens this window's window menu when no handler takes it: on Wayland every
 /// toplevel can ask; on X11, when the window manager advertises `_GTK_SHOW_WINDOW_MENU`.
 pub(in crate::window) fn has_window_menu(window: &Window) -> bool {
     #[cfg(target_os = "windows")]
     return crate::platform::win32::has_window_menu(window);
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    return is_wayland_window(window) || crate::platform::x11::window_menu::has_window_menu(window);
+    return is_wayland_window(window) || x11_window_menu(window);
     #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
     { let _ = window; false }
 }

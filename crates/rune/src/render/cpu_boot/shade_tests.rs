@@ -1,4 +1,4 @@
-use super::super::{HalfRounding, Pixels, Scene, Target, drift, paint};
+use super::super::{Pixels, Scene, Target, drift, paint};
 use super::*;
 use crate::color::Color;
 use crate::el::{Direction, El, Shadow, el};
@@ -191,7 +191,6 @@ fn mixed_and_rtl_mirrored_shadows_match_gpu_and_mirror_pixels() {
     let (w, h) = (180u32, 96u32);
     let clear = Color::WHITE.premul_srgb(1.0);
     let Some(gpu) = Gpu::test_headless() else { return };
-    let half = HalfRounding::of_vendor(gpu.adapter.get_info().vendor);
 
     fn view(dir: &Direction, _: &mut Cx<Direction>) -> El {
         let outer = Shadow { x: 0.0, y: 3.0, blur: 10.0, spread: 0.0, color: Color { r: 0.06, g: 0.09, b: 0.16, a: 0.55 }, inset: false };
@@ -212,7 +211,7 @@ fn mixed_and_rtl_mirrored_shadows_match_gpu_and_mirror_pixels() {
         rt.frame(0.0);
         let atlas = Atlas::new();
         let images = ImageAtlas::default();
-        let scene = Scene::new(&rt.instances, &atlas, &images, (w, h), clear).srgb_blend(true).half_rounding(half);
+        let scene = Scene::new(&rt.instances, &atlas, &images, (w, h), clear).srgb_blend(true);
         let mut cpu_px = vec![0u8; (w * h * 4) as usize];
         paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints mixed-corner shadows");
         let gpu_px = render_gpu_bgra(&gpu, &rt.instances, (w, h), clear);
@@ -260,7 +259,7 @@ fn sub_texel_and_degenerate_image_never_panics() {
     // (4, 4) so any sub-texel clamp that reads `lo - 1` would visibly bleed red instead of blue.
     let mut images = ImageAtlas::default();
     let probe = crate::pixels::Pixels::new();
-    probe.set(16, 16, vec![255, 0, 0, 255].repeat(16 * 16));
+    probe.set(16, 16, [255, 0, 0, 255].repeat(16 * 16));
     let placed = images.place(&probe, [16.0, 16.0]).expect("places image");
     let page = &mut images.pages[placed.page];
     for y in 4..8 {
@@ -305,7 +304,7 @@ fn sub_texel_and_degenerate_image_never_panics() {
     // Zero, negative, NaN and infinite UV spans, origins, or box sizes must not panic and must
     // draw nothing (leaving every pixel at the clear colour [0, 0, 0, 255]).
     let mut clear_buf = vec![0u8; (w * h * 4) as usize];
-    for px in clear_buf.chunks_exact_mut(4) { px.copy_from_slice(&[0, 0, 0, 255]); }
+    for px in clear_buf.as_chunks_mut::<4>().0 { px.copy_from_slice(&[0, 0, 0, 255]); }
 
     for (rect, uv) in [
         ([4.0, 4.0, 8.0, 8.0], [ox, oy, 0.0, 4.0]),
@@ -341,7 +340,7 @@ fn sub_texel_and_degenerate_image_never_panics() {
     // crop and paints through cpu_boot without panicking.
     for (bw, bh, unscaled) in [(0.4f32, 24.0f32, false), (24.0, 0.4, false), (0.4, 0.4, true)] {
         let img = crate::pixels::Pixels::new();
-        img.set(8, 8, vec![20, 120, 220, 255].repeat(8 * 8));
+        img.set(8, 8, [20, 120, 220, 255].repeat(8 * 8));
         let mut rt = Runtime::new(
             (img, bw, bh, unscaled),
             |(img, bw, bh, unscaled), _| {
@@ -399,7 +398,6 @@ fn valid_image_matches_gpu_byte_for_byte() {
     let (w, h) = (96u32, 64u32);
     let clear = [0.06, 0.08, 0.12, 1.0];
     let Some(gpu) = Gpu::test_headless() else { return };
-    let half = HalfRounding::of_vendor(gpu.adapter.get_info().vendor);
 
     let mut images = ImageAtlas::default();
     let px = crate::pixels::Pixels::new();
@@ -439,7 +437,7 @@ fn valid_image_matches_gpu_byte_for_byte() {
     ];
 
     let mut atlas = Atlas::new();
-    let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true).half_rounding(half);
+    let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true);
     let mut cpu_px = vec![0u8; (w * h * 4) as usize];
     paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints valid images");
 
@@ -469,7 +467,6 @@ fn pixels_tint_and_nearest_filter_match_gpu_byte_for_byte() {
     let (w, h) = (160u32, 80u32);
     let clear = [0.06, 0.08, 0.12, 1.0];
     let Some(gpu) = Gpu::test_headless() else { return };
-    let half = HalfRounding::of_vendor(gpu.adapter.get_info().vendor);
 
     let mut images = ImageAtlas::default();
     // 4x4 black/white checkerboard (straight alpha).
@@ -576,7 +573,7 @@ fn pixels_tint_and_nearest_filter_match_gpu_byte_for_byte() {
     ];
 
     let mut atlas = Atlas::new();
-    let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true).half_rounding(half);
+    let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true);
     let mut cpu_px = vec![0u8; (w * h * 4) as usize];
     paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints tinted and nearest images");
 
@@ -618,7 +615,6 @@ fn pixels_wrap_extend_repeat_mirror_match_gpu_byte_for_byte() {
     let (w, h) = (176u32, 112u32);
     let clear = [0.05, 0.07, 0.11, 1.0];
     let Some(gpu) = Gpu::test_headless() else { return };
-    let half = HalfRounding::of_vendor(gpu.adapter.get_info().vendor);
 
     let mut images = ImageAtlas::default();
     // 4x4 asymmetric tile: every (x, y) has a unique (R, G) signature so any wrong wrap,
@@ -752,7 +748,7 @@ fn pixels_wrap_extend_repeat_mirror_match_gpu_byte_for_byte() {
     ];
 
     let mut atlas = Atlas::new();
-    let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true).half_rounding(half);
+    let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true);
     let mut cpu_px = vec![0u8; (w * h * 4) as usize];
     paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints wrapped images");
 

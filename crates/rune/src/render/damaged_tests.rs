@@ -42,6 +42,7 @@ fn render_with_damage(
 fn transparent_window_with_active_backdrop_does_not_ghost_previous_text_under_damage() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let size = (240u32, 80u32);
+    #[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
     fn view(label: &String, cx: &mut Cx<String>) -> El {
         let bg = if cx.window_backdrop().is_active() {
             Color::TRANSPARENT
@@ -61,19 +62,24 @@ fn transparent_window_with_active_backdrop_does_not_ghost_previous_text_under_da
     assert_eq!(rt.clear_color(), [0.0; 4]);
 
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    // Frame 1 draws "MicaAlt" over the transparent root.
+    // Frame 1 draws "MicaAlt" over the transparent root, catching up the retained texture whole.
     let (frame1, drawn1) = render_with_damage(&gpu, &mut renderer, &mut rt, size, true);
-    assert!(drawn1.is_err(), "translucent clear must decline partial damage");
-    assert!(frame1.chunks_exact(4).any(|px| px[3] > 0), "frame 1 must draw visible glyphs");
+    assert_eq!(drawn1, Ok(KeptDraw::Whole), "first transparent damage frame catches up whole");
+    assert!(frame1.as_chunks::<4>().0.iter().any(|px| px[3] > 0), "frame 1 must draw visible glyphs");
 
-    // Frame 2 replaces the text with shorter "Mica" over the transparent root.
+    // Frame 2 replaces the text with shorter "Mica" over the transparent root: the non-blending
+    // transparent clear pipeline must erase the old glyphs completely with zero ghosting.
     rt.update(|s, tx| {
         *s = "Mica".to_owned();
         tx.instant();
     });
     rt.frame(0.0);
     let (frame2, drawn2) = render_with_damage(&gpu, &mut renderer, &mut rt, size, true);
-    assert!(drawn2.is_err(), "translucent clear must decline partial damage on frame 2");
+    assert_eq!(drawn2, Ok(KeptDraw::Partial), "transparent [0; 4] partial damage succeeds via non-blending clear");
+
+    // Non-zero translucent clears (0 < alpha < 1) still decline partial damage.
+    renderer.arm_damage(&gpu.device, &gpu.queue, &[[0, 0, size.0, size.1]], [0.0, 0.0, 0.0, 0.5], size, OFFSCREEN_FORMAT, true);
+    assert_eq!(renderer.damage_drawn(), Err("clear"), "non-zero translucent clear must still decline partial damage");
 
     // Compare against a fresh render of the same "Mica" tree into a clean transparent target.
     let mut fresh_rt = Runtime::new("Mica".to_owned(), view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
@@ -82,7 +88,7 @@ fn transparent_window_with_active_backdrop_does_not_ghost_previous_text_under_da
     fresh_rt.frame(0.0);
     let mut fresh_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let (fresh, _) = render_with_damage(&gpu, &mut fresh_renderer, &mut fresh_rt, size, false);
-    assert!(fresh.chunks_exact(4).any(|px| px[3] > 0), "fresh render must draw visible glyphs");
+    assert!(fresh.as_chunks::<4>().0.iter().any(|px| px[3] > 0), "fresh render must draw visible glyphs");
     assert_ne!(frame1, fresh, "MicaAlt and Mica must differ in rendered pixels");
 
     assert_eq!(
@@ -442,4 +448,435 @@ fn give_back_unseen_drops_retained_damage_texture_and_wakes_cleanly() {
     let mut fresh_renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let (fresh, _) = render_target_with_usage(&gpu, &mut fresh_renderer, &mut fresh_rt, size, OFFSCREEN_FORMAT, None, true);
     assert_eq!(partial_after_wake, fresh, "partial redraw after wake matches fresh render");
+}
+
+/// A frame that panicked while it held the damage state poisons its lock; the frames after it still
+/// arm, redraw the kept frame and report how, as a fresh renderer's do.
+#[test]
+fn a_poisoned_damage_lock_still_arms_draws_and_reports() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    fn view(_: &u8, _: &mut Cx<u8>) -> El {
+        el().w_full().h_full().fill(Color { r: 0.12, g: 0.12, b: 0.14, a: 1.0 })
+            .child(el().absolute(12.0, 12.0).size(48.0, 32.0).fill(Color { r: 0.2, g: 0.6, b: 0.9, a: 1.0 }))
+    }
+    let size = (120u32, 64u32);
+    let mut rt = Runtime::new(0u8, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _held = renderer.damage.lock();
+        panic!("a frame panicked holding the damage state");
+    }));
+    assert!(poisoned.is_err() && renderer.damage.is_poisoned());
+    assert!(!renderer.armed(), "nothing is armed");
+    assert!(!renderer.damage.is_poisoned(), "and the lock is whole again");
+    assert_eq!(renderer.damage_drawn(), Err("not armed"));
+    let rects: &[[u32; 4]] = &[[10, 10, 52, 36]];
+    let (_, first) = render_target_with_usage(&gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT, Some(rects), true);
+    assert_eq!(first, Ok(KeptDraw::Whole));
+    let (partial, second) = render_target_with_usage(&gpu, &mut renderer, &mut rt, size, OFFSCREEN_FORMAT, Some(rects), true);
+    assert_eq!(second, Ok(KeptDraw::Partial));
+    assert!(renderer.has_retained_damage());
+    let mut fresh = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let (whole, _) = render_target_with_usage(&gpu, &mut fresh, &mut rt, size, OFFSCREEN_FORMAT, None, true);
+    assert_eq!(partial, whole, "the partial redraw matches a fresh whole frame");
+}
+
+/// Loop-only frames (`Runtime::loop_step` + `Damage::can_patch_loop` + `Renderer::arm_loop`)
+/// update only the loop rect in the retained texture and copy or blit the full kept image into
+/// fresh swapchain drawables without leaving stale pixels, on both `COPY_DST` and blit-fallback
+/// surfaces, and fall back to full damage after a swapchain reset.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn arm_loop_partial_redraw_presents_full_drawable_across_copy_and_blit_paths() {
+    use crate::window::damage::{Damage, GlyphAtlas, Plan};
+    use crate::Cycle;
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    const STOPS: &[(f32, f32)] = &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)];
+    fn view(_: &u8, _: &mut Cx<u8>) -> El {
+        el().w_full()
+            .h_full()
+            .fill(Color { r: 0.08, g: 0.1, b: 0.14, a: 1.0 })
+            .child(
+                el().absolute(10.0, 10.0)
+                    .size(40.0, 20.0)
+                    .fill(Color { r: 0.2, g: 0.5, b: 0.8, a: 1.0 }),
+            )
+            .child(
+                el().key("spin")
+                    .absolute(70.0, 14.0)
+                    .size(20.0, 20.0)
+                    .fill(Color { r: 0.95, g: 0.85, b: 0.2, a: 1.0 })
+                    .a11y_hidden()
+                    .cycle(Cycle { period: 1.0, phase: 0.0, stops: STOPS, still: 0.5, fps: Cycle::DISPLAY_RATE }),
+            )
+    }
+
+    let size = (128u32, 64u32);
+    for copy_dst in [true, false] {
+        let start = crate::time::now();
+        let mut rt = Runtime::new(0u8, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+        rt.wall_start = Some(start);
+        rt.frame(0.0);
+
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let mut damage = Damage::default();
+        let swap = 1u64;
+
+        let draw_once = |renderer: &mut Renderer, damage: &mut Damage, rt: &mut Runtime<u8>, looped: Option<&Vec<u32>>, swap: u64| -> (Vec<u8>, Drawn, bool) {
+            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | if copy_dst { wgpu::TextureUsages::COPY_DST } else { wgpu::TextureUsages::empty() };
+            // Fresh texture each frame models an uninitialized swapchain backbuffer (Metal/Vulkan).
+            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("arm-loop-drawable"),
+                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: OFFSCREEN_FORMAT,
+                usage,
+                view_formats: &[],
+            });
+            let tex_view = texture.create_view(&Default::default());
+            let readback = rune_staging::Readback::new(&gpu.device, "arm-loop-readback", size.0, size.1, 4);
+            let clear = rt.clear_color();
+            renderer.set_fade_stops(rt.fade_stops());
+            renderer.next_instances(rt.core().paint_count(), looped.cloned());
+            let atlas = GlyphAtlas::of(&rt.text.atlas);
+            let mut used_arm_loop = false;
+            if let Some(p) = looped
+                && damage.can_patch_loop(&rt.instances, p, size, clear, swap, atlas).is_ok()
+                && renderer.arm_loop(&gpu.device, &gpu.queue, rt.core().paint_count(), &rt.instances, p, clear, size, OFFSCREEN_FORMAT, copy_dst).is_ok()
+            {
+                damage.patched(&rt.instances, p);
+                used_arm_loop = true;
+            } else if let Plan::Part { draw, .. } = damage.plan(&rt.instances, size, clear, swap, atlas, true) {
+                renderer.arm_damage(&gpu.device, &gpu.queue, &draw, clear, size, OFFSCREEN_FORMAT, copy_dst);
+            }
+            renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            if !(renderer.armed() && renderer.draw_armed(&mut encoder, &tex_view)) {
+                renderer.draw_timed(&mut encoder, &tex_view, clear, None);
+            }
+            let drawn = renderer.damage_drawn();
+            readback.copy_from(&mut encoder, &texture);
+            renderer.submit(&gpu.queue, encoder);
+            (readback.read(&gpu.device), drawn, used_arm_loop)
+        };
+
+        // Frame 1: ordinary frame seeds held_instances and Damage::last.
+        let (_, d1, used1) = draw_once(&mut renderer, &mut damage, &mut rt, None, swap);
+        assert!(!used1);
+        assert!(d1.is_err(), "first ordinary frame draws whole");
+
+        // Frame 2: loop-only step catches up the retained texture (KeptDraw::Whole).
+        rt.wall_start = Some(start - std::time::Duration::from_millis(250));
+        let p2 = rt.core_mut().loop_step(1.0 / 60.0).expect("frame 2 loop_step");
+        let (_, d2, used2) = draw_once(&mut renderer, &mut damage, &mut rt, Some(&p2), swap);
+        assert!(used2, "frame 2 uses arm_loop (copy_dst={copy_dst})");
+        assert_eq!(d2, Ok(KeptDraw::Whole), "first kept loop frame catches up whole");
+
+        // Frame 3: steady loop-only step draws only the spinner rect into kept and copies/blits
+        // the full image into a fresh drawable (KeptDraw::Partial).
+        rt.wall_start = Some(start - std::time::Duration::from_millis(500));
+        let p3 = rt.core_mut().loop_step(1.0 / 60.0).expect("frame 3 loop_step");
+        let (px3, d3, used3) = draw_once(&mut renderer, &mut damage, &mut rt, Some(&p3), swap);
+        assert!(used3, "frame 3 uses arm_loop (copy_dst={copy_dst})");
+        assert_eq!(d3, Ok(KeptDraw::Partial), "steady loop frame takes KeptDraw::Partial");
+
+        // Pixel-for-pixel match against a fresh whole render of the exact same instances.
+        let mut fresh = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let (whole3, _) = render_target_with_usage(&gpu, &mut fresh, &mut rt, size, OFFSCREEN_FORMAT, None, copy_dst);
+        assert_eq!(px3, whole3, "arm_loop partial frame must match fresh whole frame (copy_dst={copy_dst})");
+
+        // New swapchain generation forces can_patch_loop to decline and fall back to whole draw.
+        damage.reset();
+        rt.wall_start = Some(start - std::time::Duration::from_millis(750));
+        let p4 = rt.core_mut().loop_step(1.0 / 60.0).expect("frame 4 loop_step");
+        let (px4, d4, used4) = draw_once(&mut renderer, &mut damage, &mut rt, Some(&p4), swap + 1);
+        assert!(!used4, "new swapchain must decline arm_loop");
+        assert!(d4.is_err(), "new swapchain falls back to whole draw");
+        let mut fresh4 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let (whole4, _) = render_target_with_usage(&gpu, &mut fresh4, &mut rt, size, OFFSCREEN_FORMAT, None, copy_dst);
+        assert_eq!(px4, whole4, "fallback whole frame after swapchain reset must match fresh render");
+    }
+}
+
+#[test]
+fn arm_cycle_shares_arc_runs_and_clear_retained_resets_state() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let insts = [
+        Instance {
+            rect: [4.0, 4.0, 16.0, 16.0],
+            radii: [0.0; 4],
+            fill: [1.0, 0.0, 0.0, 1.0],
+            border: [0.0; 4],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            uv: [0.0; 4],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        },
+        Instance {
+            rect: [40.0, 20.0, 12.0, 12.0],
+            radii: [0.0; 4],
+            fill: [0.0, 1.0, 0.0, 1.0],
+            border: [0.0; 4],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            uv: [0.0; 4],
+            clip: NO_CLIP,
+            fade: [0; 4],
+        },
+    ];
+    let clear = [0.1, 0.1, 0.1, 1.0];
+    let size = (80, 48);
+    renderer.arm_cycle(&gpu.device, &gpu.queue, 7, &insts, &[0], clear, size, OFFSCREEN_FORMAT, false).expect("first arm_cycle");
+    let first_runs = lock(&renderer.damage).runs.clone().expect("runs populated");
+    assert!(lock(&renderer.damage).blit.is_some(), "non-copy_dst prepares blit pipeline");
+
+    renderer.arm_cycle(&gpu.device, &gpu.queue, 7, &insts, &[0], clear, size, OFFSCREEN_FORMAT, false).expect("cached arm_cycle");
+    let second_runs = lock(&renderer.damage).runs.clone().expect("runs populated on cache hit");
+    assert!(std::sync::Arc::ptr_eq(&first_runs, &second_runs), "cached arm_cycle shares Arc<Vec<Vec<Range<u32>>>> without deep cloning");
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        renderer.release_damage_retained();
+        let d = lock(&renderer.damage);
+        assert!(d.retained.is_none() && d.armed.is_empty() && d.runs.is_none() && d.drawn.is_none());
+        assert!(d.blit.is_some(), "release_damage_retained preserves blit pipeline");
+    }
+
+    renderer.arm_cycle(&gpu.device, &gpu.queue, 8, &insts, &[1], clear, size, OFFSCREEN_FORMAT, false).expect("new paint arm_cycle");
+    let third_runs = lock(&renderer.damage).runs.clone().expect("runs populated on new paint");
+    assert!(!std::sync::Arc::ptr_eq(&first_runs, &third_runs), "new paint key computes fresh Cull");
+
+    renderer.invalidate_damage();
+    let d = lock(&renderer.damage);
+    assert!(d.retained.is_none() && d.blit.is_none() && d.armed.is_empty() && d.runs.is_none() && d.drawn.is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn changed_group_partial_redraw_updates_shadow_overflowing_child_nested_and_lifecycle() {
+    use crate::window::damage::{Damage, GlyphAtlas, Plan};
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    #[derive(Clone, Copy)]
+    struct Case {
+        label: &'static str,
+        opacity: f32,
+        overflow_child: bool,
+        nested_opacity: Option<f32>,
+    }
+    const CASES: &[Case] = &[
+        Case { label: "initial", opacity: 0.5, overflow_child: false, nested_opacity: None },
+        Case { label: "opacity 0.5 -> 0.6 with shadow", opacity: 0.6, overflow_child: false, nested_opacity: None },
+        Case { label: "group disappears (0.6 -> 1.0)", opacity: 1.0, overflow_child: false, nested_opacity: None },
+        Case { label: "group appears (1.0 -> 0.5)", opacity: 0.5, overflow_child: false, nested_opacity: None },
+        Case { label: "add overflowing child", opacity: 0.5, overflow_child: true, nested_opacity: None },
+        Case { label: "opacity 0.5 -> 0.6 with overflowing child", opacity: 0.6, overflow_child: true, nested_opacity: None },
+        Case { label: "add nested opacity group", opacity: 0.6, overflow_child: true, nested_opacity: Some(0.5) },
+        Case { label: "outer opacity 0.6 -> 0.4 over nested group", opacity: 0.4, overflow_child: true, nested_opacity: Some(0.5) },
+        Case { label: "nested opacity 0.5 -> 0.8 inside unchanged outer", opacity: 0.4, overflow_child: true, nested_opacity: Some(0.8) },
+        Case { label: "outer group disappears over nested group", opacity: 1.0, overflow_child: true, nested_opacity: Some(0.8) },
+    ];
+    fn view(idx: &u8, _: &mut Cx<u8>) -> El {
+        let s = CASES[*idx as usize];
+        let grey = |v: f32| Color { r: v, g: v, b: v, a: 1.0 };
+        let mut inner = el()
+            .size(80.0, 30.0)
+            .radius(8.0)
+            .fill(grey(0.9))
+            .shadow(0.0, 24.0, Color { r: 0.0, g: 0.0, b: 0.0, a: 0.8 })
+            .opacity(s.opacity)
+            .child(el().size(20.0, 20.0).fill(Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }))
+            .child(el().size(20.0, 20.0).fill(Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 }));
+        if s.overflow_child {
+            inner = inner.child(
+                el().absolute(110.0, 10.0)
+                    .size(24.0, 24.0)
+                    .fill(Color { r: 0.0, g: 0.85, b: 0.25, a: 1.0 }),
+            );
+        }
+        if let Some(nested) = s.nested_opacity {
+            inner = inner.child(
+                el().absolute(95.0, 45.0)
+                    .size(28.0, 20.0)
+                    .fill(Color { r: 0.95, g: 0.6, b: 0.1, a: 1.0 })
+                    .shadow(0.0, 10.0, Color { r: 0.1, g: 0.0, b: 0.2, a: 0.7 })
+                    .opacity(nested)
+                    .child(el().size(10.0, 10.0).fill(Color { r: 1.0, g: 1.0, b: 0.0, a: 1.0 }))
+                    .child(el().size(10.0, 10.0).fill(Color { r: 0.0, g: 1.0, b: 1.0, a: 1.0 })),
+            );
+        }
+        el().w_full().h_full().fill(grey(0.5)).padding(40.0).child(inner)
+    }
+
+    let size = (240u32, 160u32);
+    let mut rt = Runtime::new(0u8, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut damage = Damage::default();
+    let mut draw_step = |rt: &mut Runtime<u8>| {
+        rt.frame(0.0);
+        let plan = damage.plan(&rt.instances, size, rt.clear_color(), 1, GlyphAtlas::of(&rt.text.atlas), true);
+        let rects = match &plan {
+            Plan::Part { draw, .. } => Some(&draw[..]),
+            Plan::All(_) => None,
+        };
+        render_target_with_usage(&gpu, &mut renderer, rt, size, OFFSCREEN_FORMAT, rects, true)
+    };
+
+    assert!(draw_step(&mut rt).1.is_err(), "first frame draws whole");
+    assert_eq!(draw_step(&mut rt).1, Ok(KeptDraw::Whole), "kept frame catches up");
+
+    for next in 1..CASES.len() as u8 {
+        let label = CASES[next as usize].label;
+        rt.update(|s, tx| {
+            *s = next;
+            tx.instant();
+        });
+        let (kept, drawn) = draw_step(&mut rt);
+        assert_eq!(drawn, Ok(KeptDraw::Partial), "{label}: expected partial redraw");
+
+        let mut fresh = Runtime::new(next, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+        fresh.frame(0.0);
+        let (whole, _) = render_target_with_usage(
+            &gpu,
+            &mut Renderer::new(&gpu.device, OFFSCREEN_FORMAT),
+            &mut fresh,
+            size,
+            OFFSCREEN_FORMAT,
+            None,
+            true,
+        );
+        let stale = kept.as_chunks::<4>().0.iter().zip(whole.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+        assert_eq!(stale, 0, "{label}: partial redraw left {stale} stale pixels");
+    }
+}
+
+/// Transparent overlay loop-only frames (`clear == [0.0; 4]`) with a `LoopSpec::rotation` icon
+/// clear only the icon's rect with the non-blending transparent clear pipeline and redraw the new
+/// angle with zero ghosting of prior rotation angles, across both `COPY_DST` and blit-fallback
+/// swapchain paths.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn arm_loop_transparent_overlay_rotating_icon_matches_fresh_across_copy_and_blit_paths() {
+    use crate::window::damage::{Damage, GlyphAtlas};
+    use crate::LoopSpec;
+
+    const SPINNER_ICON: crate::Icon = crate::Icon {
+        name: "overlay-spinner",
+        view: 16.0,
+        body: r#"<path d="M8 2 A6 6 0 1 1 2 8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
+    };
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    fn view(_: &u8, _: &mut Cx<u8>) -> El {
+        el().w_full()
+            .h_full()
+            .child(
+                el().absolute(8.0, 8.0)
+                    .size(44.0, 44.0)
+                    .radius(10.0)
+                    .fill(Color { r: 0.12, g: 0.16, b: 0.22, a: 0.85 }),
+            )
+            .child(
+                crate::icon(&SPINNER_ICON, 24.0)
+                    .key("spin")
+                    .absolute(72.0, 16.0)
+                    .color(Color::WHITE)
+                    .looping(LoopSpec::rotation(1.0)),
+            )
+    }
+
+    let size = (128u32, 64u32);
+    for copy_dst in [true, false] {
+        let start = crate::time::now();
+        let mut rt = Runtime::new(0u8, view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+        rt.core_mut().transparent = true;
+        rt.set_system_reduced_motion(false);
+        rt.wall_start = Some(start);
+        assert!(rt.frame(0.0), "rotating icon animates");
+        assert_eq!(rt.clear_color(), [0.0; 4]);
+
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let mut damage = Damage::default();
+        let swap = 1u64;
+
+        let draw_once = |renderer: &mut Renderer, damage: &mut Damage, rt: &mut Runtime<u8>, looped: Option<&Vec<u32>>, swap: u64| -> (Vec<u8>, Drawn, bool) {
+            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | if copy_dst { wgpu::TextureUsages::COPY_DST } else { wgpu::TextureUsages::empty() };
+            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("overlay-arm-loop-drawable"),
+                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: OFFSCREEN_FORMAT,
+                usage,
+                view_formats: &[],
+            });
+            let tex_view = texture.create_view(&Default::default());
+            let readback = rune_staging::Readback::new(&gpu.device, "overlay-arm-loop-readback", size.0, size.1, 4);
+            let clear = [0.0; 4];
+            renderer.set_fade_stops(rt.fade_stops());
+            renderer.next_instances(rt.core().paint_count(), looped.cloned());
+            let atlas = GlyphAtlas::of(&rt.text.atlas);
+            let mut used_arm_loop = false;
+            if let Some(p) = looped
+                && damage.can_patch_loop(&rt.instances, p, size, clear, swap, atlas).is_ok()
+                && renderer.arm_loop(&gpu.device, &gpu.queue, rt.core().paint_count(), &rt.instances, p, clear, size, OFFSCREEN_FORMAT, copy_dst).is_ok()
+            {
+                damage.patched(&rt.instances, p);
+                used_arm_loop = true;
+            } else {
+                let _ = damage.plan(&rt.instances, size, clear, swap, atlas, true);
+            }
+            renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            renderer.draw(&mut encoder, &tex_view, clear);
+            let drawn = renderer.damage_drawn();
+            readback.copy_from(&mut encoder, &texture);
+            renderer.submit(&gpu.queue, encoder);
+            (readback.read(&gpu.device), drawn, used_arm_loop)
+        };
+
+        // Frame 1: ordinary frame seeds held_instances and Damage baseline with clear == [0; 4].
+        let (_, d1, used1) = draw_once(&mut renderer, &mut damage, &mut rt, None, swap);
+        assert!(!used1);
+        assert!(d1.is_err(), "first ordinary overlay frame draws whole");
+
+        // Frame 2: loop-only step catches up the retained transparent texture whole.
+        let p2 = rt.core_mut().loop_step(0.15).expect("frame 2 loop_step");
+        let (px2, d2, used2) = draw_once(&mut renderer, &mut damage, &mut rt, Some(&p2), swap);
+        assert!(used2, "frame 2 uses arm_loop on transparent overlay (copy_dst={copy_dst})");
+        assert_eq!(d2, Ok(KeptDraw::Whole));
+
+        // Frame 3 & 4: steady loop-only steps rotate further; non-blending transparent clear must
+        // erase the previous angle's pixels inside the icon rect with zero ghosting.
+        let p3 = rt.core_mut().loop_step(0.15).expect("frame 3 loop_step");
+        let (px3, d3, used3) = draw_once(&mut renderer, &mut damage, &mut rt, Some(&p3), swap);
+        assert!(used3, "frame 3 uses arm_loop (copy_dst={copy_dst})");
+        assert_eq!(d3, Ok(KeptDraw::Partial), "steady transparent overlay loop frame takes KeptDraw::Partial");
+        assert_ne!(px3, px2, "rotating icon pixels must advance between frames");
+
+        let mut fresh3 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        rt.text.atlas.resend_rows();
+        let (whole3, _) = render_target_with_usage(&gpu, &mut fresh3, &mut rt, size, OFFSCREEN_FORMAT, None, copy_dst);
+        assert_eq!(px3, whole3, "transparent overlay arm_loop partial frame must match fresh whole render byte-for-byte (copy_dst={copy_dst})");
+
+        // New swapchain generation forces fallback to whole draw.
+        damage.reset();
+        let p4 = rt.core_mut().loop_step(0.15).expect("frame 4 loop_step");
+        let (px4, d4, used4) = draw_once(&mut renderer, &mut damage, &mut rt, Some(&p4), swap + 1);
+        assert!(!used4, "new swapchain must decline arm_loop");
+        assert!(d4.is_err(), "new swapchain falls back to whole draw");
+        let mut fresh4 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        rt.text.atlas.resend_rows();
+        let (whole4, _) = render_target_with_usage(&gpu, &mut fresh4, &mut rt, size, OFFSCREEN_FORMAT, None, copy_dst);
+        assert_eq!(px4, whole4, "transparent overlay whole fallback after swapchain reset matches fresh render");
+    }
 }

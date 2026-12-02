@@ -11,7 +11,7 @@ use crate::fonts::fallback::{self, Route};
 use crate::fonts::{language, system_weight};
 use crate::raster::synthetic_bold;
 use crate::{
-    Entry, HIDDEN_SIZE, INLINE_BOX, InlineAlign, InlineBoxRun, Ink, Keep, PILL_BARE, PILL_BOX, PillChip, PillMetrics, SPAN_BOX, Span, SpanBoxRun, TextSystem, Trak,
+    Entry, HIDDEN_SIZE, INLINE_BOX, InlineAlign, InlineBoxRun, Ink, Keep, PILL_BARE, PILL_BOX, PillChip, PillMetrics, SPAN_BOX, Span, SpanBoxRun, TextInput, TextSystem, Trak,
     family_list, font_trak, mono_tab_stops, named_list, shape_key,
 };
 use rune_core::tok::{Family, OpticalSize, TextStyle};
@@ -85,41 +85,36 @@ fn zero_spacing_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
 impl TextSystem {
     /// `shape` is [`shape_key`] of the same text when the caller already has it.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn layout_keyed(
-        &mut self,
-        shape: Option<u64>,
-        text: &str,
-        spans: &[Span],
-        blocks: &[crate::Block],
-        text_indent: f32,
-        pills: &[PillChip],
-        span_boxes: &[SpanBoxRun],
-        inline_boxes: &[InlineBoxRun],
-        style: TextStyle,
-        scale: f32,
-        max_width: Option<f32>,
-        align: Alignment,
-        wrap_anywhere: bool,
-        pretty: bool,
-        keep: Keep,
-        base: parley::BaseDirection,
-    ) -> Rc<Layout<Ink>> {
+    pub(crate) fn layout_keyed(&mut self, shape: Option<u64>, text: &str, spans: &[Span], blocks: &[crate::Block], text_indent: f32, pills: &[PillChip], span_boxes: &[SpanBoxRun], inline_boxes: &[InlineBoxRun], style: TextStyle, scale: f32, max_width: Option<f32>, align: Alignment, wrap_anywhere: bool, pretty: bool, keep: Keep, base: parley::BaseDirection) -> Rc<Layout<Ink>> {
+        let input = TextInput { shape_key: shape, blocks, text_indent, pills, span_boxes, inline_boxes, wrap_anywhere, pretty, dir: super::rich::text_dir_of(base), ..TextInput::plain(text, spans, style) };
+        self.layout_input(&input, scale, max_width, align, keep)
+    }
+
+    /// Shapes and breaks `spec` at `scale`, `max_width` and `align`, retaining the result per `keep`.
+    pub(crate) fn layout_input(&mut self, spec: &TextInput<'_>, scale: f32, max_width: Option<f32>, align: Alignment, keep: Keep) -> Rc<Layout<Ink>> {
+        let byte_order = spec.is_byte_order();
+        let (shape, text, spans, blocks, text_indent, pills, span_boxes, inline_boxes, no_wrap_ranges, span_styles, element_features, style, wrap_anywhere, pretty, base) =
+            (spec.shape_key, spec.content, spec.spans, spec.blocks, spec.text_indent, spec.pills, spec.span_boxes, spec.inline_boxes, spec.no_wrap_ranges, spec.span_styles, spec.element_features, spec.style, spec.wrap_anywhere, spec.pretty, spec.base());
         self.follow_language();
+        self.follow_script_fonts();
         let cache = keep == Keep::Cached;
         let shared = (keep == Keep::Secret).then(|| std::mem::replace(&mut self.layout_cx, LayoutContext::new()));
         let has_indented_blocks = blocks.iter().any(|&b| b != crate::Block::Paragraph);
-        // Shaping depends on the text, spans, style, scale, overflow-wrap and pills; line
-        // breaking adds the width, alignment, block indents and first-line text_indent. A layout
+        // Shaping depends on the text, spans, style, scale, overflow-wrap, pills and no-wrap ranges;
+        // line breaking adds the width, alignment, block indents and first-line text_indent. A layout
         // cached at one width or indent is re-broken at another rather than shaped again.
         let shape_key = shape.unwrap_or_else(|| {
             let k = shape_key(text, spans, style, scale, wrap_anywhere, pills);
             let k = hash::mix_span_boxes(k, span_boxes);
             let k = hash::mix_inline_boxes(k, inline_boxes);
-            hash::directed(k, base)
+            let k = hash::mix_no_wrap_ranges(k, no_wrap_ranges);
+            let k = hash::mix_span_styles(k, span_styles);
+            let k = hash::mix_element_features(k, element_features);
+            hash::byte_ordered(hash::directed(k, base), byte_order)
         });
         // Pretty wrapping breaks only wrapped proportional text again.
         let pretty = pretty && max_width.is_some() && !matches!(style.family, Family::Mono | Family::SystemMono);
-        let key = hash::break_key(shape_key, max_width, align, has_indented_blocks.then_some(blocks), text_indent) ^ if pretty { 0x7072_6574_7479_0001 } else { 0 };
+        let key = hash::mix_code_block(hash::break_key(shape_key, max_width, align, has_indented_blocks.then_some(blocks), text_indent), spec.code_block, has_indented_blocks.then_some(blocks)) ^ if pretty { 0x7072_6574_7479_0001 } else { 0 };
         let g = self.generation;
         if cache && let Some(Entry { value: l, used, .. }) = self.layouts.get_mut(&key) {
             *used = g;
@@ -185,8 +180,29 @@ impl TextSystem {
                     .then_some((i, r, lead, trail))
             })
             .collect();
+        let mut no_wrap: Vec<(usize, usize)> = Vec::new();
+        for &(s, e) in no_wrap_ranges {
+            let start = (s as usize).min(text.len());
+            let end = (e as usize).min(text.len());
+            if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
+                no_wrap.push((start, end));
+            }
+        }
+        if no_wrap.len() > 1 {
+            no_wrap.sort_unstable();
+            // Merge overlapping ranges, keeping touching adjacent ranges separate so a soft break
+            // right at their shared boundary remains allowed.
+            no_wrap.dedup_by(|next, prev| {
+                if next.0 < prev.1 {
+                    prev.1 = prev.1.max(next.1);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
         let indented = has_indented_blocks || !pills.is_empty() || !padded_boxes.is_empty();
-        let break_lines = |layout: &mut Layout<Ink>| line_break::break_new(layout, text, blocks, text_indent, indented, style.size, scale, max_width, wrap_anywhere, pretty);
+        let break_lines = |layout: &mut Layout<Ink>| line_break::break_new(layout, text, blocks, spec.code_block, text_indent, indented, style.size, scale, max_width, wrap_anywhere, pretty, &no_wrap);
         if cache
             && let Some(prev) = self.shapes.get(&shape_key).copied()
             && let Some(Entry { value: shaped, used, .. }) = self.layouts.get(&prev)
@@ -224,6 +240,8 @@ impl TextSystem {
             text
         };
         let zero_spacing = zero_spacing_ranges(text);
+        let flat_styles = super::span::flatten_span_styles(span_styles);
+        let script_runs = crate::fonts::script_fonts::script_runs(text, &self.script_fallbacks);
         let has_mono_span = spans.iter().any(|s| s.mono);
         if self.needs_system_mono(style.family, has_mono_span) {
             self.system_mono();
@@ -231,24 +249,36 @@ impl TextSystem {
         if let Family::Named(list) = style.family {
             self.load_installed(list);
         }
+        self.load_span_and_script_families(&flat_styles, &script_runs);
         let routes = fallback::routes(text);
         let language = language::of_text(text, self.language);
-        let mono_spans = if has_mono_span && !text.is_ascii() {
+        let mono_spans = if has_mono_span && (!text.is_ascii() || !flat_styles.is_empty()) {
             SpanMap::new(spans.iter().filter(|s| s.mono).map(|s| (s.start as usize..s.end as usize, ())))
         } else {
             SpanMap::empty()
         };
-        self.load_fallbacks(text, style, &mono_spans, &routes, language);
+        self.load_fallbacks(text, style, &mono_spans, &flat_styles, &routes, language);
         // `trak` tracking at the point size (see `trak.rs`), on top of `style.tracking`. An
         // explicit optical size `o` picks the entry instead, as Core Text tracks `o`-point text
         // scaled to the set size; spans scale the lookup with their size. Each style range gets
         // its predicted first font's spacing; runs in another font are checked after shaping.
         let trak_tag = parley::setting::Tag::new(b"trak");
         let mut features: Vec<parley::FontFeature> = parley::FontFeature::parse_css_list(style.features).flatten().collect();
+        let has_element_features = !element_features.is_empty();
+        if has_element_features {
+            for &(tag, value) in element_features {
+                let ptag = parley::setting::Tag::new(&tag);
+                if let Some(existing) = features.iter_mut().find(|f| f.tag == ptag) {
+                    existing.value = value;
+                } else {
+                    features.push(parley::FontFeature::new(ptag, value));
+                }
+            }
+        }
         let tracked = features.iter().rev().find(|f| f.tag == trak_tag).is_none_or(|f| f.value != 0);
         let listed = features.len();
         features.retain(|f| f.tag != trak_tag);
-        let stripped = features.len() != listed;
+        let stripped = features.len() != listed || has_element_features;
         let optical = match style.optical_size {
             OpticalSize::Fixed(o) if o.is_finite() && o > 0.0 && style.size > 0.0 => Some(o),
             _ => None,
@@ -348,31 +378,40 @@ impl TextSystem {
         } else {
             Vec::new()
         };
+        let off = [b"liga", b"clig", b"calt", b"dlig"].map(|tag| parley::FontFeature::new(parley::setting::Tag::new(tag), 0));
+        let unligated: Vec<parley::FontFeature> = features.iter().chain(&off).copied().collect();
+        let resolved_styles = if !flat_styles.is_empty() || !script_runs.is_empty() || self.script_fallbacks.contains_key(b"Zmth") {
+            self.resolve_span_and_script_styles(text, spans, &flat_styles, &script_runs, style, &features, &unligated, None, mono_style, &mono_spans)
+        } else {
+            Default::default()
+        };
         let math = self.math.as_deref().unwrap_or(&[]);
         let emoji = self.emoji.as_slice();
         let system = self.system_mono.as_deref().unwrap_or_default();
         let mono_scripts = self.mono_scripts.as_deref().unwrap_or(&[]);
-        let with_symbols = |primary, extra: &[&'static str]| {
-            family_list(primary, system, self.sans.as_str())
+        let with_symbols = |collection: &mut parley::fontique::Collection, primary, extra: &[&'static str]| {
+            let resolved = self.family_aliases.resolve_family_names(collection, family_list(primary, system, self.sans.as_str()));
+            resolved
                 .into_iter()
                 .chain(extra.iter().chain(self.symbol_families.iter()).chain(math).chain(PLATFORM_FAMILY).map(|name| FontFamilyName::named(name)))
                 .collect::<Vec<_>>()
         };
         let sans = match style.family {
-            Family::Sans => with_symbols(self.sans.as_str(), &[]),
-            Family::Mono => with_symbols(self.mono.as_str(), mono_scripts),
+            Family::Sans => with_symbols(&mut self.font_cx.collection, self.sans.as_str(), &[]),
+            Family::Mono => with_symbols(&mut self.font_cx.collection, self.mono.as_str(), mono_scripts),
             Family::Named(list) => {
-                let mut families = with_symbols(self.sans.as_str(), &[]);
-                families.splice(0..0, named_list(list));
+                let mut families = with_symbols(&mut self.font_cx.collection, self.sans.as_str(), &[]);
+                let named = self.family_aliases.resolve_family_names(&mut self.font_cx.collection, named_list(list));
+                families.splice(0..0, named);
                 families
             }
             Family::SystemMono => {
-                let mut families = with_symbols(self.mono.as_str(), mono_scripts);
+                let mut families = with_symbols(&mut self.font_cx.collection, self.mono.as_str(), mono_scripts);
                 families.splice(0..0, system.iter().map(|name| FontFamilyName::named(name)));
                 families
             }
         };
-        let mono = if has_mono_span { with_symbols(self.mono.as_str(), mono_scripts) } else { Vec::new() };
+        let mono = if has_mono_span { with_symbols(&mut self.font_cx.collection, self.mono.as_str(), mono_scripts) } else { Vec::new() };
         // Routed clusters try their preferred font(s) first, then the run's own stack (mono spans
         // included). For `Route::Emoji`, any colour emoji family explicitly selected by the app
         // precedes the system emoji fallback so monochrome text fonts still cannot steal emoji.
@@ -383,13 +422,19 @@ impl TextSystem {
             let mono_span = mono_spans.overlaps(range.clone());
             match route {
                 Route::Math => {
-                    if math.is_empty() {
+                    if math.is_empty() && resolved_styles.math_script.is_empty() {
                         continue;
                     }
                     let stack = mono_span as usize;
                     stacks[stack].get_or_insert_with(|| {
                         let base = if mono_span { &mono } else { &sans };
-                        math.iter().map(|name| FontFamilyName::named(name)).chain(base.iter().cloned()).collect()
+                        resolved_styles
+                            .math_script
+                            .iter()
+                            .cloned()
+                            .chain(math.iter().map(|name| FontFamilyName::named(name)))
+                            .chain(base.iter().cloned())
+                            .collect()
                     });
                     routed.push((range, stack));
                 }
@@ -467,6 +512,17 @@ impl TextSystem {
             if wrap_anywhere {
                 b.push_default(StyleProperty::OverflowWrap(parley::OverflowWrap::Anywhere));
             }
+            // Parley lags `TextWrapMode` by one atom when checking soft/emergency break
+            // opportunities before the next atom: marking `start..last_grapheme_start` as
+            // `NoWrap` suppresses every soft break strictly inside `start..end` while preserving
+            // breaks before `start` and after `end` (and still honoring explicit `\n` breaks).
+            for &(start, end) in &no_wrap {
+                if let Some((last_rel, _)) = unicode_segmentation::UnicodeSegmentation::grapheme_indices(&text[start..end], true).next_back()
+                    && last_rel > 0
+                {
+                    b.push(StyleProperty::TextWrapMode(parley::TextWrapMode::NoWrap), start..start + last_rel);
+                }
+            }
             if base_spacing != 0.0 {
                 b.push_default(StyleProperty::LetterSpacing(base_spacing));
             }
@@ -506,6 +562,27 @@ impl TextSystem {
                 if let Some(v) = span_spacing[i] {
                     b.push(StyleProperty::LetterSpacing(v), r.clone());
                 }
+            }
+            for (range, stack) in &resolved_styles.families {
+                b.push(FontFamily::from(stack.as_slice()), range.clone());
+            }
+            for (range, feats) in &resolved_styles.features {
+                if !mono_style && style.tracking == 0.0 && corrected {
+                    let mut with_lig = Vec::with_capacity(feats.len() + 2);
+                    for tag in [b"liga", b"clig"] {
+                        let ptag = parley::setting::Tag::new(tag);
+                        if !feats.iter().any(|f| f.tag == ptag) {
+                            with_lig.push(parley::FontFeature::new(ptag, 1));
+                        }
+                    }
+                    with_lig.extend_from_slice(feats);
+                    b.push(StyleProperty::FontFeatures(parley::FontFeatures::List(std::borrow::Cow::Owned(with_lig))), range.clone());
+                } else {
+                    b.push(StyleProperty::FontFeatures(feats.as_slice().into()), range.clone());
+                }
+            }
+            for (range, stack) in &resolved_styles.scripts {
+                b.push(FontFamily::from(stack.as_slice()), range.clone());
             }
             for (range, w) in weights {
                 b.push(StyleProperty::FontWeight(FontWeight::new(*w)), range.clone());
@@ -606,7 +683,7 @@ impl TextSystem {
                     vertical_align,
                 });
             }
-            let mut layout: Layout<Ink> = b.build(text);
+            let mut layout: Layout<Ink> = parley_engine::with_byte_order_ltr(byte_order, || b.build(text));
             break_lines(&mut layout);
             layout
         };

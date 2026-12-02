@@ -15,6 +15,7 @@ use crate::dev::mirror::{
     sync_generated_lockfile, sync_mirror, touch_bin_entries,
 };
 use crate::dev::proc::ChildGuard;
+use crate::dev::state::DevStateHandoff;
 use crate::glob;
 use crate::guard::{self, GuardOutcome};
 use crate::watch::{FileCache, Snapshot, diff_snapshots, scan_sources};
@@ -66,6 +67,13 @@ pub fn shell_quote_arg(arg: &str) -> String {
     out
 }
 
+/// The first app argument `dx serve --args` can't hand the app as it is: dx splits that string
+/// on whitespace without unquoting it, so an argument that is empty or holds whitespace would
+/// arrive dropped or in pieces. Every other argument, quotes and all, arrives intact.
+pub(crate) fn dx_unsplittable_arg(args: &[String]) -> Option<&str> {
+    args.iter().map(String::as_str).find(|a| a.is_empty() || a.chars().any(char::is_whitespace))
+}
+
 /// Joins arguments with POSIX shell quoting so `shell_words::split` recovers each token verbatim.
 pub fn shell_join(args: &[String]) -> String {
     args.iter()
@@ -111,6 +119,9 @@ pub fn classify_change(
         });
     }
 
+    // Decode and syntax-check every modified file first so a mid-save syntax error in one file
+    // always reports WaitForSyntax rather than degrading crate-wide const checks on another file.
+    let mut parsed_edits = Vec::with_capacity(diff.modified.len());
     for key in &diff.modified {
         let old_bytes = before.get(key).map(Vec::as_slice).unwrap_or(&[]);
         let new_bytes = after.get(key).map(Vec::as_slice).unwrap_or(&[]);
@@ -121,7 +132,37 @@ pub fn classify_change(
                 reason: format!("non-UTF-8 edit in {key}"),
             });
         };
-        match guard::check_edit(old_src, new_src) {
+        if let Err(err) = guard::contract(new_src) {
+            return Some(ChangeDecision::WaitForSyntax {
+                file: key.clone(),
+                error: err.to_string(),
+            });
+        }
+        if let Err(err) = guard::contract(old_src) {
+            return Some(ChangeDecision::WaitForSyntax {
+                file: key.clone(),
+                error: err.to_string(),
+            });
+        }
+        parsed_edits.push((key, old_src, new_src));
+    }
+
+    for (key, old_src, new_src) in &parsed_edits {
+        let mut other_sources = Vec::new();
+        for (other_key, bytes) in before {
+            if other_key != *key
+                && other_key.ends_with(".rs")
+                && let Ok(src) = std::str::from_utf8(bytes)
+            {
+                other_sources.push(src);
+            }
+        }
+        for (other_key, _, other_new) in &parsed_edits {
+            if other_key != key {
+                other_sources.push(*other_new);
+            }
+        }
+        match guard::check_edit_in_crate(old_src, new_src, other_sources) {
             GuardOutcome::Compatible => {}
             GuardOutcome::RestartNeeded => {
                 return Some(ChangeDecision::Restart {
@@ -132,7 +173,7 @@ pub fn classify_change(
             }
             GuardOutcome::SyntaxError(err) => {
                 return Some(ChangeDecision::WaitForSyntax {
-                    file: key.clone(),
+                    file: (*key).clone(),
                     error: err,
                 });
             }
@@ -240,6 +281,9 @@ pub fn build_dx_args_with_tty(
         args.push(format!("--cargo-args={}", shell_join(&cargo_args)));
     }
 
+    // dx splits `--args` on whitespace and doesn't unquote it, so the arguments go joined by
+    // spaces as they are: quoting them would hand the app the quotes. One that can't survive
+    // the split is refused before dx starts (`dx_unsplittable_arg`).
     if !cfg.app_args.is_empty() {
         args.push(format!("--args={}", cfg.app_args.join(" ")));
     }
@@ -327,6 +371,7 @@ where
     let mut cache = FileCache::default();
     let mut first_run = true;
     let mut clear_fingerprints_next = false;
+    let handoff = DevStateHandoff::from_env().ok();
 
     loop {
         if !first_run {
@@ -383,6 +428,9 @@ where
             .env("CARGO_TARGET_DIR", &target_dir)
             .env("RUNE_DEV_GUARDED", "1")
             .env("RUNE_HOT", "1");
+        if let Some(h) = &handoff {
+            h.apply_env(&mut cmd);
+        }
 
         let spawn_result = if interactive {
             ChildGuard::spawn_interactive(&mut cmd)
@@ -460,6 +508,11 @@ where
                 ChangeDecision::Restart { reason } => {
                     let changed_keys = diff_snapshots(&baseline, &current).all_changed();
                     clear_fingerprints_next = is_manifest_change(&changed_keys);
+                    // Give any app opted into `App::dev_state` a brief window to snapshot its
+                    // state before stopping `dx` and the app process group.
+                    if let Some(h) = &handoff {
+                        h.request_save();
+                    }
                     // Stop dx first so its TUI exits the alternate screen and restores terminal
                     // state before we print the restart reason on the main screen.
                     child.stop();

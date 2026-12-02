@@ -1,6 +1,7 @@
 //! Numeric parsing, formatting, clamping, and stepping rules for [`super::NumberField`].
 
 use super::NumberFieldState;
+use super::draft::{self, DraftEvent};
 
 /// Maximum decimal precision preserved when rounding or formatting.
 const MAX_DECIMALS: u8 = 12;
@@ -93,7 +94,11 @@ impl Spec {
     }
 
     pub(super) fn effective_number(&self, state: &NumberFieldState) -> Option<f64> {
-        parse_commit_number(&state.edit.text).or(state.value)
+        self.effective_number_raw(&state.edit.text, state.value)
+    }
+
+    pub(super) fn effective_number_raw(&self, text: &str, value: Option<f64>) -> Option<f64> {
+        parse_commit_number(text).or(value)
     }
 
     pub(super) fn at_min(&self, state: &NumberFieldState) -> bool {
@@ -107,49 +112,31 @@ impl Spec {
     /// Processes a live text edit without overwriting the user's in-progress text.
     /// Returns `Some(next)` when the accepted typed value changed.
     pub(super) fn apply_input_change(&self, state: &mut NumberFieldState) -> Option<Option<f64>> {
-        state.dirty = true;
-        match parse_draft(&state.edit.text, self.decimals) {
-            Draft::Empty => {
-                if self.allow_empty {
-                    state.invalid = false;
-                    if state.value.is_some() {
-                        state.value = None;
-                        return Some(None);
-                    }
-                } else {
-                    state.invalid = true;
-                }
-                None
-            }
-            Draft::Intermediate => {
-                state.invalid = false;
-                None
-            }
+        let (invalid, changed) = match parse_draft(&state.edit.text, self.decimals) {
+            Draft::Empty if self.allow_empty => (false, state.value.take().map(|_| None)),
+            Draft::Empty => (true, None),
+            Draft::Intermediate => (false, None),
             Draft::Number(v) => {
                 let v = normalize_zero(v);
                 if self.in_bounds(v) && fits_decimals(&state.edit.text, self.decimals) {
-                    state.invalid = false;
-                    if state.value != Some(v) {
-                        state.value = Some(v);
-                        return Some(Some(v));
-                    }
+                    let changed = state.value != Some(v);
+                    state.value = Some(v);
+                    (false, changed.then_some(Some(v)))
                 } else {
-                    state.invalid = true;
+                    (true, None)
                 }
-                None
             }
-            Draft::Invalid => {
-                state.invalid = true;
-                None
-            }
-        }
+            Draft::Invalid => (true, None),
+        };
+        draft::step(&mut state.draft, DraftEvent::Edited { invalid });
+        changed
     }
 
     /// Commits the current draft (on Enter with `force = true`, or on blur with `force = false`):
     /// clamps to bounds, rounds to `decimals`, reformats the text, or reverts invalid input to the
     /// last accepted value.
     pub(super) fn commit(&self, state: &mut NumberFieldState, force: bool) -> CommitOutcome {
-        if !force && !state.dirty && !state.invalid {
+        if draft::step(&mut state.draft, DraftEvent::CommitAsked { force }).is_empty() {
             return CommitOutcome { changed: None, committed: None };
         }
         let trimmed = state.edit.text.trim();
@@ -171,8 +158,7 @@ impl Spec {
         }
         let changed = (state.value != next).then_some(next);
         state.value = next;
-        state.invalid = false;
-        state.dirty = false;
+        draft::step(&mut state.draft, DraftEvent::Settled);
         CommitOutcome { changed, committed: Some(next) }
     }
 
@@ -198,8 +184,7 @@ impl Spec {
         }
         let changed = (state.value != Some(next)).then_some(Some(next));
         state.value = Some(next);
-        state.invalid = false;
-        state.dirty = false;
+        draft::step(&mut state.draft, DraftEvent::Settled);
         (changed, Some(next))
     }
 
@@ -215,9 +200,29 @@ impl Spec {
         }
         let changed = (state.value != Some(next)).then_some(Some(next));
         state.value = Some(next);
-        state.invalid = false;
-        state.dirty = false;
+        draft::step(&mut state.draft, DraftEvent::Settled);
         Some((changed, Some(next)))
+    }
+
+    /// Applies a scrubbed numeric value to `state`, updating the formatted display text and
+    /// settling any draft error.
+    pub(super) fn apply_scrub(&self, state: &mut NumberFieldState, value: f64) {
+        let value = normalize_zero(value);
+        let formatted = self.format(value);
+        if state.edit.text != formatted {
+            state.edit.replace_text(formatted);
+        }
+        state.value = Some(value);
+        draft::step(&mut state.draft, DraftEvent::Settled);
+    }
+
+    /// Restores the pre-scrub value and text after an Escape cancellation.
+    pub(super) fn restore_scrub(&self, state: &mut NumberFieldState, value: Option<f64>, text: String) {
+        if state.edit.text != text {
+            state.edit.replace_text(text);
+        }
+        state.value = value.filter(|v| v.is_finite()).map(normalize_zero);
+        draft::step(&mut state.draft, DraftEvent::Settled);
     }
 
     fn finalize(&self, v: f64) -> f64 {
@@ -312,7 +317,7 @@ fn fits_decimals(raw: &str, decimals: Option<u8>) -> bool {
     }
 }
 
-fn decimal_places(x: f64) -> u8 {
+pub(super) fn decimal_places(x: f64) -> u8 {
     if !x.is_finite() {
         return 0;
     }
@@ -325,6 +330,6 @@ fn decimal_places(x: f64) -> u8 {
     s.split_once('.').map_or(0, |(_, f)| f.len().min(usize::from(MAX_DECIMALS)) as u8)
 }
 
-fn step_precision(step: f64, base: f64) -> u8 {
+pub(super) fn step_precision(step: f64, base: f64) -> u8 {
     decimal_places(step).max(decimal_places(base)).min(MAX_DECIMALS)
 }

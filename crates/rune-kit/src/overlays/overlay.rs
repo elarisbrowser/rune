@@ -62,7 +62,8 @@ pub enum Placement {
 }
 
 impl Placement {
-    pub(crate) fn split(self) -> (Side, Align) {
+    /// Splits this placement into its primary [`Side`] and cross-axis [`Align`].
+    pub const fn split(self) -> (Side, Align) {
         match self {
             Placement::Top => (Side::Top, Align::Center),
             Placement::TopStart => (Side::Top, Align::Start),
@@ -77,6 +78,36 @@ impl Placement {
             Placement::RightStart => (Side::Right, Align::Start),
             Placement::RightEnd => (Side::Right, Align::End),
         }
+    }
+
+    /// Reconstructs a [`Placement`] from its [`Side`] and [`Align`].
+    pub const fn from_parts(side: Side, align: Align) -> Self {
+        match (side, align) {
+            (Side::Top, Align::Center) => Placement::Top,
+            (Side::Top, Align::Start) => Placement::TopStart,
+            (Side::Top, Align::End) => Placement::TopEnd,
+            (Side::Bottom, Align::Center) => Placement::Bottom,
+            (Side::Bottom, Align::Start) => Placement::BottomStart,
+            (Side::Bottom, Align::End) => Placement::BottomEnd,
+            (Side::Left, Align::Center) => Placement::Left,
+            (Side::Left, Align::Start) => Placement::LeftStart,
+            (Side::Left, Align::End) => Placement::LeftEnd,
+            (Side::Right, Align::Center) => Placement::Right,
+            (Side::Right, Align::Start) => Placement::RightStart,
+            (Side::Right, Align::End) => Placement::RightEnd,
+        }
+    }
+
+    /// Returns this placement flipped to the opposite side while preserving alignment.
+    pub const fn opposite_side(self) -> Self {
+        let (side, align) = self.split();
+        let opp = match side {
+            Side::Top => Side::Bottom,
+            Side::Bottom => Side::Top,
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+        };
+        Self::from_parts(opp, align)
     }
 }
 
@@ -94,20 +125,18 @@ fn anchor_origin(side: Side, align: Align) -> Vec2 {
     }
 }
 
-/// Positions `content` next to the element keyed `anchor` and gives it the overlay entrance:
-/// fade plus 0.96 scale from the trigger side.
-pub(crate) fn anchor_at(k: &Kit, content: El, anchor: &str, side: Side, align: Align, gap: f32) -> El {
+/// Positions `content` next to the element keyed `anchor` via [`El::anchored_fit`] (so
+/// overflowing overlays shrink inside the window) and gives it the overlay entrance: fade plus
+/// 0.96 scale from the trigger side on `motion`.
+pub(crate) fn anchor_at(motion: Spring, content: El, anchor: &str, side: Side, align: Align, gap: f32) -> El {
     fit(content, anchor, side, align, gap)
         .transition(Transition::scale_anchor(0.96, anchor_origin(side, align)))
-        .token_motion(k.motion.overlay)
+        .token_motion(motion)
 }
 
 pub(crate) fn anchor_with(motion: Spring, content: El, anchor: &str, placement: Placement, gap: f32) -> El {
     let (side, align) = placement.split();
-    content
-        .anchored(anchor, side, align, gap)
-        .transition(Transition::scale_anchor(0.96, anchor_origin(side, align)))
-        .token_motion(motion)
+    anchor_at(motion, content, anchor, side, align, gap)
 }
 
 /// A transparent full-window press target under an open overlay: pressing outside closes it.
@@ -183,6 +212,7 @@ fn mount_dismiss(dismiss: Option<(El, Modal)>, layer: &mut Vec<El>) -> Option<Mo
 
 /// Mounts a modal dismissal's scrim, applies its modal trap to `surface`, and pushes the surface
 /// anchored with [`super::popover::anchored`] (instant open, fade close).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn push_anchored_modal(
     k: &Kit,
     layer: &mut Vec<El>,
@@ -191,9 +221,13 @@ pub(crate) fn push_anchored_modal(
     anchor: &str,
     placement: Placement,
     gutter: f32,
+    wheel_outside: bool,
 ) {
     if let Some(modal) = mount_dismiss(dismiss, layer) {
         surface = modal(surface);
+        if wheel_outside {
+            surface = surface.modal_wheel_outside(true);
+        }
     }
     layer.push(super::popover::anchored(k, surface, anchor, placement, gutter));
 }
@@ -217,7 +251,7 @@ pub(crate) fn push_raised_anchored(
         layer.push(s);
     }
     let surface = raised_with(k, content, k.radius.md, backdrop.0, backdrop.1);
-    layer.push(anchor_at(k, surface, anchor, side, align, gutter));
+    layer.push(anchor_at(k.motion.overlay, surface, anchor, side, align, gutter));
 }
 
 /// `Popover::new("share").trigger(button).title("Share").open(s.open).build(&kit, &mut layer)`.
@@ -238,8 +272,11 @@ pub struct Popover {
     width: Option<f32>,
     backdrop_blur: Option<f32>,
     surface_fill: Option<Color>,
+    modal_wheel_outside: bool,
     close: Acts,
     dismiss: Option<El>,
+    /// Escape's close (`El::on_escape`), from `on_close`.
+    escape: Option<Box<dyn FnOnce(El) -> El>>,
 }
 
 impl Popover {
@@ -258,8 +295,10 @@ impl Popover {
             width: None,
             backdrop_blur: None,
             surface_fill: None,
+            modal_wheel_outside: false,
             close: Acts::default(),
             dismiss: None,
+            escape: None,
         }
     }
     pub fn trigger(mut self, t: El) -> Self {
@@ -319,9 +358,12 @@ impl Popover {
         self.width = Some(w);
         self
     }
-    /// Close requests: the close button and presses outside.
+    /// Close requests: the close button and presses outside, and Escape when the kit asks
+    /// ([`Kit::popover_escape`]).
     pub fn on_close<S: 'static>(mut self, f: impl Fn(&mut S) + Clone + 'static) -> Self {
         self.dismiss = Some(scrim(scrim_key(&self.key), f.clone()));
+        let escape = f.clone();
+        self.escape = Some(Box::new(move |e: El| e.on_escape(move |s: &mut S, _: &mut Tx| escape(s))));
         self.close.press(f);
         self
     }
@@ -340,9 +382,28 @@ impl Popover {
     /// ```
     pub fn on_close_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         let f = Rc::new(f);
-        let outside = f.clone();
+        let (outside, escape) = (f.clone(), f.clone());
         self.dismiss = Some(scrim_tx(scrim_key(&self.key), move |s: &mut S, tx: &mut Tx| outside(s, tx)));
+        self.escape = Some(Box::new(move |e: El| e.on_escape(move |s: &mut S, tx: &mut Tx| escape(s, tx))));
         self.close.press_tx(move |s: &mut S, tx: &mut Tx| f(s, tx));
+        self
+    }
+    /// Dismisses the popover on a non-momentum wheel event outside its surface and forwards that
+    /// wheel to what lies beneath (matching [`El::modal_wheel_outside`](rune::El::modal_wheel_outside)).
+    ///
+    /// Off by default (`false`): outside wheels are swallowed by the dismiss scrim. Requires
+    /// [`Self::on_close`] or [`Self::on_close_tx`] (in any order). Wheels inside the popover
+    /// continue scrolling the popover's own content without dismissing it.
+    ///
+    /// ```
+    /// # use rune_kit::Popover;
+    /// # struct App { open: bool }
+    /// let _popover = Popover::new("share")
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .modal_wheel_outside(true);
+    /// ```
+    pub fn modal_wheel_outside(mut self, enabled: bool) -> Self {
+        self.modal_wheel_outside = enabled;
         self
     }
 
@@ -390,11 +451,15 @@ impl Popover {
             );
         }
         content = content.child(col().key("body").padding(self.padding).shrink().min_h(0.0).children(self.body));
+        if let Some(escape) = self.escape.filter(|_| k.popover_escape) {
+            content = escape(content);
+        }
         let (side, align) = self.placement.split();
+        let dismiss = self.dismiss.map(|s| if self.modal_wheel_outside { s.wheel_dismiss_below(true) } else { s });
         push_raised_anchored(
             k,
             layer,
-            self.dismiss,
+            dismiss,
             content,
             &anchor_key,
             side,
@@ -706,57 +771,5 @@ impl Tooltip {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn all_twelve_placements_split_to_side_and_align() {
-        let cases = [
-            (Placement::Top, (Side::Top, Align::Center), Vec2::new(0.5, 1.0)),
-            (Placement::TopStart, (Side::Top, Align::Start), Vec2::new(0.0, 1.0)),
-            (Placement::TopEnd, (Side::Top, Align::End), Vec2::new(1.0, 1.0)),
-            (Placement::Bottom, (Side::Bottom, Align::Center), Vec2::new(0.5, 0.0)),
-            (Placement::BottomStart, (Side::Bottom, Align::Start), Vec2::new(0.0, 0.0)),
-            (Placement::BottomEnd, (Side::Bottom, Align::End), Vec2::new(1.0, 0.0)),
-            (Placement::Left, (Side::Left, Align::Center), Vec2::new(1.0, 0.5)),
-            (Placement::LeftStart, (Side::Left, Align::Start), Vec2::new(1.0, 0.0)),
-            (Placement::LeftEnd, (Side::Left, Align::End), Vec2::new(1.0, 1.0)),
-            (Placement::Right, (Side::Right, Align::Center), Vec2::new(0.0, 0.5)),
-            (Placement::RightStart, (Side::Right, Align::Start), Vec2::new(0.0, 0.0)),
-            (Placement::RightEnd, (Side::Right, Align::End), Vec2::new(0.0, 1.0)),
-        ];
-        for (placement, expected_split, expected_origin) in cases {
-            let (side, align) = placement.split();
-            assert_eq!((side, align), expected_split, "{placement:?}");
-            assert_eq!(anchor_origin(side, align), expected_origin, "{placement:?}");
-        }
-    }
-
-    #[test]
-    fn overlay_key_helpers_and_layer_order_stay_canonical() {
-        assert_eq!(trigger_key("menu"), "menu-trigger");
-        assert_eq!(scrim_key("menu"), "menu-scrim");
-        assert_eq!(content_key("menu"), "menu-content");
-
-        let k = Kit::neutral(true);
-        let mut layer = Vec::new();
-        let s = scrim(scrim_key("p"), |_: &mut ()| {});
-        push_raised_anchored(&k, &mut layer, Some(s), col().key(content_key("p")), "p-trigger", Side::Bottom, Align::Start, 4.0, (None, None));
-        assert_eq!(layer.len(), 2, "scrim mounts before anchored surface");
-
-        let mut tx_layer = Vec::new();
-        let s_tx = scrim_tx(scrim_key("ptx"), |_: &mut (), _: &mut Tx| {});
-        push_raised_anchored(&k, &mut tx_layer, Some(s_tx), col().key(content_key("ptx")), "ptx-trigger", Side::Bottom, Align::Start, 4.0, (None, None));
-        assert_eq!(tx_layer.len(), 2, "scrim_tx mounts before anchored surface");
-
-        let mut modal_layer = Vec::new();
-        let d = dismissal(scrim_key("m"), |_: &mut ()| {});
-        push_anchored_modal(&k, &mut modal_layer, Some(d), col().key("m-menu"), "m-trigger", Placement::BottomStart, 6.0);
-        assert_eq!(modal_layer.len(), 2, "modal scrim mounts before anchored modal surface");
-
-        let mut modal_tx_layer = Vec::new();
-        let d_tx = dismissal_tx(scrim_key("mtx"), |_: &mut (), _: &mut Tx| {});
-        push_anchored_modal(&k, &mut modal_tx_layer, Some(d_tx), col().key("mtx-menu"), "mtx-trigger", Placement::LeftStart, 6.0);
-        assert_eq!(modal_tx_layer.len(), 2, "modal dismissal_tx scrim mounts before anchored modal surface");
-    }
-}
+#[path = "overlay_tests.rs"]
+mod tests;

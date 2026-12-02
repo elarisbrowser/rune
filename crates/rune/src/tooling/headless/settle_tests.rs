@@ -99,7 +99,7 @@ fn settle_delivers_on_layout_and_on_layout_tx_at_zero_dt() {
     assert_eq!(rect_of(&rt, "badge-2").unwrap()[2], 0.0);
 
     let (passes, _) = run_settle(&mut rt);
-    assert!(passes >= 1 && passes <= SETTLE_PASSES, "expected 1..={SETTLE_PASSES} passes, got {passes}");
+    assert!((1..=SETTLE_PASSES).contains(&passes), "expected 1..={SETTLE_PASSES} passes, got {passes}");
     assert_eq!(rt.clock, 0.0, "settle passes must not advance virtual time");
     assert_eq!(rect_of(&rt, "derived").unwrap()[2], 100.0, "on_layout updated derived width");
     assert_eq!(rt.state.row_heights, [20.0, 40.0, 60.0], "virtual_rows on_layout_tx heights settled");
@@ -439,13 +439,13 @@ fn settle_ready_waits_for_background_update_and_records_settled_status() {
     let app = App::new(spec).settle_ready(std::time::Duration::from_secs(2), move |s| {
         if !kicked {
             kicked = true;
-            let _ = kick_tx.send(());
+            kick_tx.send(()).ok();
         }
         s.loaded
     });
     let handle = app.handle();
     let worker = std::thread::spawn(move || {
-        let _ = kick_rx.recv();
+        kick_rx.recv().ok();
         std::thread::sleep(std::time::Duration::from_millis(25));
         handle.update(|s, _| s.loaded = true);
     });
@@ -505,7 +505,7 @@ fn settle_ready_waits_for_background_work_drained_by_poll() {
     let done = Arc::new(AtomicBool::new(false));
     let done_bg = done.clone();
     let worker = std::thread::spawn(move || {
-        let _ = kick_rx.recv();
+        kick_rx.recv().ok();
         std::thread::sleep(std::time::Duration::from_millis(20));
         done_bg.store(true, Ordering::Release);
     });
@@ -518,7 +518,7 @@ fn settle_ready_waits_for_background_work_drained_by_poll() {
         .settle_ready(std::time::Duration::from_secs(2), move |s| {
             if !kicked {
                 kicked = true;
-                let _ = kick_tx.send(());
+                kick_tx.send(()).ok();
             }
             s.rendered
         });
@@ -551,7 +551,7 @@ fn settle_ready_bounds_wait_and_reports_timeout_in_tree_and_skips_without_flag()
     let timed_tree = dir.join("timed.json");
     let spec = AppSpec::new("settle-timeout", (32.0, 32.0), || (), |_, _| el().key("waiting").w(10.0).h(10.0));
     let app = App::new(spec).settle_ready(std::time::Duration::from_millis(25), |_| false);
-    let started = std::time::Instant::now();
+    let started = crate::time::now();
     crate::tooling::headless(app, crate::tooling::Args::parse_from(vec![
         "--tree".into(), timed_tree.to_string_lossy().into_owned(),
         "--scale".into(), "1".into(),

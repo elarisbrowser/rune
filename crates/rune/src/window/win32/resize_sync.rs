@@ -11,8 +11,8 @@
 //! `DXGI_SWAP_EFFECT_DISCARD` copy-model HWND swap chain presented inside `WM_PAINT`
 //! (`BeginPaint`/`EndPaint`), with zero presents to the hidden D3D12 composition swap chain
 //! during the drag. On `WM_EXITSIZEMOVE`, one normal D3D12 flip-model frame is presented and
-//! completed before re-attaching DirectComposition and releasing all drag textures and the D3D11
-//! swap chain.
+//! completed before re-attaching DirectComposition and releasing all drag GPU resources (shared
+//! textures, D3D11 copy-model swap chain, shared fences, and the D3D11 device).
 
 use winit::dpi::PhysicalSize;
 use winit::event_loop::ActiveEventLoop;
@@ -30,6 +30,8 @@ mod tests;
 
 use frame::DragFramePhase;
 use gpu::{DragDevice, DragSeam, DragSlot, DragTargetRing, SharedDragTarget};
+#[cfg(test)]
+pub(crate) use machine::DETACH_DWM_FRAMES;
 pub(crate) use machine::{Effect, Eligibility, Event, State, step, valid_rects};
 use present::{DxgiDragSwapChain, Win32DragSeam};
 
@@ -42,22 +44,31 @@ use crate::window::host::stepping::FrameMove;
 use crate::window::surface::{configure, drawable_size, max_surface_dim};
 use crate::window::win32::handover::SurfaceMode;
 
-/// Per-window synchronized drag resize state and lazily created D3D11/shared-texture resources.
+/// Transient D3D11/shared-texture GPU resources owned strictly for the duration of one resize
+/// drag and dropped as a unit once steady-state DirectComposition presentation resumes.
 ///
-/// Fields drop in declaration order: the copy-model swap chain and shared texture ring drop
-/// before the D3D11 device they were opened on.
+/// Fields drop in declaration order: the copy-model swap chain and shared render-target ring drop
+/// before the D3D11 device they were opened on, and `DragDevice::drop` flushes and trims DXGI so
+/// idle windows retain zero D3D11 memory.
+struct ActiveDragGpu {
+    swap_chain: Option<DxgiDragSwapChain>,
+    ring: DragTargetRing,
+    device: DragDevice,
+}
+
+/// Per-window synchronized drag resize state and transient active-drag GPU resources.
 #[derive(Default)]
 pub(in crate::window) struct DragResizeSync {
     state: State,
     seq: Seq,
-    swap_chain: Option<DxgiDragSwapChain>,
-    ring: DragTargetRing,
-    device: Option<DragDevice>,
+    gpu: Option<ActiveDragGpu>,
     dcomp_detached: bool,
     /// Hidden D3D12 swap-chain size at the start of the active drag, restored on mid-drag
     /// fallback so `Win::resize_surface` never skips `ResizeBuffers`.
     surface_size_before_drag: Option<(u32, u32)>,
     logged_error: bool,
+    #[cfg(test)]
+    device_creations: u64,
 }
 
 impl DragResizeSync {
@@ -82,6 +93,26 @@ impl DragResizeSync {
         self.state.deadline()
     }
 
+    /// Whether an existing active drag D3D11 device is stale or mismatched against `device` and
+    /// must be replaced (so any swap chain opened on it drops first).
+    pub(super) fn has_stale_device(&self, device: &wgpu::Device) -> bool {
+        self.gpu.as_ref().is_some_and(|g| !g.device.matches(device))
+    }
+
+    /// Temporarily removes the active copy-model swap chain so `Win32DragSeam` can borrow it
+    /// alongside `&mut DragResizeSync`.
+    fn take_swap_chain(&mut self) -> Option<DxgiDragSwapChain> {
+        self.gpu.as_mut().and_then(|g| g.swap_chain.take())
+    }
+
+    /// Returns the copy-model swap chain to the active drag GPU bundle (or drops it if the bundle
+    /// was already released).
+    fn put_swap_chain(&mut self, swap_chain: Option<DxgiDragSwapChain>) {
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.swap_chain = swap_chain;
+        }
+    }
+
     /// Ensures a live D3D11 device matching `device` and acquires the next capacited shared
     /// texture slot covering `(size, format)`.
     pub(super) fn ensure_gpu_target(
@@ -91,44 +122,62 @@ impl DragResizeSync {
         format: wgpu::TextureFormat,
         exact: bool,
     ) -> Result<(&mut DragDevice, usize, &DragSlot), String> {
-        if self.device.as_ref().is_none_or(|d| !d.matches(device)) {
-            self.swap_chain = None;
-            self.ring.release();
-            self.device = Some(DragDevice::for_wgpu(device)?);
+        if self.gpu.as_ref().is_none_or(|g| !g.device.matches(device)) {
+            // Drop any prior swap chain, ring, and D3D11 device before creating a replacement.
+            self.gpu = None;
+            let drag_device = DragDevice::for_wgpu(device)?;
+            #[cfg(test)]
+            { self.device_creations += 1; }
+            self.gpu = Some(ActiveDragGpu {
+                swap_chain: None,
+                ring: DragTargetRing::default(),
+                device: drag_device,
+            });
         }
-        let drag = self.device.as_mut().ok_or("drag device missing")?;
-        let (idx, slot) = self.ring.acquire_slot(device, drag, size, format, exact)?;
-        Ok((drag, idx, slot))
+        let gpu = self.gpu.as_mut().ok_or("drag device missing")?;
+        let (idx, slot) = gpu.ring.acquire_slot(device, &gpu.device, size, format, exact)?;
+        Ok((&mut gpu.device, idx, slot))
     }
 
     /// Borrows the live D3D11 device and slot `idx` simultaneously for encode/present.
     pub(super) fn borrow_slot(&mut self, idx: usize) -> Result<(&mut DragDevice, &SharedDragTarget), String> {
-        let drag = self.device.as_mut().ok_or("drag device missing")?;
-        let slot = self.ring.slot(idx).ok_or("shared drag target missing")?;
-        Ok((drag, &slot.target))
+        let gpu = self.gpu.as_mut().ok_or("drag device missing")?;
+        let slot = gpu.ring.slot(idx).ok_or("shared drag target missing")?;
+        Ok((&mut gpu.device, &slot.target))
     }
 
     /// Records the D3D11 release-fence value after presenting slot `idx`.
     pub(super) fn note_slot_release(&mut self, idx: usize, release_value: u64) {
-        self.ring.note_release(idx, release_value);
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.ring.note_release(idx, release_value);
+        }
     }
 
-    /// Frees transient drag resources (the copy-model swap chain and shared render-target
-    /// textures) while keeping the lazily created D3D11 device for subsequent drags on the same
-    /// live adapter.
+    /// Frees all per-drag GPU resources (the copy-model swap chain, shared render-target ring,
+    /// shared fences, and lazily created D3D11 device) so idle windows retain zero drag memory.
     pub(super) fn release_drag_resources(&mut self) {
-        self.swap_chain = None;
-        self.ring.release();
+        self.gpu = None;
         self.surface_size_before_drag = None;
     }
 
-    /// Drops the D3D11 device and all resources opened on it (used after D3D12 device loss or
-    /// window destruction).
-    pub(super) fn drop_d3d11_device(&mut self) {
-        self.swap_chain = None;
-        self.ring.release();
-        self.surface_size_before_drag = None;
-        self.device = None;
+    #[cfg(test)]
+    pub(super) fn has_device(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn ring_is_empty(&self) -> bool {
+        self.gpu.as_ref().is_none_or(|g| g.ring.is_empty())
+    }
+
+    #[cfg(test)]
+    pub(super) fn ring_allocations(&self) -> u64 {
+        self.gpu.as_ref().map_or(0, |g| g.ring.allocations)
+    }
+
+    #[cfg(test)]
+    pub(super) fn ring_capacity(&self) -> Option<(u32, u32)> {
+        self.gpu.as_ref().and_then(|g| g.ring.capacity())
     }
 
     /// Logs the first fallback error once per window so a broken driver never spams stderr.
@@ -172,7 +221,7 @@ impl Host {
             .is_some_and(|(gpu, _)| gpu.adapter.get_info().device_type != wgpu::DeviceType::Cpu);
         let srgb_blend = self.app.rt().srgb_blend();
         let supported_format = self.win.as_ref().is_some_and(|w| {
-            let fmt = if srgb_blend { w.config.format.remove_srgb_suffix() } else { w.config.format };
+            let fmt = crate::window::blend_target(w.config.format, srgb_blend);
             gpu::dxgi_format_for(fmt).is_ok()
         });
         Eligibility {
@@ -373,13 +422,16 @@ impl Host {
                 if let Some(w) = self.win.as_mut()
                     && let Some(hwnd) = crate::platform::win32::hwnd(&w.window)
                 {
+                    let mut swap_chain = w.native.resize_sync.take_swap_chain();
                     let mut seam = Win32DragSeam {
                         hwnd,
                         handover: w.native.mode.handover(),
-                        swap_chain: &mut w.native.resize_sync.swap_chain,
+                        swap_chain: &mut swap_chain,
                         dcomp_detached: &mut w.native.resize_sync.dcomp_detached,
                     };
-                    if let Err(err) = seam.attach_dcomp() {
+                    let res = seam.attach_dcomp();
+                    w.native.resize_sync.put_swap_chain(swap_chain);
+                    if let Err(err) = res {
                         w.native.resize_sync.log_error_once(&err);
                     }
                 }
@@ -387,10 +439,11 @@ impl Host {
             Effect::ReleaseDragResources => {
                 if let Some(w) = self.win.as_mut() {
                     if let Some(hwnd) = crate::platform::win32::hwnd(&w.window) {
+                        let mut swap_chain = w.native.resize_sync.take_swap_chain();
                         let mut seam = Win32DragSeam {
                             hwnd,
                             handover: w.native.mode.handover(),
-                            swap_chain: &mut w.native.resize_sync.swap_chain,
+                            swap_chain: &mut swap_chain,
                             dcomp_detached: &mut w.native.resize_sync.dcomp_detached,
                         };
                         seam.set_valid_rects_active(false);
@@ -398,14 +451,14 @@ impl Host {
                     }
                     w.native.resize_sync.release_drag_resources();
                 }
-            }
-            Effect::DropD3d11Device => {
-                if let Some(w) = self.win.as_mut() {
-                    if let Some(hwnd) = crate::platform::win32::hwnd(&w.window) {
-                        crate::platform::win32::set_resize_sync_active(hwnd, false);
-                    }
-                    w.native.resize_sync.drop_d3d11_device();
+                if let Some((gpu, _)) = self.gpu.as_ref()
+                    && !gpu.is_lost()
+                {
+                    // Reclaim dropped shared D3D12 textures immediately instead of retaining them
+                    // in wgpu's deferred-destroy queue while the window sits idle.
+                    rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
                 }
+                self.sync_modal_tick();
             }
         }
     }
@@ -450,22 +503,19 @@ impl Host {
         let Some(hwnd) = crate::platform::win32::hwnd(&w.window) else {
             return Err("window has no Win32 HWND".into());
         };
+        let mut swap_chain = w.native.resize_sync.take_swap_chain();
         let mut seam = Win32DragSeam {
             hwnd,
             handover: w.native.mode.handover(),
-            swap_chain: &mut w.native.resize_sync.swap_chain,
+            swap_chain: &mut swap_chain,
             dcomp_detached: &mut w.native.resize_sync.dcomp_detached,
         };
-        seam.detach_dcomp()
+        let res = seam.detach_dcomp();
+        w.native.resize_sync.put_swap_chain(swap_chain);
+        res
     }
 
-    fn sync_drag_tick_timer(&self, animating: bool) {
-        let Some(w) = self.win.as_ref() else { return };
-        let Some(hwnd) = crate::platform::win32::hwnd(&w.window) else { return };
-        let wanted = w.native.resize_sync.is_dragging()
-            && (w.native.resize_sync.is_priming() || animating);
-        crate::platform::win32::set_resize_sync_tick(hwnd, wanted);
-    }
+
 
     fn reconfigure_surface_after_redraw_fallback(&mut self, prev_surface_size: Option<(u32, u32)>) {
         let Some(l) = self.win.as_mut() else { return };
@@ -503,7 +553,7 @@ impl Host {
                     return false;
                 };
                 self.drive_resize_sync(Event::DragStarted { size, dwm_frame });
-                self.sync_drag_tick_timer(outcome.animating);
+                self.sync_modal_tick();
                 true
             }
             Err(err) => {
@@ -560,7 +610,7 @@ impl Host {
                         return false;
                     }
                 }
-                self.sync_drag_tick_timer(outcome.animating);
+                self.sync_modal_tick();
                 true
             }
             Err(err) => {
@@ -593,6 +643,7 @@ impl Host {
             }
         }
         l.request_redraw();
+        self.sync_modal_tick();
     }
 }
 

@@ -281,7 +281,7 @@ fn headless_overlay_host_seam_proves_zero_flash_first_show_live_resize_prewarm_a
         s.rows = 5;
         s.label = "Longer candidate entry".into();
     });
-    let updates = std::mem::take(&mut *overlay.shared.updates.lock().unwrap());
+    let updates = overlay.shared.updates.lock().unwrap().take();
     overlay.apply_wake(false, updates);
     overlay.fit_for_show();
     let show_size = overlay.core.at.size;
@@ -425,6 +425,7 @@ fn cpu_layered_engine_atomically_resizes_and_shrinks_fitted_overlay_dib() {
 
 #[test]
 fn pre_show_measure_sets_planned_renderer_kind_and_fixed_width_change_remeasures_wrapped_height() {
+    #[allow(clippy::ptr_arg, reason = "the view's state type is the signature's, by reference")]
     fn branching_view(text_str: &String, cx: &mut Cx<String>) -> El {
         let extra = if cx.renderer_kind().is_cpu() { 30.0 } else { 0.0 };
         col().padding(8.0).child(text(text_str.clone()).wrap()).child(el().size(10.0, 20.0 + extra))
@@ -522,4 +523,209 @@ fn target_area_uses_work_area_for_edge_and_full_display_for_rect() {
         resolve_content_size(rect_capped, rect, (320.0, 100.0), (320.0, 2000.0), rect_area, 1.0, 8192),
         (320.0, 1032.0),
     );
+}
+
+#[test]
+fn wayland_layer_fit_and_fit_height_grow_and_shrink_rescale_swapchain_after_configure() {
+    fn toggle_card(rows: &usize, _: &mut Cx<usize>) -> El {
+        let mut card = col().w(300.0).padding(16.0).gap(8.0).child(el().size(268.0, 32.0));
+        for i in 0..*rows {
+            card = card.child(el().key(format!("row-{i}")).size(268.0, 24.0));
+        }
+        col().w(320.0).padding(10.0).child(card)
+    }
+
+    for mode in [ContentSizing::Fit, ContentSizing::FitHeight] {
+        for scale in [1.0f32, 2.0f32] {
+            let spec = crate::tooling::AppSpec::new("host", (320.0, 120.0), || (), |_, _| el());
+            let (mut overlay, _) = crate::overlay::app::Overlay::new(
+                OverlaySpec::new("repro-3100", (320.0, 100.0), toggle_card)
+                    .options(OverlayOptions::default())
+                    .sizing(mode)
+                    .max_size((320.0, 500.0)),
+                0usize,
+                &spec,
+            );
+            overlay.rt.wall_start = None;
+            overlay.core.last_work_area = Some((1920.0, 1080.0));
+            overlay.rt.set_viewport((320.0, 100.0), scale);
+            overlay.fit_for_show();
+
+            // Simulate initial configure and GPU attach at the collapsed size.
+            let collapsed = overlay.core.at.size;
+            let mut swapchain_px = crate::overlay::surface::overlay_rescale_size(collapsed, scale, 8192);
+            overlay.rt.set_viewport(collapsed, scale);
+            overlay.rt.frame(0.0);
+            overlay.presence = Presence::Shown { occluded: false };
+            assert!(overlay.core.take_live_fit_resize(overlay.rt.core_mut()).is_none());
+
+            // 1. Expand: 0 -> 6 rows.
+            overlay.rt.update(|rows, _| *rows = 6);
+            overlay.rt.frame(0.0);
+            let grown = overlay
+                .core
+                .take_live_fit_resize(overlay.rt.core_mut())
+                .expect("expanding rows must request a content resize");
+            assert!(grown.1 > collapsed.1 + 100.0, "mode={mode:?} scale={scale}: grown={grown:?} collapsed={collapsed:?}");
+
+            let (action, commit_target) = plan_wayland_content_resize(
+                &mut overlay.core.wayland_resize,
+                overlay.core.at.size,
+                grown,
+            );
+            assert_eq!(action, WaylandContentResize::Hold);
+            let target = commit_target.expect("grow must commit new target size");
+            assert_eq!(overlay.core.at.size, collapsed, "at.size must stay at the live size until configure");
+            assert!(overlay.core.wayland_resize.is_pending());
+
+            // Compositor echoes the exact requested size in configure(w, h).
+            let configured = apply_wayland_configure(
+                &mut overlay.core.wayland_resize,
+                target,
+                overlay.core.at.size,
+                overlay.rt.core().window_viewport(),
+                Some(swapchain_px),
+                scale,
+                8192,
+            )
+            .expect("configure must emit ApplyConfigured");
+            assert!(!overlay.core.wayland_resize.is_pending());
+            assert_eq!(configured.size, (target.0 as f32, target.1 as f32));
+            assert!(configured.needs_rescale, "matching configure must rescale the swapchain (mode={mode:?}, scale={scale})");
+
+            // Apply the rescale as gate() does.
+            overlay.core.at.size = configured.size;
+            swapchain_px = crate::overlay::surface::overlay_rescale_size(configured.size, scale, 8192);
+            overlay.rt.set_viewport(configured.size, scale);
+            assert_eq!(swapchain_px, ((target.0 as f32 * scale) as u32, (target.1 as f32 * scale) as u32));
+            assert_eq!(overlay.rt.core().window_viewport(), configured.size);
+
+            // 2. Shrink back: 6 -> 0 rows.
+            overlay.rt.update(|rows, _| *rows = 0);
+            overlay.rt.frame(0.0);
+            let shrunk = overlay
+                .core
+                .take_live_fit_resize(overlay.rt.core_mut())
+                .expect("collapsing rows must request a shrink resize");
+            assert!(shrunk.1 < configured.size.1 - 100.0, "mode={mode:?} scale={scale}: shrunk={shrunk:?}");
+
+            let (action, commit_target) = plan_wayland_content_resize(
+                &mut overlay.core.wayland_resize,
+                overlay.core.at.size,
+                shrunk,
+            );
+            assert_eq!(action, WaylandContentResize::Hold);
+            let shrink_target = commit_target.expect("shrink must commit smaller target size");
+            assert_eq!(overlay.core.at.size, configured.size, "at.size must stay at expanded size until configure");
+
+            let configured_back = apply_wayland_configure(
+                &mut overlay.core.wayland_resize,
+                shrink_target,
+                overlay.core.at.size,
+                overlay.rt.core().window_viewport(),
+                Some(swapchain_px),
+                scale,
+                8192,
+            )
+            .expect("shrink configure must emit ApplyConfigured");
+            assert!(configured_back.needs_rescale, "shrink configure must rescale the swapchain (mode={mode:?}, scale={scale})");
+            assert_eq!(configured_back.size, (shrink_target.0 as f32, shrink_target.1 as f32));
+
+            let shrunk_px = crate::overlay::surface::overlay_rescale_size(configured_back.size, scale, 8192);
+            assert!(shrunk_px.1 < swapchain_px.1, "swapchain height must shrink back down");
+        }
+    }
+}
+
+#[test]
+fn wayland_layer_configure_handles_zero_axes_clamping_swapchain_mismatch_and_integer_noop() {
+    // 1. Compositor replies configure(0, 0) ("client decides"): resolves to pending target and rescales.
+    let mut state = WaylandResize::Ready;
+    let (action, commit) = plan_wayland_content_resize(&mut state, (320.0, 80.0), (320.0, 260.0));
+    assert_eq!((action, commit), (WaylandContentResize::Hold, Some((320, 260))));
+    let cfg = apply_wayland_configure(&mut state, (0, 0), (320.0, 80.0), (320.0, 80.0), Some((320, 80)), 1.0, 8192).unwrap();
+    assert_eq!(cfg, WaylandConfiguredSize { size: (320.0, 260.0), needs_rescale: true });
+
+    // 2. Compositor clamps requested height (260 -> 200): rescales to the clamped size.
+    let (action, commit) = plan_wayland_content_resize(&mut state, (320.0, 80.0), (320.0, 260.0));
+    assert_eq!((action, commit), (WaylandContentResize::Hold, Some((320, 260))));
+    let cfg = apply_wayland_configure(&mut state, (320, 200), (320.0, 80.0), (320.0, 80.0), Some((320, 80)), 1.0, 8192).unwrap();
+    assert_eq!(cfg, WaylandConfiguredSize { size: (320.0, 200.0), needs_rescale: true });
+
+    // 3. Compositor keeps the old size while viewport and swapchain already match: no redundant rescale.
+    let (action, commit) = plan_wayland_content_resize(&mut state, (320.0, 80.0), (320.0, 260.0));
+    assert_eq!((action, commit), (WaylandContentResize::Hold, Some((320, 260))));
+    let cfg = apply_wayland_configure(&mut state, (320, 80), (320.0, 80.0), (320.0, 80.0), Some((320, 80)), 1.0, 8192).unwrap();
+    assert_eq!(cfg, WaylandConfiguredSize { size: (320.0, 80.0), needs_rescale: false });
+
+    // 4. Defense-in-depth: even if current_size already equals configured size, a stale swapchain
+    //    or viewport still forces needs_rescale = true.
+    let stale_swapchain = apply_wayland_configure(&mut state, (320, 260), (320.0, 260.0), (320.0, 260.0), Some((320, 80)), 1.0, 8192).unwrap();
+    assert!(stale_swapchain.needs_rescale, "stale swapchain must force rescale");
+    let stale_viewport = apply_wayland_configure(&mut state, (320, 260), (320.0, 260.0), (320.0, 80.0), Some((320, 260)), 1.0, 8192).unwrap();
+    assert!(stale_viewport.needs_rescale, "stale runtime viewport must force rescale");
+
+    // 5. HiDPI fractional height rounding to the already-configured integer layer size is a no-op
+    //    when Ready (never enters PendingConfigure or holds waiting for a configure that may never come).
+    let (action, commit) = plan_wayland_content_resize(&mut state, (320.0, 101.0), (320.0, 100.5));
+    assert_eq!((action, commit), (WaylandContentResize::Unchanged, None));
+    assert!(!state.is_pending());
+}
+
+#[test]
+fn wayland_layer_configure_with_fractional_scale_matches_exact_pixel_buffer_size() {
+    use crate::platform::layer_shell_machine::scale::SurfaceScale;
+
+    let mut state = WaylandResize::Ready;
+    // 1.5x (180/120) on 1241x40 -> exact 1862x60 buffer requires no rescale when already matched.
+    let ok = apply_wayland_configure_with_scale(
+        &mut state,
+        (1241, 40),
+        (1241.0, 40.0),
+        (1241.0, 40.0),
+        Some((1862, 60)),
+        SurfaceScale::Fractional(180),
+        8192,
+    )
+    .unwrap();
+    assert_eq!(ok, WaylandConfiguredSize { size: (1241.0, 40.0), needs_rescale: false });
+
+    // Stale 2x buffer (2482x80) at 1.5x forces a rescale down to 1862x60.
+    let stale = apply_wayland_configure_with_scale(
+        &mut state,
+        (1241, 40),
+        (1241.0, 40.0),
+        (1241.0, 40.0),
+        Some((2482, 80)),
+        SurfaceScale::Fractional(180),
+        8192,
+    )
+    .unwrap();
+    assert_eq!(stale, WaylandConfiguredSize { size: (1241.0, 40.0), needs_rescale: true });
+
+    // 1.25x (150/120) on 1241x40 -> exact 1551x50 buffer.
+    let s125 = apply_wayland_configure_with_scale(
+        &mut state,
+        (1241, 40),
+        (1241.0, 40.0),
+        (1241.0, 40.0),
+        Some((1551, 50)),
+        SurfaceScale::Fractional(150),
+        8192,
+    )
+    .unwrap();
+    assert_eq!(s125, WaylandConfiguredSize { size: (1241.0, 40.0), needs_rescale: false });
+
+    // Non-terminating 7/6 (140/120) on 15x15 -> exact 18x18 (not 17x17 from f32 drift).
+    let s76 = apply_wayland_configure_with_scale(
+        &mut state,
+        (15, 15),
+        (15.0, 15.0),
+        (15.0, 15.0),
+        Some((18, 18)),
+        SurfaceScale::Fractional(140),
+        8192,
+    )
+    .unwrap();
+    assert_eq!(s76, WaylandConfiguredSize { size: (15.0, 15.0), needs_rescale: false });
 }

@@ -62,6 +62,29 @@ pub enum KeyboardDispatch {
     Immediate,
 }
 
+/// Parses an `immediate` (`Some(true)`) or `batched` (`Some(false)`) environment override value.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn parse_immediate_or_batched(raw: &str) -> Option<bool> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("immediate")
+        || trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+        || trimmed.eq_ignore_ascii_case("on")
+    {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("batched")
+        || trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 impl KeyboardDispatch {
     /// Environment variable overriding [`App::keyboard_dispatch`](crate::App::keyboard_dispatch),
     /// [`WindowSpec::keyboard_dispatch`](crate::WindowSpec::keyboard_dispatch), and
@@ -73,24 +96,7 @@ impl KeyboardDispatch {
     /// Parses a `RUNE_KEYBOARD_DISPATCH` environment value.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn parse_env(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim();
-        if trimmed.eq_ignore_ascii_case("immediate")
-            || trimmed == "1"
-            || trimmed.eq_ignore_ascii_case("true")
-            || trimmed.eq_ignore_ascii_case("yes")
-            || trimmed.eq_ignore_ascii_case("on")
-        {
-            Some(Self::Immediate)
-        } else if trimmed.eq_ignore_ascii_case("batched")
-            || trimmed == "0"
-            || trimmed.eq_ignore_ascii_case("false")
-            || trimmed.eq_ignore_ascii_case("no")
-            || trimmed.eq_ignore_ascii_case("off")
-        {
-            Some(Self::Batched)
-        } else {
-            None
-        }
+        parse_immediate_or_batched(raw).map(|imm| if imm { Self::Immediate } else { Self::Batched })
     }
 
     /// Resolves the effective policy from this builder value and an optional
@@ -126,15 +132,15 @@ impl KeyboardDispatch {
 /// Returns `true` when queued input was drained, or `false` when `policy` is batched or no user
 /// input is waiting in `rt`.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn step_immediate_core(
-    policy: KeyboardDispatch,
+pub(crate) fn step_immediate_input_core(
+    immediate: bool,
     rt: &mut crate::runtime::RuntimeCore,
     app: &mut dyn crate::runtime::AppDriver,
     clock: &mut crate::frame::clock::FrameClock,
     now: crate::time::Instant,
     compositing: bool,
 ) -> bool {
-    if !policy.is_immediate() || !rt.has_input_waiting() {
+    if !immediate || !rt.has_input_waiting() {
         return false;
     }
     let was_animating = rt.animating || compositing;
@@ -145,6 +151,18 @@ pub(crate) fn step_immediate_core(
         clock.hold(now);
     }
     true
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn step_immediate_core(
+    policy: KeyboardDispatch,
+    rt: &mut crate::runtime::RuntimeCore,
+    app: &mut dyn crate::runtime::AppDriver,
+    clock: &mut crate::frame::clock::FrameClock,
+    now: crate::time::Instant,
+    compositing: bool,
+) -> bool {
+    step_immediate_input_core(policy.is_immediate(), rt, app, clock, now, compositing)
 }
 
 /// Decides whether a polled keyboard batch (`Host::fn_key`, `Host::media_keys`) still needs

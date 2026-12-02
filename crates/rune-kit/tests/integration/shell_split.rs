@@ -1,9 +1,10 @@
 //! SplitView::flat_main, Page::flat_main, and localized SidebarToggle::labels.
 
-use rune::runtime::ElementInfo;
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, el};
 use rune_kit::Kit;
 use rune_kit::shell::{Page, PaneState, SidebarToggle, SplitView, Toolbar, is_sidebar_toggle};
+
+use crate::support::find;
 
 struct S {
     sidebar: PaneState,
@@ -88,13 +89,6 @@ fn runtime(s: S) -> Runtime<S> {
     rt
 }
 
-fn find(rt: &Runtime<S>, key: &str) -> ElementInfo {
-    rt.elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
-        .unwrap_or_else(|| panic!("no {key}"))
-}
-
 fn premul(srgb: bool, c: rune::Color) -> [f32; 4] {
     if srgb { c.premul_srgb(1.0) } else { c.premul(1.0) }
 }
@@ -113,10 +107,12 @@ fn main_pane_instance(rt: &Runtime<S>, k: &Kit) -> (f32, [f32; 4], [f32; 4], [f3
 #[test]
 fn default_split_view_keeps_rounded_card_inset_and_full_border() {
     let k = Kit::neutral(true);
-    let mut s = S::default();
-    s.sidebar = PaneState::new(240.0).collapsed();
-    s.inspector = PaneState::new(220.0).collapsed();
-    s.overflow_probe = true;
+    let s = S {
+        sidebar: PaneState::new(240.0).collapsed(),
+        inspector: PaneState::new(220.0).collapsed(),
+        overflow_probe: true,
+        ..S::default()
+    };
     let rt = runtime(s);
 
     let pane = find(&rt, "main-pane");

@@ -117,6 +117,19 @@ pub(in crate::window) struct Frame {
     pub again: bool,
 }
 
+/// The UI's swap chain going back to opaque once no clip has wanted a layer for `OPAQUE_AFTER`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Opaque {
+    /// Nothing to wait for: a clip wants a layer, the swap chain is opaque already, or the switch
+    /// is queued (`pending_alpha`).
+    #[default]
+    Idle,
+    /// It switches at this instant; the window wakes for it (`opaque_deadline`), drawn or not.
+    At(Instant),
+    /// That instant passed with no frame: the next one runs `VideoLayers::frame`, which queues it.
+    Owed,
+}
+
 #[derive(Default)]
 pub(in crate::window) struct VideoLayers {
     entries: Vec<Entry>,
@@ -125,6 +138,7 @@ pub(in crate::window) struct VideoLayers {
     pending_alpha: Option<bool>,
     /// Since when no clip has wanted a layer.
     unused_since: Option<Instant>,
+    opaque: Opaque,
     /// The swap chain stays premultiplied whether a clip wants a layer or not: its display may
     /// follow an opaque swap chain's presents with its refresh rate (`vrr_guard`).
     hold: bool,
@@ -134,12 +148,13 @@ pub(in crate::window) struct VideoLayers {
 
 impl VideoLayers {
     /// Before a frame's surfaces are prepared: steps each drawn clip and carries out its effect.
-    pub(in crate::window) fn frame(&mut self, draws: &[SurfaceDraw], handover: Option<&Handover>, premultiplied: bool, punch_ready: bool) -> Frame {
+    pub(in crate::window) fn frame(&mut self, draws: &[SurfaceDraw], instances: &[crate::render::Instance], handover: Option<&Handover>, premultiplied: bool, punch_ready: bool) -> Frame {
         let mut out = Frame::default();
         let window_ready = handover.is_some() && premultiplied && punch_ready && enabled();
+        let isolated_now = crate::render::isolated_surfaces(draws, instances);
         let mut wanted = false;
         let mut kept = Vec::with_capacity(draws.len());
-        for d in draws {
+        for (draw_index, d) in draws.iter().enumerate() {
             let (Some(video), Some(frame)) = (d.surface.video(), d.surface.latest()) else { continue };
             let key = d.surface.key();
             if kept.contains(&key) {
@@ -166,13 +181,14 @@ impl VideoLayers {
                 Phase::Drawn => None,
             };
             let status = crate::video::layer(&entry.video, ask);
-            let layerable = status.running && !status.refused && !entry.isolated && d.opacity > 0.0;
+            let isolated = isolated_now[draw_index] || entry.isolated;
+            let layerable = status.running && !status.refused && !isolated && d.opacity > 0.0 && d.surface.filter() == crate::ImageFilter::Linear;
             wanted |= layerable && still && enabled();
             let seen = Seen { still, ready: layerable && window_ready, showing: status.showing, size, at };
             let before = entry.phase;
             let effect = step(&mut entry.phase, seen);
             if logging() {
-                let why = (status.running, status.refused, entry.isolated, handover.is_some(), premultiplied, punch_ready, still, status.showing);
+                let why = (status.running, status.refused, isolated, handover.is_some(), premultiplied, punch_ready, still, status.showing);
                 if entry.phase != before || entry.logged != Some(why) {
                     entry.logged = Some(why);
                     eprintln!(
@@ -218,19 +234,35 @@ impl VideoLayers {
         {
             h.commit().ok();
         }
-        self.finish_frame(wanted, premultiplied, handover.is_some(), &mut out);
+        self.finish_frame(wanted, premultiplied, handover.map(|_| crate::time::now()), &mut out);
         out
     }
 
-    fn finish_frame(&mut self, wanted: bool, premultiplied: bool, handed: bool, out: &mut Frame) {
+    /// `handed`: the instant of a frame drawn on DirectComposition's visual.
+    fn finish_frame(&mut self, wanted: bool, premultiplied: bool, handed: Option<Instant>, out: &mut Frame) {
         self.follow_alpha(wanted || self.hold, premultiplied, handed);
         out.again |= self.pending_alpha.is_some();
     }
 
-    /// After a frame was drawn: which clips it drew inside an isolated layer.
-    pub(in crate::window) fn drawn(&mut self, isolated: impl Fn(usize) -> Option<bool>) {
+    /// After a frame was drawn: which clips it drew inside an isolated layer, and retiring any
+    /// DirectComposition visual whose clip has returned to `Phase::Drawn` now that the
+    /// non-punched UI frame has presented over it.
+    pub(in crate::window) fn drawn(&mut self, handover: Option<&Handover>, isolated: impl Fn(usize) -> Option<bool>) {
+        let mut removed = false;
         for e in &mut self.entries {
             e.isolated = isolated(e.key).unwrap_or(false);
+            if retire_drawn_visual(e.phase, &mut e.visual, |v| {
+                if let Some(h) = handover {
+                    h.remove(v);
+                }
+            }) {
+                removed = true;
+            }
+        }
+        if removed
+            && let Some(h) = handover
+        {
+            h.commit().ok();
         }
     }
 
@@ -243,6 +275,8 @@ impl VideoLayers {
         if let Some(h) = handover {
             h.commit().ok();
         }
+        // The next frame drawn waits again, or switches, from the same `unused_since`.
+        self.opaque = Opaque::Idle;
     }
 
     /// Keeps the swap chain premultiplied (`hold`).
@@ -250,6 +284,7 @@ impl VideoLayers {
         self.hold = on;
         if on {
             self.alpha_refused = false;
+            self.opaque = Opaque::Idle;
         }
     }
 
@@ -272,10 +307,11 @@ impl VideoLayers {
 
     fn needs_frame_with(&self, showing: impl Fn(&Arc<crate::video::Shared>, (u32, u32)) -> bool) -> bool {
         self.pending_alpha.is_some()
+            || self.opaque == Opaque::Owed
             || self.entries.iter().any(|e| match e.phase {
                 Phase::Drawn => false,
                 Phase::Placing { .. } => true,
-                Phase::Layered { size, .. } => !showing(&e.video, size),
+                Phase::Layered { size, .. } => e.isolated || !showing(&e.video, size),
             })
     }
 
@@ -284,11 +320,30 @@ impl VideoLayers {
         self.pending_alpha.take()
     }
 
-    fn follow_alpha(&mut self, wanted: bool, premultiplied: bool, handed: bool) {
-        if !handed {
-            return;
+    /// When the window wakes to put the swap chain back to opaque (`opaque_due`): a window at rest
+    /// draws no frame that would.
+    pub(in crate::window) fn opaque_deadline(&self) -> Option<Instant> {
+        match self.opaque {
+            Opaque::At(at) => Some(at),
+            Opaque::Idle | Opaque::Owed => None,
         }
-        let now = crate::time::now();
+    }
+
+    /// At the start of a turn: whether the opaque switch came due, so the window must draw the
+    /// frame that queues it (`needs_frame` holds until one runs `Self::frame`).
+    pub(in crate::window) fn opaque_due(&mut self, now: impl FnOnce() -> Instant) -> bool {
+        match self.opaque {
+            Opaque::At(at) if now() >= at => {
+                self.opaque = Opaque::Owed;
+                true
+            }
+            Opaque::At(_) | Opaque::Idle | Opaque::Owed => false,
+        }
+    }
+
+    fn follow_alpha(&mut self, wanted: bool, premultiplied: bool, handed: Option<Instant>) {
+        self.opaque = Opaque::Idle;
+        let Some(now) = handed else { return };
         if wanted {
             self.unused_since = None;
             if !premultiplied && !self.alpha_refused {
@@ -297,8 +352,13 @@ impl VideoLayers {
             return;
         }
         let since = *self.unused_since.get_or_insert(now);
-        if premultiplied && now.saturating_duration_since(since) >= OPAQUE_AFTER {
+        if !premultiplied {
+            return;
+        }
+        if now.saturating_duration_since(since) >= OPAQUE_AFTER {
             self.pending_alpha = Some(false);
+        } else {
+            self.opaque = Opaque::At(since + OPAQUE_AFTER);
         }
     }
 }
@@ -344,6 +404,20 @@ fn enabled() -> bool {
 fn logging() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RUNE_VIDEO_LOG").is_some_and(|v| v != "0"))
+}
+
+/// Takes `kept` out and passes its visual to `remove` once the clip is back in `Phase::Drawn`
+/// (after the non-punched UI frame has presented), so a stale upright visual never lingers behind
+/// a rotated, translucent or moved clip.
+fn retire_drawn_visual<V>(phase: Phase, kept: &mut Option<(V, u64)>, remove: impl FnOnce(&V)) -> bool {
+    if phase == Phase::Drawn
+        && let Some((visual, _)) = kept.take()
+    {
+        remove(&visual);
+        true
+    } else {
+        false
+    }
 }
 
 fn release(handover: Option<&Handover>, e: &Entry) {

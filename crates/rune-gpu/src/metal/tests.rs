@@ -470,6 +470,63 @@ fn an_empty_poll_has_run_every_callback() {
     }
 }
 
+/// While one thread is executing a popped callback outside the state lock, another thread polling
+/// the device must not observe `QueueEmpty` (in any poll mode); once the callback returns or
+/// unwinds, the queue reads empty again.
+#[test]
+fn poll_is_not_queue_empty_while_another_thread_runs_a_callback() {
+    let (device, queue) = gpu();
+    let source = texture(
+        &device,
+        wgpu::TextureFormat::Rgba8Unorm,
+        (W, H),
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
+    let out = buffer(&device, 256 * u64::from(H), wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
+    let view = source.create_view(&Default::default());
+    let mut encoder = device.create_command_encoder(&Default::default());
+    drop(clear(&mut encoder, &view));
+    copy_out(&mut encoder, &source, &out);
+    queue.submit([encoder.finish()]);
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let done = Arc::new(AtomicBool::new(false));
+    let flag = done.clone();
+    out.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+        assert!(r.is_ok());
+        entered_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        flag.store(true, Ordering::Release);
+    });
+
+    let worker_device = device.clone();
+    let worker = std::thread::spawn(move || worker_device.poll(wgpu::PollType::wait_indefinitely()).unwrap());
+
+    // Wait until the worker thread has popped and entered the map callback.
+    entered_rx.recv().unwrap();
+    assert!(!done.load(Ordering::Acquire));
+    assert_eq!(device.poll(wgpu::PollType::Poll).unwrap(), wgpu::PollStatus::Poll);
+    assert_eq!(
+        device
+            .poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::ZERO) })
+            .unwrap(),
+        wgpu::PollStatus::WaitSucceeded
+    );
+    assert_eq!(device.poll(wgpu::PollType::wait_indefinitely()).unwrap(), wgpu::PollStatus::WaitSucceeded);
+
+    release_tx.send(()).unwrap();
+    assert_eq!(worker.join().unwrap(), wgpu::PollStatus::QueueEmpty);
+    assert!(done.load(Ordering::Acquire));
+    assert_eq!(device.poll(wgpu::PollType::Poll).unwrap(), wgpu::PollStatus::QueueEmpty);
+
+    // An unwinding callback must still decrement `running` so subsequent polls read `QueueEmpty`.
+    queue.on_submitted_work_done(|| panic!("expected test unwind"));
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| device.poll(wgpu::PollType::Poll)));
+    assert!(panicked.is_err(), "callback panic should unwind out of poll");
+    assert_eq!(device.poll(wgpu::PollType::Poll).unwrap(), wgpu::PollStatus::QueueEmpty);
+}
+
 #[test]
 fn adapters_are_the_ones_wgpu_picks() {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -488,7 +545,6 @@ fn adapters_are_the_ones_wgpu_picks() {
 /// Any command buffer of a submission that fails loses a stock wgpu Metal device (the vendored
 /// wgpu-hal), not only the last: here the internal one that waits for an event nothing signals,
 /// which Metal times out after about 5 s, while the submission's own work completes.
-#[test]
 #[allow(unsafe_code)]
 fn a_failed_command_buffer_loses_a_stock_wgpu_metal_device() {
     use objc2_metal::MTLDevice;
@@ -571,35 +627,9 @@ fn events_need_this_backends_encoder() {
 
 /// A command buffer that fails loses the device before anything sees its work retired: a thread
 /// that retires it and another that runs the callbacks hear the loss before the work-done callback.
-#[test]
-fn a_failed_command_buffer_is_heard_lost_before_its_work_is_done() {
-    use objc2_metal::{MTLCommandBuffer, MTLDevice, MTLEvent};
-    let (device, queue) = gpu();
-    let sh = shared(&device);
-    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let into = heard.clone();
-    device.set_device_lost_callback(move |_, _| into.lock().unwrap().push("lost"));
-    // A wait for an event nothing signals: Metal times it out after about 5 s, an error.
-    let never = sh.device.newSharedEvent().unwrap();
-    let cb = sh.command_buffer();
-    cb.encodeWaitForEvent_value(ProtocolObject::<dyn MTLEvent>::from_ref(&*never), 1);
-    sh.commit(cb);
-    let into = heard.clone();
-    queue.on_submitted_work_done(move || into.lock().unwrap().push("done"));
-    let (_, failing) = sh.pending_cbs().pop().expect("tracked");
-    failing.waitUntilCompleted();
-    assert_eq!(failing.status(), objc2_metal::MTLCommandBufferStatus::Error);
-    // One thread takes it off (its loss set in that lock), then another runs the callbacks first.
-    assert!(sh.retire_one());
-    assert!(sh.lost.lock().message.is_some(), "lost as it retires");
-    sh.retire();
-    assert_eq!(*heard.lock().unwrap(), ["lost", "done"]);
-}
-
-/// Mappings that complete after a loss fail, as WebGPU says (their data can't be right): one asked
-/// before the failed work retired and one asked after; work-done callbacks still run, after the loss.
-#[test]
-fn mappings_fail_once_the_device_is_lost() {
+/// Mappings that complete after a loss fail too, as WebGPU says (their data can't be right): one
+/// asked before the failed work retired and one asked after. Both on one failing command buffer.
+fn failed_command_buffer_orders_loss_mappings_and_work_done() {
     use objc2_metal::{MTLCommandBuffer, MTLDevice, MTLEvent};
     let (device, queue) = gpu();
     let sh = shared(&device);
@@ -622,9 +652,29 @@ fn mappings_fail_once_the_device_is_lost() {
     queue.on_submitted_work_done(move || into.lock().unwrap().push("done".to_owned()));
     let (_, failing) = sh.pending_cbs().pop().expect("tracked");
     failing.waitUntilCompleted();
+    assert_eq!(failing.status(), objc2_metal::MTLCommandBufferStatus::Error);
+    // One thread takes it off (its loss set in that lock), then another runs the callbacks first.
+    assert!(sh.retire_one());
+    assert!(sh.lost.lock().message.is_some(), "lost as it retires");
+    sh.retire();
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     map(&after, "after");
     assert_eq!(*heard.lock().unwrap(), ["lost", "before failed", "done", "after failed"]);
+}
+
+/// Both failing command buffers above wait out the same ~5 s Metal watchdog (the timeout that ends
+/// a command buffer waiting on an event nothing signals), so they run on two threads at once and
+/// the test costs one watchdog rather than two in a row, even under `--test-threads=1`. Each thread
+/// makes its own device, and a panic in either fails the test.
+#[test]
+fn failed_command_buffers_lose_their_devices_concurrently() {
+    let merged = std::thread::spawn(failed_command_buffer_orders_loss_mappings_and_work_done);
+    let stock = std::thread::spawn(a_failed_command_buffer_loses_a_stock_wgpu_metal_device);
+    for join in [merged, stock] {
+        if let Err(payload) = join.join() {
+            std::panic::resume_unwind(payload);
+        }
+    }
 }
 
 /// `Device::destroy` marks the native Metal device lost once with `DeviceLostReason::Destroyed`,
@@ -806,4 +856,11 @@ fn metal_surface_configure_supports_extended_srgb_linear() {
     #[cfg(target_os = "macos")]
     assert!(!layer.wantsExtendedDynamicRangeContent());
     drop(surface);
+}
+
+/// An empty metallib is refused by its length: an empty slice's pointer isn't null.
+#[test]
+fn an_empty_metallib_is_refused() {
+    let (device, _queue) = gpu();
+    assert_eq!(super::shader::library(&shared(&device), &[]).err().as_deref(), Some("an empty metallib"));
 }

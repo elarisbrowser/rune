@@ -21,7 +21,7 @@ fn old_bounds(i: &Instance, size: (u32, u32)) -> Option<[u32; 4]> {
     let c = i.clip;
     let (x0, y0) = ((x0.max(c[0]) - 1.0).floor().max(0.0), (y0.max(c[1]) - 1.0).floor().max(0.0));
     let (x1, y1) = ((x1.min(c[2]) + 1.0).ceil().min(size.0 as f32), (y1.min(c[3]) + 1.0).ceil().min(size.1 as f32));
-    (x1 > x0 && y1 > y0).then(|| [x0 as u32, y0 as u32, x1 as u32, y1 as u32])
+    (x1 > x0 && y1 > y0).then_some([x0 as u32, y0 as u32, x1 as u32, y1 as u32])
 }
 
 fn contains(outer: [i32; 4], inner: [i32; 4]) -> bool {
@@ -424,4 +424,383 @@ fn damage_invalidates_on_first_frame_resize_swap_generation_reset_in_place_and_e
     // 7. Zero-dimension target safely forces whole redraw and resets shape.
     assert_eq!(damage.plan(&frame_a, (0, 240), clear, gen2, atlas, true), Plan::All("empty"));
     assert!(matches!(damage.plan(&frame_a, (420, 240), clear, gen2, atlas, true), Plan::All(_)));
+}
+
+#[test]
+fn changed_layer_marker_expands_damage_to_full_scope_and_keeps_unaffected_groups_tight() {
+    let size = (400u32, 300u32);
+    let rect = |x: f32, y: f32, w: f32, h: f32| Instance {
+        rect: [x, y, w, h],
+        fill: [1.0, 0.2, 0.2, 1.0],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let shadow = |x: f32, y: f32, w: f32, h: f32, sigma: f32| Instance {
+        rect: [x, y, w, h],
+        fill: [0.0, 0.0, 0.0, 0.8],
+        params: [0.0, KIND_SHADOW, sigma, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let layer = |r: [f32; 4], clip: [f32; 4], opacity: f32| {
+        Instance::begin_layer(r, clip, LayerSpec { opacity, ..Default::default() })
+    };
+    let covers = |rects: &[[u32; 4]], target: [u32; 4]| {
+        rects.iter().any(|r| r[0] <= target[0] && r[1] <= target[1] && r[2] >= target[2] && r[3] >= target[3])
+    };
+    let mut s = Scratch::default();
+
+    // 1. Opacity change on a group whose shadow and overflowing child extend past its own box
+    //    (all enclosed instances live in the common suffix after the changed marker).
+    let box_r = [60.0, 60.0, 80.0, 30.0];
+    let sh = shadow(60.0, 60.0, 80.0, 30.0, 10.0);
+    let overflow = rect(220.0, 70.0, 20.0, 20.0);
+    let old_opacity = [layer(box_r, NO_CLIP, 0.5), sh, rect(60.0, 60.0, 80.0, 30.0), overflow, Instance::end_layer()];
+    let new_opacity = [layer(box_r, NO_CLIP, 0.6), sh, rect(60.0, 60.0, 80.0, 30.0), overflow, Instance::end_layer()];
+    let sh_b = bounds(&sh, size).unwrap();
+    let ov_b = bounds(&overflow, size).unwrap();
+    match changed(&old_opacity, &new_opacity, size, &mut s) {
+        Area::Rects(ref rs) => {
+            assert!(covers(rs, sh_b), "damage {rs:?} missed shadow {sh_b:?}");
+            assert!(covers(rs, ov_b), "damage {rs:?} missed overflowing child {ov_b:?}");
+        }
+        other => panic!("expected partial rects, got {other:?}"),
+    }
+
+    // 2. Group appearing and disappearing both cover the full scope (including shadow and overflow).
+    let flat = [sh, rect(60.0, 60.0, 80.0, 30.0), overflow];
+    for (label, a, b) in [("appear", &flat[..], &old_opacity[..]), ("disappear", &old_opacity[..], &flat[..])] {
+        match changed(a, b, size, &mut s) {
+            Area::Rects(ref rs) => {
+                assert!(covers(rs, sh_b), "{label}: damage {rs:?} missed shadow {sh_b:?}");
+                assert!(covers(rs, ov_b), "{label}: damage {rs:?} missed overflowing child {ov_b:?}");
+            }
+            other => panic!("{label}: expected partial rects, got {other:?}"),
+        }
+    }
+
+    // 3. Nested groups: changing the outer opacity covers the inner group's shadow & overflow,
+    //    while changing only the inner opacity stays tight and skips an unrelated outer sibling.
+    let distant_outer = rect(340.0, 240.0, 20.0, 20.0);
+    let inner_box = [150.0, 120.0, 30.0, 20.0];
+    let inner_sh = shadow(150.0, 120.0, 30.0, 20.0, 8.0);
+    let inner_sh_b = bounds(&inner_sh, size).unwrap();
+    let make_nested = |outer_op: f32, inner_op: f32| {
+        vec![
+            layer(box_r, NO_CLIP, outer_op),
+            distant_outer,
+            layer(inner_box, NO_CLIP, inner_op),
+            inner_sh,
+            rect(150.0, 120.0, 30.0, 20.0),
+            Instance::end_layer(),
+            Instance::end_layer(),
+        ]
+    };
+    match changed(&make_nested(0.5, 0.7), &make_nested(0.6, 0.7), size, &mut s) {
+        Area::Rects(ref rs) => {
+            assert!(covers(rs, bounds(&distant_outer, size).unwrap()), "outer change missed sibling: {rs:?}");
+            assert!(covers(rs, inner_sh_b), "outer change missed nested shadow: {rs:?}");
+        }
+        other => panic!("outer nested change: expected rects, got {other:?}"),
+    }
+    match changed(&make_nested(0.5, 0.7), &make_nested(0.5, 0.8), size, &mut s) {
+        Area::Rects(ref rs) => {
+            assert!(covers(rs, inner_sh_b), "inner change missed its own shadow: {rs:?}");
+            let dist_b = bounds(&distant_outer, size).unwrap();
+            assert!(!covers(rs, dist_b), "inner change must not damage unrelated outer sibling: {rs:?}");
+        }
+        other => panic!("inner nested change: expected rects, got {other:?}"),
+    }
+
+    // 4. Unaffected group between two changed siblings stays untouched.
+    let before_a = rect(10.0, 10.0, 10.0, 10.0);
+    let before_b = rect(12.0, 10.0, 10.0, 10.0);
+    let mid_group = [layer([180.0, 120.0, 40.0, 40.0], NO_CLIP, 0.5), shadow(180.0, 120.0, 40.0, 40.0, 12.0), Instance::end_layer()];
+    let after_a = rect(360.0, 260.0, 10.0, 10.0);
+    let after_b = rect(362.0, 260.0, 10.0, 10.0);
+    let mut seq_a = vec![before_a];
+    seq_a.extend_from_slice(&mid_group);
+    seq_a.push(after_a);
+    let mut seq_b = vec![before_b];
+    seq_b.extend_from_slice(&mid_group);
+    seq_b.push(after_b);
+    match changed(&seq_a, &seq_b, size, &mut s) {
+        Area::Rects(ref rs) => {
+            let mid_b = bounds(&mid_group[1], size).unwrap();
+            assert!(!covers(rs, mid_b), "unaffected group must not be damaged: {rs:?}");
+        }
+        other => panic!("unaffected group: expected rects, got {other:?}"),
+    }
+
+    // 5. Clipped group: an overflowing child outside the layer's clip does not inflate damage.
+    let clip = [60.0, 60.0, 140.0, 90.0];
+    let clipped_a = [layer(box_r, clip, 0.5), rect(60.0, 60.0, 80.0, 30.0), overflow, Instance::end_layer()];
+    let clipped_b = [layer(box_r, clip, 0.6), rect(60.0, 60.0, 80.0, 30.0), overflow, Instance::end_layer()];
+    match changed(&clipped_a, &clipped_b, size, &mut s) {
+        Area::Rects(ref rs) => {
+            assert!(!covers(rs, ov_b), "clipped layer must not expand damage to clipped-out child: {rs:?}");
+        }
+        other => panic!("clipped group: expected rects, got {other:?}"),
+    }
+
+    // 6. Duplicate identical layer markers where only the second disappears: the second's scope
+    //    must still be covered even when the first appears earlier in the differing slice.
+    let dup_layer = layer([20.0, 20.0, 20.0, 20.0], NO_CLIP, 0.5);
+    let second_child = rect(260.0, 180.0, 24.0, 24.0);
+    let dup_a = [before_a, dup_layer, rect(20.0, 20.0, 20.0, 20.0), Instance::end_layer(), dup_layer, second_child, Instance::end_layer()];
+    let dup_b = [before_b, dup_layer, rect(20.0, 20.0, 20.0, 20.0), Instance::end_layer(), second_child];
+    match changed(&dup_a, &dup_b, size, &mut s) {
+        Area::Rects(ref rs) => {
+            let sec_b = bounds(&second_child, size).unwrap();
+            assert!(covers(rs, sec_b), "disappearing duplicate layer missed its child: {rs:?}");
+        }
+        other => panic!("duplicate layer markers: expected rects, got {other:?}"),
+    }
+
+    // 7. An unchanged instance crossing a layer end while another layer appears is still damaged.
+    let moved = rect(300.0, 200.0, 20.0, 20.0);
+    let cross_a = [layer(box_r, NO_CLIP, 0.5), rect(60.0, 60.0, 20.0, 20.0), Instance::end_layer(), moved];
+    let cross_b = [
+        layer(box_r, NO_CLIP, 0.5),
+        rect(60.0, 60.0, 20.0, 20.0),
+        moved,
+        Instance::end_layer(),
+        layer([10.0, 10.0, 20.0, 20.0], NO_CLIP, 0.3),
+        rect(10.0, 10.0, 20.0, 20.0),
+        Instance::end_layer(),
+    ];
+    match changed(&cross_a, &cross_b, size, &mut s) {
+        Area::Rects(ref rs) => {
+            let moved_b = bounds(&moved, size).unwrap();
+            assert!(covers(rs, moved_b), "instance crossing layer end must be damaged: {rs:?}");
+        }
+        Area::All => {}
+        other => panic!("cross-boundary move: unexpected {other:?}"),
+    }
+
+    // 8. An unclosed changed layer marker falls back safely to a whole redraw.
+    let unclosed_a = [layer(box_r, NO_CLIP, 0.5), rect(60.0, 60.0, 80.0, 30.0)];
+    let unclosed_b = [layer(box_r, NO_CLIP, 0.6), rect(60.0, 60.0, 80.0, 30.0)];
+    assert_eq!(changed(&unclosed_a, &unclosed_b, size, &mut s), Area::All);
+}
+
+#[test]
+fn whole_frames_env_escape_hatch_disables_window_and_overlay_damage() {
+    use std::ffi::OsStr;
+
+    assert!(parse_whole_frames(Some(OsStr::new("1"))));
+    assert!(!parse_whole_frames(Some(OsStr::new("0"))));
+    assert!(!parse_whole_frames(Some(OsStr::new(""))));
+    assert!(!parse_whole_frames(None));
+
+    let size = (200, 80);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let atlas = GlyphAtlas::default();
+    let frame_a = [Instance {
+        rect: [10.0, 10.0, 20.0, 20.0],
+        fill: [1.0, 0.0, 0.0, 1.0],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    }];
+    let frame_b = [Instance {
+        rect: [40.0, 10.0, 20.0, 20.0],
+        fill: [0.0, 1.0, 0.0, 1.0],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    }];
+
+    // Window planner: baseline established, then whole_frames=true forces Plan::All and blocks loop patch.
+    let mut damage = Damage::default();
+    assert!(matches!(damage.plan_with(&frame_a, size, clear, 1, atlas, true, false), Plan::All(_)));
+    assert!(matches!(damage.plan_with(&frame_b, size, clear, 1, atlas, true, false), Plan::Part { .. }));
+    assert_eq!(damage.plan_with(&frame_a, size, clear, 1, atlas, true, true), Plan::All("whole frames"));
+    assert_eq!(damage.can_patch_loop_with(&frame_b, &[0], size, clear, 1, atlas, true), Err("whole frames"));
+
+    // Overlay present-only planner: whole_frames=true returns None and clears baseline.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let input = PresentInput { size, swap: 1, fade_stops: [0.0; 2], atlas, instances_only: true };
+        let mut present = PresentDamage::default();
+        assert!(present.plan_and_commit_with(&frame_a, input, false).is_none());
+        assert!(present.plan_and_commit_with(&frame_b, input, false).is_some());
+        assert!(present.plan_and_commit_with(&frame_a, input, true).is_none());
+        // After a whole_frames reset, the following normal frame also presents whole once to re-seed.
+        assert!(present.plan_and_commit_with(&frame_b, input, false).is_none());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn overlay_present_damage_trigger_requires_layer_and_extension() {
+    assert!(overlay_present_damage_with(true, true, false).is_some());
+    assert!(overlay_present_damage_with(false, true, false).is_none());
+    assert!(overlay_present_damage_with(true, false, false).is_none());
+    assert!(overlay_present_damage_with(false, false, false).is_none());
+    assert!(overlay_present_damage_with(true, true, true).is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn present_damage_tracks_incremental_changes_and_whole_fallbacks() {
+    let size = (400, 40);
+    let make_rect = |x: f32, y: f32, w: f32, h: f32, fill: [f32; 4]| Instance {
+        rect: [x, y, w, h],
+        fill,
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let bg = make_rect(0.0, 0.0, 400.0, 40.0, [0.1, 0.1, 0.1, 0.8]);
+    let digit_1 = make_rect(200.0, 10.0, 12.0, 16.0, [1.0, 1.0, 1.0, 1.0]);
+    let digit_2 = make_rect(200.0, 10.0, 12.0, 16.0, [0.9, 0.9, 0.9, 1.0]);
+    let dot = make_rect(20.0, 14.0, 8.0, 8.0, [0.2, 0.9, 0.3, 1.0]);
+    let base_input = PresentInput {
+        size,
+        swap: 1,
+        fade_stops: [0.0, 0.0],
+        atlas: GlyphAtlas::default(),
+        instances_only: true,
+    };
+
+    let mut planner = PresentDamage::default();
+    let f1 = [bg, dot, digit_1];
+    let f2 = [bg, dot, digit_2];
+
+    // 1. First frame always presents whole.
+    assert!(planner.plan_and_commit_with(&f1, base_input, false).is_none());
+
+    // 2. Single changed clock digit produces a narrow present rect around the digit only.
+    let rects = planner.plan_and_commit_with(&f2, base_input, false).expect("narrow present rects");
+    assert_eq!(rects.len(), 1);
+    assert!(contains(rects[0], [200, 10, 212, 26]), "digit rect not covered: {rects:?}");
+    assert!(rects[0][2] - rects[0][0] < 40, "expected narrow rect, got {rects:?}");
+
+    // 3. Unchanged frame presents 1x1 pixel sentinel (empty slice would damage whole surface).
+    assert_eq!(planner.plan_and_commit_with(&f2, base_input, false), Some(vec![[0, 0, 1, 1]]));
+
+    // 4. Non-instances-only frame (compositor, blur, prewarm, dirty image) presents whole AND
+    //    forces the following frame to present whole too before partial presents resume.
+    assert!(planner.plan_and_commit_with(&f1, PresentInput { instances_only: false, ..base_input }, false).is_none());
+    assert!(planner.plan_and_commit_with(&f1, base_input, false).is_none());
+    assert!(planner.plan_and_commit_with(&f2, base_input, false).is_some());
+
+    // 5. New swap chain generation, size change, or scroll-fade stop change presents whole.
+    assert!(planner.plan_and_commit_with(&f1, PresentInput { swap: 2, ..base_input }, false).is_none());
+    let swap2 = PresentInput { swap: 2, ..base_input };
+    assert!(planner.plan_and_commit_with(&f2, swap2, false).is_some());
+    assert!(planner.plan_and_commit_with(&f1, PresentInput { size: (420, 40), ..swap2 }, false).is_none());
+    assert!(planner.plan_and_commit_with(&f2, swap2, false).is_none());
+    assert!(planner.plan_and_commit_with(&f1, PresentInput { fade_stops: [0.25, 0.75], ..swap2 }, false).is_none());
+
+    // 6. Glyph atlas reset and refill force whole presents.
+    let mut atlas = GlyphAtlas { resets: 1, rasterized: 5, dirty_rows: false, pending_fills: false };
+    let at_input = PresentInput { atlas, ..swap2 };
+    assert!(planner.plan_and_commit_with(&f1, at_input, false).is_none());
+    assert!(planner.plan_and_commit_with(&f2, at_input, false).is_some());
+    // Pending fill with unchanged rasterized count = atlas refill -> whole.
+    atlas.pending_fills = true;
+    assert!(planner.plan_and_commit_with(&f1, PresentInput { atlas, ..swap2 }, false).is_none());
+    atlas.pending_fills = false;
+    // Unchanged instances with dirty_rows -> whole.
+    atlas.dirty_rows = true;
+    assert!(planner.plan_and_commit_with(&f1, PresentInput { atlas, ..swap2 }, false).is_none());
+    atlas.dirty_rows = false;
+    // Atlas eviction/reset -> whole.
+    atlas.resets = 2;
+    assert!(planner.plan_and_commit_with(&f2, PresentInput { atlas, ..swap2 }, false).is_none());
+
+    // 7. Reorder of instances, >60% area change, and explicit reset all present whole.
+    let re_input = PresentInput { atlas, ..swap2 };
+    // Replacing `bg` (100% > 60%) presents whole and seeds `[dot, digit_1]`.
+    assert!(planner.plan_and_commit_with(&[dot, digit_1], re_input, false).is_none());
+    // Reordering the two remaining instances presents whole.
+    assert!(planner.plan_and_commit_with(&[digit_1, dot], re_input, false).is_none());
+    // Adding `bg` (100% > 60%) presents whole.
+    assert!(planner.plan_and_commit_with(&[bg], re_input, false).is_none());
+    // Small addition over `bg` stays partial.
+    assert!(planner.plan_and_commit_with(&[bg, dot], re_input, false).is_some());
+    // Explicit reset (hide / reconfigure / GPU loss) forces next frame whole.
+    planner.reset();
+    assert!(planner.plan_and_commit_with(&[bg, dot], re_input, false).is_none());
+
+    // 8. Changed Layer group covers overflowing child; unclosed changed layer falls back to whole.
+    let layer_a = Instance::begin_layer([10.0, 5.0, 20.0, 20.0], NO_CLIP, LayerSpec { opacity: 0.5, ..LayerSpec::default() });
+    let layer_b = Instance::begin_layer([10.0, 5.0, 20.0, 20.0], NO_CLIP, LayerSpec { opacity: 0.9, ..LayerSpec::default() });
+    let child = make_rect(80.0, 10.0, 20.0, 18.0, [0.4, 0.6, 1.0, 1.0]);
+    assert!(planner.plan_and_commit_with(&[layer_a, child, Instance::end_layer()], re_input, false).is_none());
+    let group_rects = planner
+        .plan_and_commit_with(&[layer_b, child, Instance::end_layer()], re_input, false)
+        .expect("changed group should produce bounded rects");
+    assert!(
+        group_rects.iter().any(|&r| contains(r, [80, 10, 100, 28])),
+        "changed group scope must cover child: {group_rects:?}"
+    );
+    assert!(planner.plan_and_commit_with(&[layer_a, child], re_input, false).is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn present_damage_rects_cover_all_differing_pixels_against_cpu_painter() {
+    let size = (240u32, 44u32);
+    let atlas = crate::text::Atlas::new();
+    let images = crate::pixels::ImageAtlas::default();
+    let make_rect = |x: f32, y: f32, w: f32, h: f32, fill: [f32; 4]| Instance {
+        rect: [x, y, w, h],
+        fill,
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let pill = make_rect(4.0, 4.0, 232.0, 36.0, [0.12, 0.14, 0.18, 0.85]);
+    let dot_a = make_rect(18.0, 16.0, 12.0, 12.0, [0.2, 0.85, 0.4, 1.0]);
+    let dot_b = make_rect(18.0, 16.0, 12.0, 12.0, [0.95, 0.3, 0.25, 1.0]);
+    let group_child = make_rect(180.0, 10.0, 36.0, 24.0, [0.9, 0.9, 1.0, 1.0]);
+    let frame_a = [
+        pill,
+        dot_a,
+        Instance::begin_layer([180.0, 10.0, 36.0, 24.0], NO_CLIP, LayerSpec { opacity: 0.4, ..LayerSpec::default() }),
+        group_child,
+        Instance::end_layer(),
+    ];
+    let frame_b = [
+        pill,
+        dot_b,
+        Instance::begin_layer([180.0, 10.0, 36.0, 24.0], NO_CLIP, LayerSpec { opacity: 0.95, ..LayerSpec::default() }),
+        group_child,
+        Instance::end_layer(),
+    ];
+
+    let input = PresentInput {
+        size,
+        swap: 1,
+        fade_stops: [0.0, 0.0],
+        atlas: GlyphAtlas::of(&atlas),
+        instances_only: true,
+    };
+    let mut planner = PresentDamage::default();
+    assert!(planner.plan_and_commit_with(&frame_a, input, false).is_none());
+    let rects = planner.plan_and_commit_with(&frame_b, input, false).expect("partial present rects");
+
+    let mut px_a = vec![0u8; (size.0 * size.1 * 4) as usize];
+    let mut px_b = vec![0u8; (size.0 * size.1 * 4) as usize];
+    cpu_boot::paint(&cpu_boot::Scene::new(&frame_a, &atlas, &images, size, [0.0; 4]), &mut cpu_boot::Target::new(&mut px_a, size.0, size.1), 1).expect("paint a");
+    cpu_boot::paint(&cpu_boot::Scene::new(&frame_b, &atlas, &images, size, [0.0; 4]), &mut cpu_boot::Target::new(&mut px_b, size.0, size.1), 1).expect("paint b");
+
+    let mut diff_pixels = 0usize;
+    for y in 0..size.1 as i32 {
+        for x in 0..size.0 as i32 {
+            let off = ((y as u32 * size.0 + x as u32) * 4) as usize;
+            if px_a[off..off + 4] != px_b[off..off + 4] {
+                diff_pixels += 1;
+                assert!(
+                    rects.iter().any(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]),
+                    "differing pixel ({x}, {y}) fell outside present rects {rects:?}"
+                );
+            }
+        }
+    }
+    assert!(diff_pixels > 0, "frames must actually differ in rendered pixels");
 }

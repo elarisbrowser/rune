@@ -32,6 +32,8 @@ pub struct ElementInfo {
     pub exiting: bool,
     pub path: String,
     pub key: Option<String>,
+    /// Test selector identifier ([`El::test_id`](crate::El::test_id)).
+    pub test_id: Option<String>,
     pub role: &'static str,
     pub label: Option<String>,
     /// What a text element shows (none for a secure field). An element of role `"text"` drawn
@@ -206,7 +208,7 @@ impl types::TreeState {
     /// adapters should use this alongside [`Runtime::elements`] to report protected content.
     /// Unknown paths (including synthetic flight/link paths) return false.
     pub(crate) fn element_is_secure(&self, path: &str) -> bool {
-        self.nodes.iter().find(|n| n.path == path).is_some_and(Node::is_secure)
+        self.find_path(path, |_| true).is_some_and(|i| self.nodes[i].is_secure())
     }
 
     /// Effective static layer opacity ([`El::layer_opacity`]) for node `i`: its own value
@@ -264,6 +266,28 @@ impl RuntimeCore {
         }).collect()
     }
 
+    /// Per-viewport vertical scroll snapshots for `motion_gate` recording.
+    pub(crate) fn scroll_samples(&self) -> Vec<crate::motion_gate::check::ScrollSample> {
+        let mut out = Vec::new();
+        for (i, n) in self.tree.nodes.iter().enumerate() {
+            if n.scroll.is_none() || !n.scroll_axes.y() || self.subtree_exiting(i) {
+                continue;
+            }
+            let Some(st) = self.scroll.scrolls.get(&n.id) else { continue };
+            let offset_y = match st.drawn {
+                PixelHold::Unseen => st.offset as f32 + st.slack.height(),
+                other => other.y(),
+            };
+            out.push(crate::motion_gate::check::ScrollSample {
+                path: n.path.clone(),
+                offset_y,
+                max_y: st.max as f32,
+                pinned: st.pinned(),
+            });
+        }
+        out
+    }
+
     pub fn elements(&self) -> Vec<ElementInfo> {
         #[cfg(test)]
         ELEMENTS_BUILDS.with(|c| c.set(c.get() + 1));
@@ -289,7 +313,7 @@ impl RuntimeCore {
                 let exiting = self.subtree_exiting(i);
                 let flight = self.motion.flights().iter().find(|f| f.lands(&n.path, n.key.as_deref()));
                 let mut moving = flight.is_some() || animating(n.id) || self.motion.grows.get(&n.id).is_some_and(|g| g.moving());
-                let drawn = self.paint.drawn.get(i).copied().unwrap_or([p.rect.x, p.rect.y, p.rect.w, p.rect.h]);
+                let drawn = self.paint.drawn.get(i).copied().unwrap_or_else(|| [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h]);
                 // A flight carries the destination's laid-out text, which can be narrower than
                 // its box. Report the box carried along with it, so the element lands on its own
                 // frame instead of jumping out to it when the flight ends.
@@ -385,7 +409,13 @@ impl RuntimeCore {
                     }
                     let laid = n.text_layout.as_ref()?;
                     let l = laid.view();
-                    let w = text_width(if spec.wrap { l.width() } else { l.full_width() }) / s;
+                    // Parley shapes an empty string as a synthetic space to hold line metrics;
+                    // without inline boxes, an empty text node has zero laid-out width.
+                    let w = if spec.content.is_empty() && spec.cold.inline_boxes.is_empty() {
+                        0.0
+                    } else {
+                        text_width(if spec.wrap { l.width() } else { l.full_width() }) / s
+                    };
                     let h = l.spec_height(spec.style, s, spec.exact_lines) / s;
                     Some([w, h])
                 }).flatten();
@@ -403,6 +433,7 @@ impl RuntimeCore {
                     exiting,
                     path: n.path.clone(),
                     key: n.key.clone(),
+                    test_id: n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty()).map(str::to_owned),
                     role: n.role,
                     label: n.label.as_deref().map(str::to_owned),
                     text: match &n.text {
@@ -488,7 +519,7 @@ impl RuntimeCore {
                 trace_namespace: None,
                 loop_phase: None,
                 focusable: false, focused: false, focus_visible: false, inert: true, exiting: false,
-                key: Some(path.clone()), path, role: "text", label: None, text: None,
+                key: Some(path.clone()), test_id: None, path, role: "text", label: None, text: None,
                 rect: [r.x, r.y, r.w, r.h], target: [t.x, t.y, t.w, t.h],
                 opacity: f.source_alpha, layer_opacity: 1.0, scale: 1.0, blur: 0.0, backdrop_blur: 0.0, radius: 0.0, fill: Color::TRANSPARENT, border_color: None, text_color: None, text_style: None,
                 inset: [0.0; 4], text_size: None, wrap: false, truncate: false, text_cut: false, clips: false, scroll_axes: [false, false], raised: false,
@@ -511,12 +542,19 @@ impl RuntimeCore {
         if key.is_empty() { return None; }
         let has_slash = key.contains('/');
         (0..self.tree.nodes.len()).find(|&i| {
-            let n = &self.tree.nodes[i];
-            let matched = n.named(key)
-                || (has_slash && (n.path.strip_suffix(key).is_some_and(|head| head.ends_with('/')) || keyed_suffix(&n.path, key)));
-            matched && !self.subtree_exiting(i) && !self.subtree_unmounted(i)
-                && n.parent.is_none_or(|p| in_scope(&self.tree.nodes[p].path, scope))
+            self.live_node_matches(i, key, has_slash)
+                && self.tree.nodes[i].parent.is_none_or(|p| in_scope(&self.tree.nodes[p].path, scope))
         })
+    }
+
+    /// Whether live (non-exiting, mounted) node `i` matches `key`: [`Node::named`] (key, full
+    /// path, or keyed-ancestor suffix such as `slider/knob`), or a `/`-separated path suffix
+    /// when `has_slash` (its caller's `key.contains('/')`).
+    pub(in crate::runtime) fn live_node_matches(&self, i: usize, key: &str, has_slash: bool) -> bool {
+        let n = &self.tree.nodes[i];
+        let matched = n.named(key)
+            || (has_slash && (n.path.strip_suffix(key).is_some_and(|head| head.ends_with('/')) || element_path::keyed_suffix_matches(&n.path, key)));
+        matched && !self.subtree_exiting(i) && !self.subtree_unmounted(i)
     }
 
     /// Centre of the first element whose key is `key`, or whose path ends with `key` when it
@@ -586,9 +624,8 @@ impl RuntimeCore {
     /// without building the inspection list.
     pub fn presented_focus_key(&self) -> Option<&str> {
         let path = self.kbd.focus.path()?;
-        let (i, n) = self.tree.nodes.iter().enumerate().find(|&(i, n)| {
-            n.path == path && !self.subtree_exiting(i) && self.scene.presented(n.id).is_some()
-        })?;
+        let i = self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.scene.presented(self.tree.nodes[i].id).is_some())?;
+        let n = &self.tree.nodes[i];
         if let Some(spec) = n.text.as_ref().filter(|t| !t.cold.links.is_empty()) {
             let k = self.edit.link_focus()?;
             let link = spec.cold.links.get(k)?;
@@ -627,55 +664,44 @@ impl RuntimeCore {
 
     pub(super) fn run_pick_reads(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
         let mut elements: Option<Vec<ElementInfo>> = None;
-        for read in std::mem::take(&mut tx.pick_reads) {
-            match read {
+        let mut ran_any = false;
+        for read in tx.take_cold(|cold| &mut cold.pick_reads) {
+            ran_any = true;
+            let ok = self.run_guarded_handler(app, tx, |this, app, out| match read {
                 crate::el::PickRead::Element { within, x, y, pick, f } => {
-                    let picked = self.element_at_within(within.as_deref(), x, y, pick);
-                    if let Some(f) = f.take() {
-                        f(app.states(), picked, tx);
-                        self.commit.dirty = true;
-                    }
+                    let picked = this.element_at_within(within.as_deref(), x, y, pick);
+                    if let Some(f) = f.take() { f(app.states(), picked, out); this.commit.dirty = true; }
+                }
+                crate::el::PickRead::Stack { within, x, y, pick, f } => {
+                    if let Some(f) = f.take() { let picked = this.elements_at_within(within.as_deref(), x, y, pick); f(app.states(), picked, out); this.commit.dirty = true; }
                 }
                 crate::el::PickRead::TextOffset { key, x, y, f } => {
-                    if !self.paint.text_rows.is_empty() { self.fill_text_near(); }
-                    let offset = self.text_offset_at(&key, x, y);
-                    if let Some(f) = f.take() {
-                        f(app.states(), offset, tx);
-                        self.commit.dirty = true;
-                    }
+                    if !this.paint.text_rows.is_empty() { this.fill_text_near(); }
+                    let offset = this.text_offset_at(&key, x, y);
+                    if let Some(f) = f.take() { f(app.states(), offset, out); this.commit.dirty = true; }
                 }
                 crate::el::PickRead::TextLine { key, byte, f } => {
-                    let line = self.text_line(&key, byte);
-                    if let Some(f) = f.take() {
-                        f(app.states(), line, tx);
-                        self.commit.dirty = true;
-                    }
+                    let line = this.text_line(&key, byte);
+                    if let Some(f) = f.take() { f(app.states(), line, out); this.commit.dirty = true; }
                 }
                 crate::el::PickRead::Elements { f } => {
-                    if let Some(f) = f.take() {
-                        let list = elements.get_or_insert_with(|| self.elements());
-                        f(app.states(), list, tx);
-                        self.commit.dirty = true;
-                    }
+                    if let Some(f) = f.take() { let list = elements.get_or_insert_with(|| this.elements()); f(app.states(), list, out); this.commit.dirty = true; }
                 }
                 crate::el::PickRead::Layout { key, f } => {
-                    if let Some(f) = f.take() {
-                        let rect = self.window_layout_now(&key);
-                        f(app.states(), rect, tx);
-                        self.commit.dirty = true;
-                    }
+                    if let Some(f) = f.take() { let rect = this.window_layout_now(&key); f(app.states(), rect, out); this.commit.dirty = true; }
                 }
                 crate::el::PickRead::Presented { key, f } => {
-                    if let Some(f) = f.take() {
-                        let drawn = self.presented(&key);
-                        f(app.states(), drawn, tx);
-                        self.commit.dirty = true;
-                    }
+                    if let Some(f) = f.take() { let drawn = this.presented(&key); f(app.states(), drawn, out); this.commit.dirty = true; }
                 }
-            }
+            });
+            if !ok { break; }
+        }
+        if ran_any {
+            app.notify_state_changed();
         }
         // A callback may ask again, but cannot keep this dispatch running indefinitely.
-        self.frame.pending.pick_reads.append(&mut tx.pick_reads);
+        let again = tx.take_cold(|cold| &mut cold.pick_reads);
+        if !again.is_empty() { self.frame.pending.cold_mut().pick_reads.extend(again); }
     }
 
     /// The presented rotation, scale and shadows of the element keyed `key`, exiting or not, as
@@ -696,10 +722,13 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let mut shadows: Vec<_> = n.vis.shadows.iter().enumerate().map(|(k, sh)| {
             let sh = self.shadow_at(n.id, k, sh);
-            match P_SHADOWS.get(k) {
-                Some(&p) => crate::el::Shadow { color: self.color(n.id, p, sh.color), ..sh },
-                None => sh,
-            }
+            let mut color = match P_SHADOWS.get(k) {
+                Some(&p) => self.color(n.id, p, sh.color),
+                None => sh.color,
+            };
+            let la = self.shadow_loop_alpha(n.id, k);
+            if la != 1.0 { color = color.alpha(color.a * la); }
+            crate::el::Shadow { color, ..sh }
         }).collect();
         let stuck_k = self.stuck_shadow_alpha(i);
         if stuck_k > 0.0 && let Some(sticky) = &n.sticky {
@@ -746,14 +775,8 @@ impl RuntimeCore {
         if self.transparent { return None; }
         let n = self.tree.nodes.get(self.tree.app_root())?;
         let c = self.color(n.id, P_FILL, n.vis.fill);
-        (c.a > 0.5).then(|| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b < 0.25)
+        (c.a > 0.5).then_some(0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b < 0.25)
     }
-}
-
-/// Whether `path`'s keyed segments end with `key`'s: `slider/knob` matches
-/// `form/#2/slider/#0/knob`, since the `#n` segments stand for elements without keys.
-fn keyed_suffix(path: &str, key: &str) -> bool {
-    element_path::keyed_suffix_matches(path, key)
 }
 
 #[cfg(test)]

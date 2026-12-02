@@ -14,7 +14,7 @@ fn board(items: &[&[(&str, &[u8])]]) -> Option<Board> {
         item
     }).collect();
     let objects: Vec<Retained<objc2::runtime::ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting>>> =
-        items.into_iter().map(|i| objc2::runtime::ProtocolObject::from_retained(i)).collect();
+        items.into_iter().map(objc2::runtime::ProtocolObject::from_retained).collect();
     assert!(pb.writeObjects(&NSArray::from_retained_slice(&objects)));
     Some(pb)
 }
@@ -28,8 +28,7 @@ fn png() -> Vec<u8> {
 }
 
 fn found(pb: &NSPasteboard) -> Vec<Item> {
-    // SAFETY: `pb` is a live `NSPasteboard` created by this test.
-    unsafe { items(pb) }.into_iter().map(|(_, i)| i).collect()
+    items(pb).into_iter().map(|(_, i)| i).collect()
 }
 
 #[test]
@@ -120,12 +119,12 @@ fn parallel_boards_do_not_collide() {
 fn images_are_written_named_for_their_url() {
     let Some(pb) = board(&[&[("public.png", &png())], &[("public.png", &png())], &[("public.url", b"https://e.com/img/kitten.jpg?w=2"), ("public.png", &png())]]) else { return };
     let dir = drop_dir().unwrap();
-    // SAFETY: `pb` is a live `NSPasteboard` created by this test.
-    let entries = unsafe { items(&pb) };
+    let entries = items(&pb);
     let paths: Vec<PathBuf> = entries.iter().filter_map(|(item, f)| match f {
         Item::Image(k, e) => {
             // SAFETY: `item` is a live `NSPasteboardItem` returned from `items(&pb)`.
-            unsafe { write_image(item, k, e, &dir) }
+            let staged = unsafe { stage_image(item, k, e) }?;
+            write_staged_image_with(&staged, || Some(dir.as_path()))
         }
         _ => None,
     }).collect();
@@ -133,6 +132,185 @@ fn images_are_written_named_for_their_url() {
     assert_eq!(names, ["Image.png", "Image 2.png", "kitten.png"]);
     assert_eq!(std::fs::read(&paths[0]).unwrap(), png());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn staged_image_drop_offloads_dir_transcode_and_write_off_calling_thread() {
+    use objc2_app_kit::NSBitmapImageRep;
+    use std::sync::mpsc;
+
+    // Encode a valid 2x1 TIFF to verify off-thread TIFF -> PNG transcoding as well as raw PNG.
+    let png_bytes = png();
+    let tiff_bytes = autoreleasepool(|_| {
+        let rep = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&png_bytes))
+            .expect("NSBitmapImageRep from test PNG");
+        let tiff = rep.TIFFRepresentation().expect("TIFFRepresentation");
+        // SAFETY: `tiff` is retained for this closure and not mutated while borrowed.
+        unsafe { tiff.as_bytes_unchecked() }.to_vec()
+    });
+    let Some(pb) = board(&[
+        &[(FILE_URL, b"file:///tmp/first.txt")],
+        &[("public.url", b"https://e.com/img/photo.tiff"), ("public.tiff", &tiff_bytes)],
+        &[("public.png", &png_bytes)],
+        &[(FILE_URL, b"file:///tmp/last.txt")],
+    ]) else { return };
+
+    let raw_items = items(&pb);
+    let staged: Vec<StagedEntry> = raw_items.iter().filter_map(|(item, found)| match found {
+        Item::File(path) => Some(StagedEntry::File(path.clone())),
+        Item::Image(k, e) => {
+            // SAFETY: `item` is a live `NSPasteboardItem` returned from `items(&pb)`.
+            unsafe { stage_image(item, k, e) }.map(StagedEntry::Image)
+        }
+        Item::Promise(_) => None,
+    }).collect();
+    assert_eq!(staged.len(), 4);
+
+    let caller_thread = std::thread::current().id();
+    let (tx, rx) = mpsc::channel();
+    assert!(spawn_image_drop_with(staged, (12.0, 34.0), move |step| {
+        tx.send((std::thread::current().id(), step)).ok();
+    }));
+
+    let (worker_thread, step) = rx.recv().expect("background drop delivers");
+    assert_ne!(worker_thread, caller_thread, "image dir/transcode/write must run off the caller thread");
+    let FileStep::Drop(paths, at) = step else { panic!("expected FileStep::Drop, got {step:?}") };
+    assert_eq!(at, Some((12.0, 34.0)));
+    assert_eq!(paths.len(), 4);
+    assert_eq!(paths[0], PathBuf::from("/tmp/first.txt"));
+    assert_eq!(paths[1].file_name().unwrap(), "photo.png");
+    assert!(std::fs::read(&paths[1]).unwrap().starts_with(b"\x89PNG"));
+    assert_eq!(paths[2].file_name().unwrap(), "Image.png");
+    assert_eq!(std::fs::read(&paths[2]).unwrap(), png_bytes);
+    assert_eq!(paths[3], PathBuf::from("/tmp/last.txt"));
+
+    // Both written images share one drop directory; clean it up.
+    assert_eq!(paths[1].parent(), paths[2].parent());
+    if let Some(dir) = paths[1].parent() {
+        std::fs::remove_dir_all(dir).ok();
+    }
+}
+
+#[test]
+fn corrupt_tiff_only_drop_leaves_without_creating_temp_dir_and_preserves_sibling_files() {
+    use std::sync::mpsc;
+
+    let bad_tiff = StagedImage {
+        kind: "public.tiff",
+        ext: "png",
+        stem: "broken".into(),
+        bytes: b"not a valid tiff".to_vec(),
+    };
+    let mut created_dir = false;
+    assert_eq!(
+        write_staged_image_with(&bad_tiff, || -> Option<&Path> {
+            created_dir = true;
+            None
+        }),
+        None,
+    );
+    assert!(!created_dir, "corrupt TIFF must fail before creating a temp directory");
+
+    // Corrupt TIFF alone delivers FileStep::Leave.
+    let (tx, rx) = mpsc::channel();
+    assert!(spawn_image_drop_with(vec![StagedEntry::Image(bad_tiff)], (5.0, 6.0), move |step| {
+        tx.send(step).ok();
+    }));
+    assert_eq!(rx.recv().unwrap(), FileStep::Leave);
+
+    // Corrupt TIFF beside a plain file still delivers the plain file.
+    let entries = vec![
+        StagedEntry::File(PathBuf::from("/tmp/keep.txt")),
+        StagedEntry::Image(StagedImage {
+            kind: "public.tiff",
+            ext: "png",
+            stem: "broken".into(),
+            bytes: b"not a tiff".to_vec(),
+        }),
+    ];
+    assert_eq!(materialize_entries(entries), vec![PathBuf::from("/tmp/keep.txt")]);
+}
+
+#[test]
+fn pending_drop_merges_leading_images_and_promises_in_either_completion_order() {
+    // Order 1: images finish first, then two promises.
+    let mut p = PendingDrop::new(3, Vec::new());
+    assert_eq!(p.finish_leading(vec!["file.txt".into(), "img.png".into()]), None);
+    assert_eq!(p.finish_promise(Some("p1.pdf".into())), None);
+    assert_eq!(
+        p.finish_promise(Some("p2.pdf".into())),
+        Some(vec!["file.txt".into(), "img.png".into(), "p1.pdf".into(), "p2.pdf".into()]),
+    );
+
+    // Order 2: promise finishes before images finish; item order stays leading-then-promised.
+    let mut p2 = PendingDrop::new(2, Vec::new());
+    assert_eq!(p2.finish_promise(Some("p1.pdf".into())), None);
+    assert_eq!(
+        p2.finish_leading(vec!["img.png".into()]),
+        Some(vec!["img.png".into(), "p1.pdf".into()]),
+    );
+
+    // Failed promise + empty leading yields empty Vec (turns into FileStep::Leave).
+    let mut p3 = PendingDrop::new(2, Vec::new());
+    assert_eq!(p3.finish_promise(None), None);
+    assert_eq!(p3.finish_leading(Vec::new()), Some(Vec::new()));
+}
+
+#[test]
+fn pending_drop_delivers_once_and_ignores_callbacks_after_it() {
+    // A promise that calls back more often than counted, then fails: no second drop.
+    let mut p = PendingDrop::new(1, vec!["file.txt".into()]);
+    assert_eq!(p.finish_promise(Some("p1.pdf".into())), Some(vec!["file.txt".into(), "p1.pdf".into()]));
+    assert_eq!(p.finish_promise(Some("p2.pdf".into())), None);
+    assert_eq!(p.finish_promise(None), None);
+    assert_eq!(p.finish_leading(vec!["late.png".into()]), None);
+    assert_eq!(p.finish_registering(), None);
+
+    // An empty drop (its one promise failed) becomes one Leave, never a second `Some(vec![])`.
+    let mut p = PendingDrop::new(1, Vec::new());
+    assert_eq!(p.finish_promise(None), Some(Vec::new()));
+    assert_eq!(p.finish_promise(None), None);
+    assert_eq!(p.finish_promise(Some("late.pdf".into())), None);
+}
+
+#[test]
+fn pending_drop_waits_for_every_receiver_to_be_asked() {
+    // A fast source answers while `receive` is still asking: nothing lands before registration ends.
+    let mut p = PendingDrop::registering(vec!["file.txt".into()]);
+    assert_eq!(p.finish_promise(Some("a.png".into())), None, "answered before it was counted");
+    p.add_expected(1);
+    p.add_expected(2);
+    assert_eq!(p.finish_promise(Some("b1.png".into())), None);
+    assert_eq!(p.finish_promise(Some("b2.png".into())), None, "everything is in, but receivers are still being asked");
+    assert_eq!(
+        p.finish_registering(),
+        Some(vec!["file.txt".into(), "a.png".into(), "b1.png".into(), "b2.png".into()]),
+    );
+    assert_eq!(p.finish_promise(Some("extra.png".into())), None);
+    assert_eq!(p.finish_registering(), None);
+
+    // An old-style promise naming more files than types: the drop waits for each file.
+    let mut p = PendingDrop::registering(Vec::new());
+    p.add_expected(1); // staged images
+    p.add_expected(3); // fileNames.count() == 3 > fileTypes.count() == 1
+    assert_eq!(p.finish_registering(), None);
+    assert_eq!(p.finish_promise(Some("1.pdf".into())), None);
+    assert_eq!(p.finish_leading(vec!["img.png".into()]), None);
+    assert_eq!(p.finish_promise(Some("2.pdf".into())), None, "not before its third file");
+    assert_eq!(
+        p.finish_promise(None),
+        Some(vec!["img.png".into(), "1.pdf".into(), "2.pdf".into()]),
+    );
+    // Counting after delivery changes nothing.
+    p.add_expected(5);
+    assert_eq!(p.finish_registering(), None);
+}
+
+#[test]
+fn drop_callbacks_answer_refused_when_their_body_panics() {
+    assert_eq!(contained(7usize, || 1), 1);
+    assert_eq!(contained(0usize, || panic!("boom")), 0);
+    assert!(!contained(Bool::NO, || -> Bool { panic!("boom") }).as_bool());
 }
 
 #[test]

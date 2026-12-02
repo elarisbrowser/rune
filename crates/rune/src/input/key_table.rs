@@ -2,6 +2,8 @@
 //! and keycap formatting. Shared by winit key mapping, browser DOM key events, headless scripts,
 //! key chords, global shortcuts, and the `--keys` overlay.
 
+use std::borrow::Cow;
+
 use winit::keyboard::NamedKey;
 
 use super::chord::{ChordKey, ChordMod, KeyPlatform};
@@ -21,13 +23,14 @@ pub(crate) struct ModSpec {
     pub win_word: &'static str,
 }
 
-/// Modifiers in `Chord`'s canonical `Display` order: `mod`, `ctrl`, `alt`, `shift`, `super`.
+/// Modifiers in `Chord`'s canonical `Display` order: `mod`, `ctrl`, `alt`, `shift`, `super`, `hyper`.
 pub(crate) const MODS: &[ModSpec] = &[
     ModSpec { chord: ChordMod::Primary, aliases: &["mod", "primary"], glyph: "⌘", word: "Ctrl", win_word: "Ctrl" },
     ModSpec { chord: ChordMod::Ctrl, aliases: &["ctrl", "control"], glyph: "⌃", word: "Ctrl", win_word: "Ctrl" },
     ModSpec { chord: ChordMod::Alt, aliases: &["alt", "option", "opt"], glyph: "⌥", word: "Alt", win_word: "Alt" },
     ModSpec { chord: ChordMod::Shift, aliases: &["shift"], glyph: "⇧", word: "Shift", win_word: "Shift" },
     ModSpec { chord: ChordMod::Super, aliases: &["super", "cmd", "command", "meta", "win", "logo"], glyph: "⌘", word: "Super", win_word: "Win" },
+    ModSpec { chord: ChordMod::Hyper, aliases: &["hyper"], glyph: "Hyper", word: "Hyper", win_word: "Hyper" },
 ];
 
 /// Metadata for one non-character, non-function named key across every input and display layer.
@@ -98,7 +101,11 @@ pub(crate) const NAMED_KEYS: &[NamedKeySpec] = &[
     NamedKeySpec::new(ChordKey::Down, Key::Down, NamedKey::ArrowDown, "ArrowDown", &["down", "arrowdown"], "↓", "↓").script("Down"),
     NamedKeySpec::new(ChordKey::ContextMenu, Key::ContextMenu, NamedKey::ContextMenu, "ContextMenu", &["contextmenu", "menu"], "Menu", "Menu").overlay("≣"),
     NamedKeySpec::new(ChordKey::PrintScreen, Key::PrintScreen, NamedKey::PrintScreen, "PrintScreen", &["printscreen", "prtsc"], "Print Screen", "Print Screen").overlay("PrtSc"),
+    NamedKeySpec::new(ChordKey::CapsLock, Key::CapsLock, NamedKey::CapsLock, "CapsLock", &["capslock"], "⇪", "Caps Lock").overlay("Caps"),
+    NamedKeySpec::new(ChordKey::NumLock, Key::NumLock, NamedKey::NumLock, "NumLock", &["numlock"], "Num Lock", "Num Lock").overlay("NumLk"),
     NamedKeySpec::new(ChordKey::ScrollLock, Key::ScrollLock, NamedKey::ScrollLock, "ScrollLock", &["scrolllock"], "Scroll Lock", "Scroll Lock").overlay("ScrLk"),
+    NamedKeySpec::new(ChordKey::ModeChange, Key::ModeChange, NamedKey::ModeChange, "ModeChange", &["modechange"], "Mode Change", "Mode Change").overlay("Mode"),
+    NamedKeySpec::new(ChordKey::GroupNext, Key::GroupNext, NamedKey::GroupNext, "GroupNext", &["groupnext"], "Group Next", "Group Next").overlay("Grp"),
     NamedKeySpec::new(ChordKey::Pause, Key::Pause, NamedKey::Pause, "Pause", &["pause", "break"], "Pause", "Pause"),
     NamedKeySpec::new(ChordKey::Media(MediaKey::PlayPause), Key::Media(MediaKey::PlayPause), NamedKey::MediaPlayPause, "MediaPlayPause", &["mediaplaypause", "playpause"], "⏯", "Play/Pause"),
     NamedKeySpec::new(ChordKey::Media(MediaKey::Play), Key::Media(MediaKey::Play), NamedKey::MediaPlay, "MediaPlay", &["mediaplay"], "▶", "Play"),
@@ -170,6 +177,7 @@ pub(crate) const fn mod_spec(m: ChordMod) -> &'static ModSpec {
         ChordMod::Alt => &MODS[2],
         ChordMod::Shift => &MODS[3],
         ChordMod::Super => &MODS[4],
+        ChordMod::Hyper => &MODS[5],
     }
 }
 
@@ -197,7 +205,7 @@ fn held_mod_specs(m: Mods) -> impl Iterator<Item = &'static ModSpec> {
         (m.logo || (mac && m.cmd), ChordMod::Super),
     ]
     .into_iter()
-    .filter_map(|(on, cm)| on.then(|| mod_spec(cm)))
+    .filter(|&(on, _)| on).map(|(_, cm)| mod_spec(cm))
 }
 
 /// Apple's order: Control, Option, Shift, Command (`⌃⌥⇧⌘`), for the `--keys` overlay.
@@ -250,6 +258,26 @@ pub(crate) fn named_key_from_str(name: &str) -> Option<Key> {
         return Some(Key::Function(n));
     }
     NAMED_KEYS.iter().find(|k| k.dom_name == name || k.script_name == name).map(|k| k.key.clone())
+}
+
+/// The DOM `KeyboardEvent.key` name of `key`: a character key's text, `"F1"`..`"F24"`, or
+/// the named key's DOM name (`"ArrowLeft"`, `"Enter"`, `"MediaPlayPause"`). `None` for a key
+/// with no DOM name Rune knows (a lone modifier).
+pub fn dom_key(key: &Key) -> Option<Cow<'static, str>> {
+    match key {
+        Key::Text(t) => Some(Cow::Owned(t.clone())),
+        Key::Command(c) => Some(Cow::Owned(c.to_string())),
+        Key::Function(n) => Some(Cow::Owned(format!("F{n}"))),
+        _ => NAMED_KEYS.iter().find(|k| k.key == *key).map(|k| Cow::Borrowed(k.dom_name)),
+    }
+}
+
+/// The `Key` for a DOM `KeyboardEvent.key` name: one character as `Key::Text`, `"F1"`..`"F24"`,
+/// or a named key's DOM name. Case-sensitive; `None` for names Rune doesn't handle.
+pub fn key_from_dom(name: &str) -> Option<Key> {
+    if let Some(n) = parse_function_key(name, 'F') { return Some(Key::Function(n)); }
+    if let Some(k) = NAMED_KEYS.iter().find(|k| k.dom_name == name) { return Some(k.key.clone()); }
+    (name.chars().count() == 1).then(|| Key::Text(name.to_owned()))
 }
 
 fn named_by_alias(alias: &str) -> Option<&'static NamedKeySpec> {
@@ -392,6 +420,8 @@ mod tests {
             assert!(winit_keys.insert(k.winit), "duplicate NamedKey: {:?}", k.winit);
             assert_eq!(key_from_winit(k.winit), Some(k.key.clone()));
             assert_eq!(named_key_from_str(k.dom_name), Some(k.key.clone()));
+            assert_eq!(dom_key(&k.key).as_deref(), Some(k.dom_name));
+            assert_eq!(key_from_dom(k.dom_name), Some(k.key.clone()));
             assert_eq!(named_key_from_str(k.script_name), Some(k.key.clone()));
             assert_eq!(chord_key_from_key(&k.key), Some(k.chord));
             assert_eq!(chord_key_canonical(k.chord), k.aliases[0]);
@@ -410,6 +440,8 @@ mod tests {
             let f_lower = format!("f{n}");
             assert_eq!(key_from_winit(WINIT_FUNCTION_KEYS[(n - 1) as usize]), Some(Key::Function(n)));
             assert_eq!(named_key_from_str(&f_upper), Some(Key::Function(n)));
+            assert_eq!(key_from_dom(&f_upper), Some(Key::Function(n)));
+            assert_eq!(dom_key(&Key::Function(n)).as_deref(), Some(f_upper.as_str()));
             assert_eq!(parse_function_key(&f_upper, 'F'), Some(n));
             assert_eq!(parse_function_key(&f_lower, 'f'), Some(n));
             assert_eq!(shortcut_named_label(&f_lower), Some(f_upper));
@@ -417,6 +449,12 @@ mod tests {
         for bad in ["F", "F0", "F01", "F+1", "F25", "f1"] {
             assert_eq!(named_key_from_str(bad), None, "should reject {bad:?}");
         }
+        for text in ["a", "A", " ", "é"] {
+            assert_eq!(key_from_dom(text), Some(Key::Text(text.into())));
+            assert_eq!(dom_key(&Key::Text(text.into())).as_deref(), Some(text));
+        }
+        assert_eq!(key_from_dom("Left"), None, "script names aren't DOM names");
+        assert_eq!(key_from_dom("Shift"), None);
     }
 
     #[test]

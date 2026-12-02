@@ -1,13 +1,16 @@
 //! Layouts derived from a pipeline's shaders, for a pipeline made with `layout: None`, as
 //! wgpu-core derives them: each group holds every resource the pipeline's entry points use,
 //! visible to the stages that use it and typed by its declaration, and the immediates are as
-//! large as the largest a stage uses. `get_bind_group_layout` hands out its groups.
+//! large as the largest a stage uses. `get_bind_group_layout` hands out its groups. A module
+//! that failed to parse or an entry point it doesn't have is an `Err`, which the caller reports
+//! to the error scope as an explicit layout's failure would be, rather than a panic.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use wgpu::naga;
 
-use super::layout::{BindGroupLayout, PipelineLayout};
+use super::layout::{BindGroupLayout, LayoutRaw, PipelineLayout};
 use super::shader::ShaderModule;
 
 /// An entry point a layout is derived from.
@@ -17,15 +20,15 @@ pub(super) struct Use<'a> {
     pub(super) kind: naga::ShaderStage,
 }
 
-pub(super) fn layout(label: &str, uses: &[Use<'_>]) -> PipelineLayout {
+pub(super) fn layout(label: &str, uses: &[Use<'_>]) -> Result<Arc<LayoutRaw>, String> {
     let mut groups: BTreeMap<u32, BTreeMap<u32, wgpu::BindGroupLayoutEntry>> = BTreeMap::new();
     let mut immediates = 0;
     for point in uses {
         let Some(ShaderModule::Naga(ir)) = point.module.as_custom::<ShaderModule>() else {
             super::unsupported!("{label}: a layout derived from a precompiled library's entry points")
         };
-        let (module, info) = ir.parts();
-        let index = entry(module, point).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let (module, info) = ir.try_parsed()?;
+        let index = entry(module, point)?;
         let used = info.get_entry_point(index);
         let visibility = match point.kind {
             naga::ShaderStage::Vertex => wgpu::ShaderStages::VERTEX,
@@ -40,10 +43,32 @@ pub(super) fn layout(label: &str, uses: &[Use<'_>]) -> PipelineLayout {
                 continue;
             }
             let Some(binding) = var.binding else { continue };
+            if binding.group >= 8 {
+                return Err(format!("bind group {} exceeds maximum (8)", binding.group));
+            }
             let ty = binding_type(module, var).unwrap_or_else(|what| super::unsupported!("{label}: {what}"));
-            groups.entry(binding.group).or_default().entry(binding.binding)
-                .and_modify(|e| e.visibility |= visibility)
-                .or_insert(wgpu::BindGroupLayoutEntry { binding: binding.binding, visibility, ty, count: None });
+            match groups.entry(binding.group).or_default().entry(binding.binding) {
+                std::collections::btree_map::Entry::Occupied(mut existing) => {
+                    if existing.get().ty != ty {
+                        return Err(format!(
+                            "@group({}) @binding({}) has conflicting types {:?} and {:?}",
+                            binding.group,
+                            binding.binding,
+                            existing.get().ty,
+                            ty,
+                        ));
+                    }
+                    existing.get_mut().visibility |= visibility;
+                }
+                std::collections::btree_map::Entry::Vacant(vacant) => {
+                    vacant.insert(wgpu::BindGroupLayoutEntry {
+                        binding: binding.binding,
+                        visibility,
+                        ty,
+                        count: None,
+                    });
+                }
+            }
         }
     }
     let count = groups.keys().next_back().map_or(0, |&g| g + 1);
@@ -52,7 +77,7 @@ pub(super) fn layout(label: &str, uses: &[Use<'_>]) -> PipelineLayout {
         BindGroupLayout::new(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &entries })
     }).collect();
     let refs: Vec<_> = layouts.iter().map(Some).collect();
-    PipelineLayout::from_groups(&refs, immediates)
+    Ok(PipelineLayout::from_groups(&refs, immediates).raw)
 }
 
 /// The index of `point`'s entry point: the named one, or the module's only one of its kind.

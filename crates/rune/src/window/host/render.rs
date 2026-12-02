@@ -23,8 +23,16 @@ pub(super) struct PreparedWindowFrame {
     pub(super) target_format: wgpu::TextureFormat,
     pub(super) size: (u32, u32),
     pub(super) part: Option<Vec<[i32; 4]>>,
-    #[cfg_attr(not(any(target_os = "windows", feature = "frame-profile")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            target_os = "windows",
+            all(unix, not(target_vendor = "apple"), not(target_os = "android")),
+            feature = "frame-profile",
+        )),
+        allow(dead_code)
+    )]
     pub(super) present_rect: Option<Vec<[i32; 4]>>,
+    pub(super) capture: Option<crate::frame::capture::GpuCaptureBatch>,
 }
 
 /// Optional `frame-profile` timestamps and diagnostics carried across one window frame.
@@ -238,7 +246,7 @@ pub(super) fn prepare_window_render(
     let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
         unreachable!("window and gpu live across frame");
     };
-    let target_format = if host.app.rt().srgb_blend() { l.config.format.remove_srgb_suffix() } else { l.config.format };
+    let target_format = crate::window::blend_target(l.config.format, host.app.rt().srgb_blend());
     let view = drawable.texture.create_view(&wgpu::TextureViewDescriptor {
         format: (target_format != l.config.format).then_some(target_format),
         ..Default::default()
@@ -262,7 +270,7 @@ pub(super) fn prepare_window_render(
                 let premultiplied = l.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
                 let punch_ready = renderer.surface_punch_ready();
                 let native = &mut l.native;
-                let layers = native.video_layers.frame(&rt.surfaces, native.mode.handover(), premultiplied, punch_ready);
+                let layers = native.video_layers.frame(&rt.surfaces, &rt.instances, native.mode.handover(), premultiplied, punch_ready);
                 renderer.set_punched_surfaces(layers.punched);
                 layers_again = layers.again;
             }
@@ -310,31 +318,29 @@ pub(super) fn prepare_window_render(
             Some("alpha")
         } else if images_changed {
             Some("image")
-        } else if host.app.compositor_draws_own() {
+        } else if host.app.compositor_draws_own() && !host.app.compositor_partial_frames() {
             Some("compositor")
         } else {
             None
         };
+        // A compositor that opted in to partial frames: its `draw_with` takes what's armed, and
+        // its effect slots, unchanged (`Frame::effects_unchanged`), don't stop the arming.
+        renderer.arm_for_compositor(whole.is_none() && host.app.compositor_partial_frames());
         // A new swap chain (`rebind_alpha`, a replaced surface, any configure: a resize, a blend
         // switch, `acquire` retrying an outdated surface) draws its first frame whole, through
         // `plan`, even when only a loop asked for it (the step has run; the frame draws it whole).
         let swap = l.surface.as_ref().map_or(0, crate::window::surface::configure::generation);
         let atlas = damage::GlyphAtlas::of(&rt.text.atlas);
-        #[cfg(target_os = "windows")]
-        let armed = {
-            let loop_ok = looped.is_none_or(|p| match l.damage.can_patch_loop(&rt.instances, p, size, rt.clear_color(), swap, atlas) {
-                Ok(()) => true,
-                Err(why) => { profile.set_loop_why(why); false }
-            });
-            looped.map(Vec::as_slice).filter(|_| whole.is_none() && loop_ok).and_then(|p| {
-                match renderer.arm_loop(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, rt.clear_color(), size, l.config.format, copy_dst) {
-                    Ok(rects) => Some((p, rects)),
-                    Err(why) => { profile.set_loop_why(why); None }
-                }
-            })
-        };
-        #[cfg(not(target_os = "windows"))]
-        let armed: Option<(&[u32], Vec<[i32; 4]>)> = None;
+        let loop_ok = looped.is_none_or(|p| match l.damage.can_patch_loop(&rt.instances, p, size, rt.clear_color(), swap, atlas) {
+            Ok(()) => true,
+            Err(why) => { profile.set_loop_why(why); false }
+        });
+        let armed = looped.map(Vec::as_slice).filter(|_| whole.is_none() && loop_ok).and_then(|p| {
+            match renderer.arm_loop(&gpu.device, &gpu.queue, rt.paint_count(), &rt.instances, p, rt.clear_color(), size, l.config.format, copy_dst) {
+                Ok(rects) => Some((p, rects)),
+                Err(why) => { profile.set_loop_why(why); None }
+            }
+        });
         if let Some((p, present)) = armed {
             l.damage.patched(&rt.instances, p);
             Some(present)
@@ -356,6 +362,7 @@ pub(super) fn prepare_window_render(
         size,
         part,
         present_rect: None,
+        capture: None,
     })
 }
 
@@ -403,6 +410,25 @@ pub(super) fn render_window_frame(
     // A client-side frame's rounded bottom corners: faded off the premultiplied composition,
     // before a surface that takes straight alpha converts it.
     crate::window::surface::corners::draw(l.corners.as_ref(), &mut prepared.encoder, target, corners);
+    let captures = host.app.rt_mut().take_frame_captures();
+    if !captures.is_empty() {
+        let (src_texture, can_copy) = match &l.alpha {
+            Some(alpha) => (alpha.texture(), true),
+            None => (&prepared.frame.texture, l.config.usage.contains(wgpu::TextureUsages::COPY_SRC)),
+        };
+        let scale = host.app.rt().env.scale;
+        prepared.capture = crate::frame::capture::encode_gpu_captures(
+            &gpu.device,
+            &mut prepared.encoder,
+            src_texture,
+            can_copy,
+            prepared.target_format,
+            prepared.size,
+            scale,
+            captures,
+            &mut |id, res| host.frame_capture.send(id, res),
+        );
+    }
     if let Some(alpha) = &l.alpha { alpha.draw(&mut prepared.encoder, &prepared.view); }
     profile.mark_encoded();
     if host.poll_device_for_terminal_loss() { return false; }
@@ -410,6 +436,7 @@ pub(super) fn render_window_frame(
 }
 
 #[allow(unsafe_code)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn submit_and_present_window(
     host: &mut Host,
     prepared: PreparedWindowFrame,
@@ -435,11 +462,19 @@ pub(super) fn submit_and_present_window(
         view,
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         mut encoder,
-        #[cfg(any(target_os = "windows", feature = "frame-profile"))]
+        #[cfg(any(
+            target_os = "windows",
+            all(unix, not(target_vendor = "apple"), not(target_os = "android")),
+            feature = "frame-profile",
+        ))]
         present_rect,
+        mut capture,
         ..
     } = prepared;
     if host.poll_device_for_terminal_loss() || host.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost()) {
+        if let Some(batch) = capture.take() {
+            batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| host.frame_capture.send(id, res));
+        }
         drop((encoder, view, frame));
         host.note_frame_texture_released();
         return crate::time::now();
@@ -447,6 +482,9 @@ pub(super) fn submit_and_present_window(
     #[cfg(target_os = "linux")]
     let readback = {
         let (Some(l), Some((gpu, _))) = (host.win.as_mut(), host.gpu.as_mut()) else {
+            if let Some(batch) = capture.take() {
+                batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| host.frame_capture.send(id, res));
+            }
             drop((encoder, view, frame));
             host.note_frame_texture_released();
             return crate::time::now();
@@ -454,6 +492,9 @@ pub(super) fn submit_and_present_window(
         crate::window::linux::handover::readback(l, gpu, &mut encoder, &frame)
     };
     let Some((gpu, renderer)) = host.gpu.as_mut() else {
+        if let Some(batch) = capture.take() {
+            batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| host.frame_capture.send(id, res));
+        }
         drop((encoder, view, frame));
         host.note_frame_texture_released();
         return crate::time::now();
@@ -469,15 +510,24 @@ pub(super) fn submit_and_present_window(
     let terminal_lost = host.poll_device_for_terminal_loss();
     let gpu_lost = host.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost());
     if !crate::render::loss_latch::should_present_after_submit(gpu_lost, terminal_lost) {
+        if let Some(batch) = capture.take() {
+            batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| host.frame_capture.send(id, res));
+        }
         drop(frame);
         host.note_frame_texture_released();
         return crate::time::now();
     }
     let (Some(l), Some((gpu, _))) = (host.win.as_mut(), host.gpu.as_mut()) else {
+        if let Some(batch) = capture.take() {
+            batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| host.frame_capture.send(id, res));
+        }
         drop(frame);
         host.note_frame_texture_released();
         return crate::time::now();
     };
+    if let Some(batch) = capture.take() {
+        batch.spawn_native(gpu.clone(), host.frame_capture.sink());
+    }
     profile.mark_submitted();
     crate::marks::mark_once(&FIRST_ENCODED, "frame.first.encoded");
     *encoded = host.frame_reports.stamp();
@@ -496,6 +546,12 @@ pub(super) fn submit_and_present_window(
         let rects: Vec<_> = rects.iter().map(|&[left, top, right, bottom]| windows::Win32::Foundation::RECT { left, top, right, bottom }).collect();
         hal.set_present_rects(&rects);
     }
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    if host.wayland
+        && let (Some(rects), Some(surface)) = (&present_rect, l.surface.as_ref())
+    {
+        damage::vulkan_present::set_present_rects(surface, rects);
+    }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     if host.wayland && let Some(blur) = l.native.wayland_backdrop.as_mut() {
         let rt = host.app.rt();
@@ -507,6 +563,7 @@ pub(super) fn submit_and_present_window(
             (l.config.width, l.config.height),
             rt.window_scale(),
             rt.paint.wayland_material_blurs(),
+            rt.paint.has_materials(),
             false,
         );
     }
@@ -611,7 +668,7 @@ pub(super) fn submit_and_present_window(
     // any synchronous wait above; a lost frame must keep `surface_retries` moving toward GiveUp.
     if finalize_present_retries(gpu.is_lost(), &mut l.surface_retries) {
         #[cfg(target_os = "windows")]
-        l.native.video_layers.drawn(|key| renderer.surface_drew_isolated(key));
+        l.native.video_layers.drawn(l.native.mode.handover(), |key| renderer.surface_drew_isolated(key));
         #[cfg(target_os = "linux")]
         see_through_for_layers(l, gpu);
         crate::window::frame_presented();
@@ -619,6 +676,9 @@ pub(super) fn submit_and_present_window(
         #[cfg(target_os = "macos")]
         if let Some(shadow) = &l.native.shadow { shadow.presented(); }
         renderer.warm_effects(&gpu.device);
+        submit_gpu_subtree_captures(host);
+    } else {
+        host.subtree_readbacks.fail_all(host.app.rt_mut(), "GPU device lost");
     }
     #[cfg(feature = "frame-profile")]
     profile.build_frame(
@@ -644,6 +704,37 @@ pub(super) fn should_commit_rebind(
     lost: bool,
 ) -> bool {
     polled.is_ok() && !lost
+}
+
+/// Polls any in-flight non-blocking GPU subtree captures and requests a redraw once any complete.
+pub(in crate::window) fn poll_subtree_captures(host: &mut Host) -> bool {
+    if host.subtree_readbacks.is_empty() {
+        return false;
+    }
+    let device = host.gpu.as_ref().map(|(g, _)| &g.device);
+    let lost = host.gpu.as_ref().is_none_or(|(g, _)| g.is_lost());
+    let done = host.subtree_readbacks.poll(device, lost, host.app.rt_mut());
+    if done && let Some(w) = host.win.as_ref() {
+        w.request_redraw();
+    }
+    done
+}
+
+/// Submits any pending `Tx::capture_subtree` requests against the live GPU device/renderer without
+/// blocking the UI thread, waking the host via `WakeEvent::App` when readback completes.
+pub(in crate::window) fn submit_gpu_subtree_captures(host: &mut Host) {
+    let _ = poll_subtree_captures(host);
+    if !host.app.rt().has_pending_subtree_captures() {
+        return;
+    }
+    let Some((gpu, renderer)) = host.gpu.as_mut() else { return };
+    let handle = host.native_handle.clone();
+    let resolved_now = host.subtree_readbacks.submit(gpu, renderer, host.app.rt_mut(), move || {
+        handle.send(crate::window::WakeEvent::App);
+    });
+    if resolved_now && let Some(w) = host.win.as_ref() {
+        w.request_redraw();
+    }
 }
 
 /// Finalizes post-present status after submission, presentation, and any synchronous GPU wait.
@@ -697,6 +788,7 @@ pub(in crate::window) fn record_trace_frame(
     if host.args.frames.is_some_and(|n| host.trace_frames >= n) {
         // While the window still shows its last frames.
         trace.settle_presents(crate::frame::present_time::SETTLE);
+        host.idle_inhibit.release();
         host.life.finish();
         return true;
     }

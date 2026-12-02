@@ -5,17 +5,19 @@
 use std::future::ready;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 
 #[cfg(debug_assertions)]
 use objc2_foundation::NSString;
 #[cfg(debug_assertions)]
 use objc2_metal::MTLEvent;
-use objc2_metal::{MTLCommandQueue, MTLDevice, MTLLanguageVersion, MTLLibrary, MTLSharedEvent};
+use objc2::runtime::ProtocolObject;
+use objc2_metal::{MTLCommandQueue, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLSharedEvent};
 use parking_lot::Mutex;
 use wgpu::custom::*;
 
-use super::encode::{Inert, MetalEncoder, Zeros, zero_shared_texture, zero_texture};
+use super::cache::PipelineCache;
+use super::encode::{MetalEncoder, Zeros, zero_shared_texture, zero_texture};
 use super::layout::{BindGroup, BindGroupLayout, PipelineLayout};
 use super::resource::{Live, MetalBuffer, MetalSampler, MetalTexture};
 use super::shader::ShaderModule;
@@ -30,6 +32,8 @@ pub(crate) struct Shared {
     pub(super) queue: Obj<dyn MTLCommandQueue>,
     pub(super) event: Obj<dyn MTLSharedEvent>,
     pub(super) msl: ((u8, u8), MTLLanguageVersion),
+    /// Whether sampled textures on this device use `MTLStorageMode::Shared` (`crate::shared_texture`).
+    shared_textures: AtomicBool,
     pub(super) state: Mutex<State>,
     /// Buffers alive, for `Device::get_internal_counters`.
     pub(super) buffers: Arc<AtomicIsize>,
@@ -42,6 +46,9 @@ pub(crate) struct Shared {
     pub(super) recording: AtomicUsize,
     /// What new textures are zeroed from, made with the first.
     pub(super) zeros: OnceLock<Zeros>,
+    /// Default depth-stencil state (compare `Always`, writes off, stencil off), bound when
+    /// resetting a render pass instead of passing `nil` to `setDepthStencilState:`.
+    default_depth_stencil: OnceLock<Obj<dyn MTLDepthStencilState>>,
     /// Rune's precompiled pipelines, loaded with the first pipeline that looks one up.
     pub(super) builtin: OnceLock<Option<Obj<dyn MTLLibrary>>>,
     /// Whether the GPU stopped running this queue's work, and who hears it.
@@ -51,6 +58,15 @@ pub(crate) struct Shared {
     pub(super) dispatch: Mutex<()>,
     /// Active `Device::push_error_scope` stack for capturing shader and pipeline errors.
     pub(super) scopes: Mutex<ErrorScopes>,
+    /// `Device::on_uncaptured_error`'s handler: errors no scope captured go to it (`report`).
+    uncaptured: Mutex<Option<Uncaptured>>,
+}
+
+#[derive(Clone)]
+struct Uncaptured(Arc<dyn wgpu::UncapturedErrorHandler>);
+
+impl std::fmt::Debug for Uncaptured {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Uncaptured") }
 }
 send_sync!(Shared);
 
@@ -89,6 +105,15 @@ impl std::fmt::Debug for Lost {
     }
 }
 
+fn error(filter: wgpu::ErrorFilter, message: String) -> wgpu::Error {
+    let source = Box::new(std::io::Error::other(message.clone()));
+    match filter {
+        wgpu::ErrorFilter::Validation => wgpu::Error::Validation { source, description: message },
+        wgpu::ErrorFilter::OutOfMemory => wgpu::Error::OutOfMemory { source },
+        wgpu::ErrorFilter::Internal => wgpu::Error::Internal { source, description: message },
+    }
+}
+
 impl Shared {
     /// Records an error of `filter` into the current thread's innermost matching error scope,
     /// returning `true` when a scope captured it and `false` when no matching scope is active.
@@ -98,15 +123,20 @@ impl Shared {
         let Some((_, _, _, slot)) = scopes.stack.iter_mut().rev().find(|(_, thread, kind, _)| *thread == tid && *kind == filter) else {
             return false;
         };
-        if slot.is_none() {
-            let source = Box::new(std::io::Error::other(message.clone()));
-            *slot = Some(match filter {
-                wgpu::ErrorFilter::Validation => wgpu::Error::Validation { source, description: message },
-                wgpu::ErrorFilter::OutOfMemory => wgpu::Error::OutOfMemory { source },
-                wgpu::ErrorFilter::Internal => wgpu::Error::Internal { source, description: message },
-            });
-        }
+        if slot.is_none() { *slot = Some(error(filter, message)); }
         true
+    }
+
+    /// Reports an error as wgpu does: to the current thread's innermost matching error scope,
+    /// else to `Device::on_uncaptured_error`'s handler, else as a panic, as wgpu's default
+    /// handler does.
+    pub(super) fn report(&self, filter: wgpu::ErrorFilter, message: String) {
+        if self.capture_error(filter, message.clone()) { return }
+        let handler = self.uncaptured.lock().clone();
+        match handler {
+            Some(Uncaptured(handler)) => handler(error(filter, message)),
+            None => panic!("{message}"),
+        }
     }
 
     /// Marks the device lost once with `(reason, message)`, enqueues its device-lost callback
@@ -123,6 +153,29 @@ impl Shared {
             }
         }
         self.dispatch();
+    }
+
+    /// A cached default `MTLDepthStencilState` (compare `Always`, depth writes off, no stencil)
+    /// for resetting a render encoder without passing `nil` to `setDepthStencilState:`.
+    pub(super) fn default_depth_stencil(&self) -> &ProtocolObject<dyn MTLDepthStencilState> {
+        self.default_depth_stencil.get_or_init(|| {
+            let desc = MTLDepthStencilDescriptor::new();
+            self.device
+                .newDepthStencilStateWithDescriptor(&desc)
+                .expect("a default Metal depth stencil state")
+        })
+    }
+
+    /// Whether sampled textures on this device use `MTLStorageMode::Shared`.
+    pub(super) fn shared_textures(&self) -> bool {
+        self.shared_textures.load(Ordering::Relaxed)
+    }
+
+    /// Overrides `shared_textures` in tests so both the Shared (`replaceRegion`) and Private
+    /// (staged blit) paths are exercised on every `Apple1`-capable Mac host.
+    #[cfg(test)]
+    pub(super) fn set_shared_textures(&self, on: bool) {
+        self.shared_textures.store(on, Ordering::Relaxed);
     }
 
     /// The device is lost, and its callback hears it once (a command buffer's failure does it
@@ -155,10 +208,15 @@ pub(super) fn new(
         queue.setLabel(Some(&NSString::from_str("rune metal queue")));
         event.setLabel(Some(&NSString::from_str("rune metal event")));
     }
+    let shared_textures = AtomicBool::new(crate::shared_texture::device_supports_shared_textures(
+        device.supportsFamily(MTLGPUFamily::Apple1),
+        &device.name().to_string(),
+    ));
     let shared = Arc::new(Shared {
         queue,
         event,
         msl: msl_version(),
+        shared_textures,
         state: Mutex::new(State::default()),
         buffers: Arc::default(),
         bind_groups: Arc::default(),
@@ -166,10 +224,12 @@ pub(super) fn new(
         render_pipelines: Arc::default(),
         recording: AtomicUsize::new(0),
         zeros: OnceLock::new(),
+        default_depth_stencil: OnceLock::new(),
         builtin: OnceLock::new(),
         lost: Mutex::new(Lost::default()),
         dispatch: Mutex::new(()),
         scopes: Mutex::new(ErrorScopes::default()),
+        uncaptured: Mutex::new(None),
         device,
     });
     let device = MetalDevice { shared: shared.clone(), features: desc.required_features, limits: desc.required_limits.clone() };
@@ -221,7 +281,14 @@ impl DeviceInterface for MetalDevice {
     fn create_compute_pipeline(&self, desc: &wgpu::ComputePipelineDescriptor<'_>) -> DispatchComputePipeline {
         DispatchComputePipeline::custom(super::compute::create(&self.shared, desc))
     }
-    unsafe fn create_pipeline_cache(&self, _: &wgpu::PipelineCacheDescriptor<'_>) -> DispatchPipelineCache { DispatchPipelineCache::custom(Inert) }
+    unsafe fn create_pipeline_cache(&self, desc: &wgpu::PipelineCacheDescriptor<'_>) -> DispatchPipelineCache {
+        let (cache, refused) = PipelineCache::new(&self.shared.device, desc);
+        if refused && !desc.fallback {
+            let label = desc.label.unwrap_or("PipelineCache");
+            self.shared.report(wgpu::ErrorFilter::Validation, format!("{label}: the data isn't a cache for this GPU and macOS build"));
+        }
+        DispatchPipelineCache::custom(cache)
+    }
     fn create_buffer(&self, desc: &wgpu::BufferDescriptor<'_>) -> DispatchBuffer {
         DispatchBuffer::custom(MetalBuffer::new(&self.shared, desc.size, desc.usage, desc.label))
     }
@@ -275,7 +342,7 @@ impl DeviceInterface for MetalDevice {
             None => lost.callback = Some(callback),
         }
     }
-    fn on_uncaptured_error(&self, _: Arc<dyn wgpu::UncapturedErrorHandler>) {}
+    fn on_uncaptured_error(&self, handler: Arc<dyn wgpu::UncapturedErrorHandler>) { *self.shared.uncaptured.lock() = Some(Uncaptured(handler)); }
     fn push_error_scope(&self, filter: wgpu::ErrorFilter) -> u32 {
         let mut scopes = self.shared.scopes.lock();
         scopes.next = scopes.next.wrapping_add(1);

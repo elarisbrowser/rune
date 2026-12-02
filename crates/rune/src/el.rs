@@ -21,6 +21,11 @@ pub(crate) mod data;
 mod direction;
 pub(crate) mod drop;
 pub(crate) mod effect;
+
+/// An effect slot (`El::effect`): size it like any box.
+pub fn effect(mark: u32) -> El {
+    base(FlexDirection::Row).effect(mark)
+}
 mod element_info;
 mod enter_delay;
 mod focus;
@@ -45,8 +50,16 @@ mod ride_trailing;
 mod scroll;
 mod selection_scope;
 mod selection_style;
+mod shader;
 mod sticky;
 mod text;
+
+pub fn text(content: impl Into<String>) -> El {
+    let mut e = base(FlexDirection::Row);
+    e.role = RoleTag::TEXT;
+    e.text = Some(crate::cold::SharedBox::new(TextSpec::new(content.into())));
+    e
+}
 mod text_spec;
 mod tx;
 pub(crate) mod virtual_list;
@@ -57,11 +70,14 @@ mod visuals;
 pub use a11y::{AutoComplete, Current, HasPopup, LiveRegion, Orientation};
 pub(crate) use a11y::{A11y, Checked};
 pub use anchor::{Anchor, Side, anchor_rect, anchor_rect_in};
-pub(crate) use crate::clipboard::tx::{ClipboardRead, CopyImageCallback, CopyImageFn, ReadFn};
+pub(crate) use crate::clipboard::tx::{
+    ClipboardFormatRead, ClipboardFormatsRead, ClipboardRead, CopyImageCallback, CopyImageFn,
+    FormatReadFn, FormatsFn, PrimaryReadFn, PrimarySelectionRead, ReadFn,
+};
 pub use crate::cursor::{Cursor, CursorImage};
 pub use direction::Direction;
 pub(crate) use direction::{DirEffect, DirEvent, Flow, Pin, mirror_anchor, mirror_side, mirror_visual, step as step_direction};
-pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo};
+pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo, FileDragId};
 pub(crate) use drop::{DropHoverFn, DropSpec};
 pub(crate) use focus::FocusSpec;
 pub(crate) use focus::ModalSpec;
@@ -69,14 +85,16 @@ pub(crate) use handler_set::{CustomA11yAction, Handlers};
 pub use grid::{GridRow, grid};
 pub use handlers::{Drag, Phase, PointerEvent, PointerPress, SwipeEdge};
 pub(crate) use handlers::{A11yActionFn, AnyPressFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, PointerFn, PointerMotionFn, PressFn, SetValueFn, StepFn, StepLimitFn, WindowDrag};
-pub(crate) use help::{HELP_KEY, HELP_ROW, help_words};
-pub use input::{Autofill, InputMode, InputSpec, auto_grow, edit_access, text_input};
+pub use help::HelpKey;
+pub(crate) use help::{HELP_KEY, HELP_ROW, HelpKeyIcon, help_words};
+pub use input::{Autofill, InputMode, InputSpec, TextGeometryLine, auto_grow, edit_access, text_input};
 pub(crate) use input::InputModelFlags;
 pub use items::VirtualItems;
+pub use layout::GridTrack;
 #[doc(hidden)]
 pub use layout::PathBind;
 pub use pills::{InlineIcon, InlineImage};
-pub use rare::OptionAsAlt;
+pub use rare::{ImePurpose, OptionAsAlt};
 pub(crate) use rare::{ElCold, ElFlags, RoleTag, VirtualFlat};
 pub use rune_motion::Cycle;
 pub(crate) use scroll::FadeStyle;
@@ -85,38 +103,35 @@ pub use scroll::ScrollSpec;
 pub(crate) use scroll::{AtBottomFn, ScrollAxes, ScrollEdges, VisibleRowsFn};
 pub(crate) use selection_scope::{apply_selection_off, selection_off};
 pub use selection_style::SelectionStyle;
+pub use shader::ElementShader;
+pub use shader::MAX_SHADER_UNIFORM_BYTES;
+pub use shader::MAX_SHADER_UNIFORM_FLOATS;
+pub use shader::ShaderSpec;
+pub use shader::ShaderUniforms;
 pub(crate) use sticky::{Sticky, StickyEdge};
-pub(crate) use text_spec::{Elide, InlineAnchor, TextDir, TextDirEvent, TextFlags, step_text_dir, wipe_links, wipe_string};
+pub(crate) use text_spec::{Elide, Extract, InlineAnchor, LinkIds, TextDir, TextDirEvent, TextFlags, TrailingLastLine, step_text_dir, wipe_links, wipe_string};
 pub use text_spec::LineFill;
+pub use text_spec::TextShadow;
 pub use text_spec::TextSpec;
-pub(crate) use tx::{Commit, FocusAsk, FullScreenRequest, HoverSnapshot, MotionSource, SelectRequest, SubtreeChange, TraceCalls, innermost_hover_key};
+pub use text_spec::TextStroke;
+pub(crate) use tx::{Commit, FocusAsk, FullScreenRequest, HoverSnapshot, MotionSource, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, SubtreeChange, TraceCalls, innermost_hover_key};
 pub use tx::{Shell, Tx};
-pub(crate) use visual::VisualFlags;
+pub(crate) use visual::{PaintContain, VisualFlags};
 pub use visual::{Visual, VisualCold};
 pub(crate) use visuals::{GradientGeometry, RadialGradient};
 pub use visuals::{Outline, RadialRadius, Shadow};
 
-/// An effect slot (`El::effect`): size it like any box.
-pub fn effect(mark: u32) -> El {
-    base(FlexDirection::Row).effect(mark)
-}
-
-pub fn text(content: impl Into<String>) -> El {
-    let mut e = base(FlexDirection::Row);
-    e.role = RoleTag::TEXT;
-    e.text = Some(crate::cold::SharedBox::new(TextSpec::new(content.into())));
-    e
-}
-
 /// Transparent glyph-less text layer backed by app-placed character boxes
-/// ([`PositionedText`](crate::PositionedText)), for selectable and copyable text over an
-/// externally painted page bitmap (such as a PDF).
+/// ([`PositionedText`](crate::PositionedText)), for selectable, copyable, and accessible text over
+/// an externally painted page bitmap (such as a PDF).
 ///
 /// Defaults to [`El::selectable`](El::selectable)`(true)` with [`Cursor::Text`]; draws zero
 /// glyphs and paints only selection highlights, [`El::caret_browsing`] carets,
 /// [`El::text_highlight`] / [`El::highlight_texts`], and [`Cx::mark_texts`](crate::Cx::mark_texts).
 /// Participates in [`El::selection_group`], plain and HTML copy, [`Cx::selection_rects`](crate::Cx::selection_rects),
-/// [`Runtime::text_offset_at`](crate::Runtime::text_offset_at), and inline [`Link`](crate::Link) spans.
+/// [`Runtime::text_offset_at`](crate::Runtime::text_offset_at), inline [`Link`] spans, AccessKit
+/// `Role::TextRun` / `SetTextSelection` publication (AT-SPI, UI Automation, NSAccessibility), and
+/// positioned web DOM mirror runs.
 ///
 /// ```
 /// use rune::{PositionedText, col, el, positioned_text};
@@ -172,12 +187,14 @@ impl std::fmt::Debug for LinkFn {
 }
 /// [`El::on_link_secondary`]'s handler.
 #[derive(Clone)]
+#[allow(clippy::type_complexity)]
 pub(crate) struct LinkSecondaryFn(pub Rc<dyn Fn(crate::states::States<'_>, &str, PointerPress, &mut Tx)>);
 impl std::fmt::Debug for LinkSecondaryFn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("LinkSecondaryFn") }
 }
 /// [`El::on_link_hover`]'s handler.
 #[derive(Clone)]
+#[allow(clippy::type_complexity)]
 pub(crate) struct LinkHoverFn(pub Rc<dyn Fn(crate::states::States<'_>, Option<&str>, Option<[f32; 4]>, &mut Tx)>);
 impl std::fmt::Debug for LinkHoverFn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("LinkHoverFn") }
@@ -218,6 +235,8 @@ pub struct PillStyle {
     pub(crate) bg: Option<Color>,
     pub(crate) fg: Option<Color>,
     pub(crate) icon: Option<&'static crate::Icon>,
+    pub(crate) icon_anim_rate: Option<crate::AnimRate>,
+    pub(crate) icon_playback: Option<crate::AnimPlayback>,
     pub(crate) ring: Option<(Color, f32)>,
     pub(crate) radius: Option<f32>,
     pub(crate) pad_x: Option<f32>,
@@ -226,7 +245,7 @@ pub struct PillStyle {
 
 impl PillStyle {
     pub const fn new() -> Self {
-        Self { bg: None, fg: None, icon: None, ring: None, radius: None, pad_x: None, margin_x: None }
+        Self { bg: None, fg: None, icon: None, icon_anim_rate: None, icon_playback: None, ring: None, radius: None, pad_x: None, margin_x: None }
     }
     /// The chip's colour.
     pub const fn bg(mut self, bg: Color) -> Self {
@@ -241,6 +260,26 @@ impl PillStyle {
     /// The leading icon, in the label's colour.
     pub const fn icon(mut self, icon: &'static crate::Icon) -> Self {
         self.icon = Some(icon);
+        self
+    }
+    /// Animation sampling frequency in Hz for an animated monochrome leading icon (default
+    /// `30.0` Hz, or the enclosing element's [`El::icon_anim_fps`]). Pass
+    /// [`Cycle::DISPLAY_RATE`](crate::Cycle::DISPLAY_RATE) (`0.0`) to follow the display refresh
+    /// rate while active, or a positive rate (clamped to `>= 1.0` Hz) for timer-paced sampling.
+    pub const fn icon_anim_fps(mut self, fps: f32) -> Self {
+        self.icon_anim_rate = Some(crate::AnimRate::from_fps(fps));
+        self
+    }
+    /// Application-controlled playback for an animated monochrome leading icon (default
+    /// [`AnimPlayback::AUTO`](crate::AnimPlayback::AUTO), or the enclosing element's [`El::icon_playback`]).
+    pub const fn icon_playback(mut self, playback: crate::AnimPlayback) -> Self {
+        self.icon_playback = Some(playback);
+        self
+    }
+    /// Holds an animated monochrome leading icon at normalized `progress` in `0.0..=1.0`
+    /// (shorthand for `self.icon_playback(AnimPlayback::progress(progress))`).
+    pub const fn icon_progress(mut self, progress: f32) -> Self {
+        self.icon_playback = Some(crate::AnimPlayback::progress(progress));
         self
     }
     /// An inset `color` border ring `width` points wide around the chip (ignored when `width`
@@ -304,6 +343,7 @@ pub(crate) type InputCopyFn = Rc<dyn Fn(crate::states::States<'_>, bool, &mut Tx
 pub(crate) type FieldMenuBuildFn = Rc<dyn Fn(crate::states::States<'_>, &crate::FieldMenuContext, crate::PopupMenu) -> crate::PopupMenu>;
 pub(crate) type FieldMenuPickFn = Rc<dyn Fn(crate::states::States<'_>, &str, &crate::FieldMenuContext, &mut Tx)>;
 pub(crate) type PickFn = Box<dyn FnOnce(crate::states::States<'_>, Option<crate::Picked>, &mut Tx)>;
+pub(crate) type PickStackFn = Box<dyn FnOnce(crate::states::States<'_>, Vec<crate::Picked>, &mut Tx)>;
 pub(crate) type TextOffsetFn = Box<dyn FnOnce(crate::states::States<'_>, Option<usize>, &mut Tx)>;
 pub(crate) type TextLineFn = Box<dyn FnOnce(crate::states::States<'_>, Option<crate::TextLine>, &mut Tx)>;
 pub(crate) type ElementsReadFn = Box<dyn FnOnce(crate::states::States<'_>, &[crate::ElementInfo], &mut Tx)>;
@@ -318,6 +358,13 @@ pub(crate) enum PickRead {
         y: f32,
         pick: crate::Pick,
         f: Rc<std::cell::Cell<Option<PickFn>>>,
+    },
+    Stack {
+        within: Option<String>,
+        x: f32,
+        y: f32,
+        pick: crate::Pick,
+        f: Rc<std::cell::Cell<Option<PickStackFn>>>,
     },
     TextOffset {
         key: String,
@@ -346,6 +393,7 @@ impl std::fmt::Debug for PickRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Element { .. } => f.write_str("PickRead::Element"),
+            Self::Stack { .. } => f.write_str("PickRead::Stack"),
             Self::TextOffset { .. } => f.write_str("PickRead::TextOffset"),
             Self::TextLine { .. } => f.write_str("PickRead::TextLine"),
             Self::Elements { .. } => f.write_str("PickRead::Elements"),
@@ -548,6 +596,13 @@ impl El {
     pub fn live_trim(mut self, value: impl Into<crate::live::Binding<[f32; 2]>>) -> Self {
         self.bind_live(crate::live::Bound::new(value, crate::live::Property::Trim)); self
     }
+    /// Live normalized progress (`0.0..=1.0`) scrubbing a monochrome animated SVG [`icon`] at
+    /// display rate without rebuilding views (compatible with [`Tx::live_only`],
+    /// [`Live::smooth`](crate::Live::smooth), and [`Tween`](crate::Tween)). Takes precedence
+    /// over [`El::icon_playback`] while bound, and is honored even under reduced motion.
+    pub fn live_icon_progress(mut self, value: impl Into<crate::live::Binding<f32>>) -> Self {
+        self.bind_live(crate::live::Bound::new(value, crate::live::Property::IconProgress)); self
+    }
     pub fn live_fill(mut self, value: impl Into<crate::live::Binding<Color>>) -> Self {
         self.bind_live(crate::live::Bound::new(value, crate::live::Property::Fill)); self
     }
@@ -585,6 +640,14 @@ impl El {
         { self.key_source = Some(std::panic::Location::caller()); }
         self
     }
+    /// The explicit key set by [`El::key`] or [`El::set_key`], or `None` if none was set.
+    ///
+    /// Reads the unmounted element's own key without ancestor path prefixes or commit-time
+    /// duplicate suffixes.
+    #[inline]
+    pub fn key_ref(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
     #[inline]
     pub fn child(mut self, child: El) -> Self {
         self.push_child(child);
@@ -617,3 +680,6 @@ impl El {
         self
     }
 }
+
+#[cfg(test)]
+mod key_tests;

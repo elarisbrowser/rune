@@ -615,7 +615,8 @@ fn read_worker_self_drop_from_callback_does_not_deadlock() {
     let released = Arc::new(AtomicBool::new(false));
     let waits = Arc::new(AtomicUsize::new(0));
     let queued_dropped = Arc::new(AtomicBool::new(false));
-    let slot: Arc<Mutex<Option<ReadWorker<(u32, DeviceWitness)>>>> = Arc::new(Mutex::new(None));
+    type WorkerSlot = Arc<Mutex<Option<ReadWorker<(u32, DeviceWitness)>>>>;
+    let slot: WorkerSlot = Arc::new(Mutex::new(None));
     let slot_for = slot.clone();
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -703,4 +704,18 @@ fn read_worker_device_notifies_on_read_and_drop_joins_in_flight_callback() {
         "ReadWorker::drop returned while the read thread was still running"
     );
     releaser.join().expect("releaser thread");
+}
+
+#[test]
+fn completion_worker_degrades_cleanly_when_thread_spawn_fails() {
+    let mut worker = CompletionWorker::from_spawn_result_for_test(Err(std::io::Error::other(
+        "simulated thread exhaustion",
+    )));
+    let waker = worker.waker();
+    worker.wake();
+    waker.wake();
+    worker.wait_polling();
+    waker.wait_stopped();
+    worker.stop();
+    drop(worker);
 }

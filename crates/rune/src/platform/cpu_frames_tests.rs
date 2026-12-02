@@ -124,6 +124,31 @@ fn wayland_shm_format_selects_argb8888_for_alpha_and_xrgb8888_for_opaque() {
 }
 
 #[test]
+fn wayland_pool_layout_rejects_sizes_exceeding_i32_max_before_mmap() {
+    use super::wayland::{PoolLayout, pool_layout};
+
+    // Zero dimensions clamp to 1x1 (stride = 4, 3 slots = 12 bytes).
+    assert_eq!(
+        pool_layout((0, 0)),
+        Some(PoolLayout { size: (1, 1), stride: 4, len: 12, pool_size: 12 }),
+    );
+    // Normal HD frame fits well inside i32::MAX.
+    assert_eq!(
+        pool_layout((1600, 1000)),
+        Some(PoolLayout { size: (1600, 1000), stride: 6400, len: 19_200_000, pool_size: 19_200_000 }),
+    );
+    // Exact boundary: 12 bytes per pixel across 3 slots; floor(i32::MAX / 12) fits, +1 overflows i32::MAX.
+    let max_pixels = (i32::MAX as u32) / 12;
+    let at_limit = pool_layout((max_pixels, 1)).expect("max fitting width");
+    assert!(at_limit.len <= i32::MAX as usize);
+    assert_eq!(pool_layout((max_pixels + 1, 1)), None);
+    // Oversized 16384x16384 (3 GiB across 3 slots) and u32::MAX overflow are rejected cleanly.
+    assert_eq!(pool_layout((16_384, 16_384)), None);
+    assert_eq!(pool_layout((u32::MAX, u32::MAX)), None);
+}
+
+#[cfg(x11)]
+#[test]
 fn x11_visual_matching_supports_32bit_argb_and_24bit_opaque_fallback() {
     use super::x11::{PixmapFormat, VisualFormat, VisualInfo, match_visual};
 
@@ -164,4 +189,22 @@ fn x11_visual_matching_supports_32bit_argb_and_24bit_opaque_fallback() {
         match_visual(true, &[PixmapFormat { depth: 24, bits_per_pixel: 32 }], &visuals, 0x42, true),
         None
     );
+}
+
+#[cfg(x11)]
+#[test]
+fn x11_frame_buffer_length_is_checked_and_capped() {
+    use super::x11::{MAX_FRAME_BYTES, frame_len};
+
+    // B, G, R, X a pixel: width times four times height.
+    assert_eq!(frame_len((1, 1)), Some(4));
+    assert_eq!(frame_len((1600, 1000)), Some(6_400_000));
+    // Exactly the cap (8192 x 8192) fits; one pixel more does not.
+    assert_eq!(MAX_FRAME_BYTES, 256 * 1024 * 1024);
+    assert_eq!(frame_len((8192, 8192)), Some(MAX_FRAME_BYTES));
+    assert_eq!(frame_len((8192, 8193)), None);
+    // The two clamped u16 sides (65535 x 65535: 17 GB) and u32::MAX are refused, not allocated.
+    assert_eq!(frame_len((u32::from(u16::MAX), u32::from(u16::MAX))), None);
+    assert_eq!(frame_len((u32::MAX, u32::MAX)), None);
+    assert_eq!(frame_len((u32::MAX, 1)), None);
 }

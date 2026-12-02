@@ -51,11 +51,13 @@
 
 pub mod check;
 mod gate;
+pub mod metrics;
 
-pub use check::{Finding, Handover, RULES, Recording, Rule, Snap, Track, check, dump, rule, short};
+pub use check::{Finding, Handover, RULES, Recording, Rule, ScrollSample, Snap, Track, check, dump, rule, short};
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 pub use check::sheet;
 pub use gate::{Allow, AllowRow, Cell, Job, Report, allowed, gate, gate_rows, report, report_rows, run};
+pub use metrics::{CellMetrics, metrics};
 pub(crate) use gate::evidence;
 
 use std::sync::Arc;
@@ -73,6 +75,7 @@ pub struct Run<S: 'static> {
     /// Seconds per frame.
     pub dt: f64,
     /// Reads a drawn frame for the region checks in place of the CPU raster ([`Run::pixels`]).
+    #[allow(clippy::type_complexity)]
     draw: Option<Box<dyn FnMut(&mut Runtime<S>) -> Option<Pixels>>>,
     raster: Raster,
 }
@@ -103,6 +106,7 @@ fn sample(rt: &mut crate::runtime::RuntimeCore, rec: &mut Recording, raster: &mu
     let paints = rt.paints();
     let frame = rec.frames;
     rec.sample_with(&els, Some(&paints));
+    rec.scroll_samples(rt.scroll_samples());
     for h in rt.matched_handovers() {
         rec.handover(frame, h.from, h.to, h.from_rect, h.to_rect);
     }
@@ -158,7 +162,9 @@ fn run_idle(core: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime
 fn run_step_frame(core: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver, rec: &mut Recording, dt: f64) {
     core.commit.clear_commit_why();
     let played = app.playground_played();
+    let t0 = crate::time::now();
     let awake = core.frame(app, dt);
+    rec.frame_cpu_ms.push(t0.elapsed().as_secs_f32() * 1000.0);
     if app.playground_played() > played { rec.input("a story step's key"); }
     rec.awake.push(awake);
 }

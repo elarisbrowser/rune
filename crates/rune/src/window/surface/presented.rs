@@ -9,13 +9,6 @@ pub(in crate::window) fn composing<S: 'static>(comp: Option<&dyn Compositor<S>>)
     comp.is_some_and(|c| c.animating())
 }
 
-/// Whether a compositor drew anything of its own last frame (`Compositor::draws_own`): only then
-/// does its frame never count as the same as the one before.
-#[cfg(test)]
-#[allow(dead_code)]
-pub(in crate::window) fn composed<S: 'static>(comp: Option<&dyn Compositor<S>>) -> bool {
-    comp.is_some_and(|c| c.draws_own())
-}
 /// What an idle window's last frame drew. A timer that wakes the window builds a frame before
 /// taking a drawable; when it would draw these same pixels, nothing is acquired or presented.
 /// A compositor's frame lets the window rest but never counts as the same: it may draw
@@ -52,7 +45,9 @@ impl Presented {
         moving: bool, next_tick: Option<crate::time::Instant>, rests: bool, composed: bool) -> bool {
         // A viewport that moved this frame (a trackpad's deltas, its momentum) isn't idle: idling
         // stops the display link, and each delta's frame would wait for it to start again.
-        let idle = !(moving || rt.a11y_scroll_active() || rt.stale() || rt.live_pending() || rt.host.window_frame.is_some()
+        let idle = !(moving || rt.a11y_scroll_active() || rt.stale() || rt.live_pending() || rt.text.async_fallbacks_ready() || rt.host.window_frame.is_some()
+            || rt.has_pending_frame_captures()
+            || rt.has_pending_subtree_captures()
             || super::pacing::timer_wants_frame_core(rt, next_tick));
         if idle && rests { Self::record_core(this, rt, config, composed) } else { *this = None }
         idle
@@ -94,7 +89,9 @@ impl Presented {
 
     pub(crate) fn unchanged_core(&self, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration, animating: bool,
         next_tick: Option<crate::time::Instant>) -> bool {
-        !animating && !rt.has_pending_input() && !rt.live_pending() && rt.host.window_frame.is_none()
+        !animating && !rt.has_pending_input() && !rt.live_pending() && !rt.text.async_fallbacks_ready() && rt.host.window_frame.is_none()
+            && !rt.has_pending_frame_captures()
+            && !rt.has_pending_subtree_captures()
             && !super::pacing::timer_wants_frame_core(rt, next_tick) && self.same_core(rt, config)
     }
 

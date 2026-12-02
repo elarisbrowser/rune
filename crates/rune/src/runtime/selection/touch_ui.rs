@@ -666,10 +666,10 @@ impl RuntimeCore {
                     };
                     j = hi;
                     at = min_end;
-                } else if j_ord > h_ord && at == 0 && fixed >= h_len {
-                    if let Some(min_end) = next_char_boundary(self.content_of(j), 0) {
-                        at = min_end;
-                    }
+                } else if j_ord > h_ord && at == 0 && fixed >= h_len
+                    && let Some(min_end) = next_char_boundary(self.content_of(j), 0)
+                {
+                    at = min_end;
                 }
             }
             Handle::Start => {
@@ -680,10 +680,10 @@ impl RuntimeCore {
                     };
                     j = hi;
                     at = max_start;
-                } else if j_ord < h_ord && at >= self.content_of(j).len() && fixed == 0 {
-                    if let Some(max_start) = prev_char_boundary(self.content_of(j), self.content_of(j).len()) {
-                        at = max_start;
-                    }
+                } else if j_ord < h_ord && at >= self.content_of(j).len() && fixed == 0
+                    && let Some(max_start) = prev_char_boundary(self.content_of(j), self.content_of(j).len())
+                {
+                    at = max_start;
                 }
             }
             Handle::Caret => return false,
@@ -726,7 +726,8 @@ impl RuntimeCore {
     /// the caret handle.
     pub(crate) fn open_selection_text_menu(&mut self, app: &mut dyn AppDriver) -> bool {
         if self.front_is_text_menu() {
-            let _resolved = self.resolve_popup(app, None);
+            // Can't fail: a front menu is open (no `NotOpen`) and a cancel picks no item.
+            self.resolve_popup(app, None).ok();
         }
         if let Some(i) = self.focused_index()
             && !self.subtree_exiting(i)
@@ -746,10 +747,9 @@ impl RuntimeCore {
             });
             return true;
         }
-        let Some(text) = self.copy_text(app) else {
+        let Some((text, html)) = self.copy_content(app) else {
             return false;
         };
-        let html = self.copy_html();
         let Some(menu) = link_menu::build_context_menu(link_menu::ContextMenuTarget {
             has_link: false,
             has_on_link: false,
@@ -764,10 +764,7 @@ impl RuntimeCore {
             anchor: crate::PopupAnchor::Point(0.0, 0.0),
             on_pick: Box::new(move |_, picked, tx| {
                 if picked == Some("copy") {
-                    match html {
-                        Some(html) => tx.copy_rich(crate::ClipboardContent::new(text).with_html(html)),
-                        None => tx.copy(text),
-                    }
+                    tx.copy_text_or_html(text, html);
                 }
             }),
             field: None,

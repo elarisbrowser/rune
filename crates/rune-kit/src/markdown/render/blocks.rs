@@ -4,6 +4,8 @@
 use super::super::*;
 use super::{Flow, Lead, Renderer, collapsed, collapsed_bottom, collapsed_top, rendered_keys};
 
+type PendingItem = (usize, f32, Option<(TaskState, usize)>, bool);
+
 enum RenderFrame<'a> {
     Blocks {
         blocks: &'a [Block],
@@ -36,12 +38,12 @@ enum RenderFrame<'a> {
         item_maps: &'a [Vec<BlockMap>],
         saved_flow: Flow,
         indent: f32,
-        space: f32,
+        space: Option<f32>,
         open_tail: bool,
         allow_memo: bool,
         idx: usize,
         col: El,
-        pending_item: Option<(usize, f32, Option<(bool, usize)>, bool)>,
+        pending_item: Option<PendingItem>,
     },
 }
 
@@ -89,6 +91,7 @@ impl Renderer {
         map: &BlockMap,
         dirs: &bidi::Dirs,
         quote_plain_cache: &mut plain::QuotePlainCache,
+        top_level: bool,
     ) -> El {
         match b {
             Block::Quote(inner) => {
@@ -128,7 +131,6 @@ impl Renderer {
                     Some([bullets, numbers]) if saved.lists > 0 => if start.is_some() { numbers } else { bullets },
                     _ => self.s.list_indent,
                 };
-                let space = if self.s.list_outside { rune::text::measure("x x", &[], self.s.body, None).0 - rune::text::measure("xx", &[], self.s.body, None).0 } else { 0.0 };
                 self.run_frames(
                     vec![RenderFrame::List {
                         list_block: b,
@@ -138,7 +140,7 @@ impl Renderer {
                         item_maps,
                         saved_flow: saved,
                         indent,
-                        space,
+                        space: None,
                         open_tail: false,
                         allow_memo: false,
                         idx: 0,
@@ -149,7 +151,7 @@ impl Renderer {
                     quote_plain_cache,
                 )
             }
-            _ => self.leaf_block(b, pb, map),
+            _ => self.leaf_block(b, pb, map, top_level),
         }
     }
 
@@ -168,7 +170,7 @@ impl Renderer {
                     if let Some(child_el) = ret.take() {
                         let (key, top, prose, cap_prose, own) = pending.take().unwrap();
                         let drawn = if prose { bidi::directed(child_el, own.or(*last_dir)) } else { child_el };
-                        let drawn = cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose));
+                        let drawn = cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose), self.s.prose_center);
                         if own.is_some() { *last_dir = own; }
                         *cur_col = std::mem::replace(cur_col, el()).child(drawn.key(key).mt(top));
                         continue;
@@ -202,13 +204,24 @@ impl Renderer {
                         if i > 0 { self.flow.set(Flow { lead: None, ..self.flow.get() }); }
                         let own = dirs.of(b);
                         let prose = !matches!(b, Block::Code(_) | Block::Diff(_) | Block::Mermaid(_) | Block::Image { .. } | Block::Rule);
-                        let cap_prose = *top_level && is_prose_block(b);
+                        // With centred prose, every top-level block but a table is capped and
+                        // centred; a table sizes and centres itself (see `style::prose_center`).
+                        let cap_prose = *top_level
+                            && (is_prose_block(b) || (self.s.prose_center && !matches!(b, Block::Table(_))));
                         let dir = prose.then(|| own.or(*last_dir)).flatten();
                         let map = maps_slice.get(i).unwrap_or(EMPTY);
                         let pb = pre_slice.and_then(|ps| ps.get(i)).map(Rc::as_ref);
                         let child_open_tail = *open_tail && i + 1 == blocks_slice.len();
                         let is_deep_tail = matches!((b, map), (Block::Para(_), BlockMap::DeepTail { .. }));
-                        let can_memo_here = *allow_memo && !child_open_tail && !(self.streaming && is_deep_tail);
+                        let attach_trailing = *top_level
+                            && i + 1 == blocks_slice.len()
+                            && matches!(b, Block::Para(_))
+                            && !is_deep_tail
+                            && self.trailing_last_line.borrow().is_some();
+                        let can_memo_here = *allow_memo
+                            && !child_open_tail
+                            && !(self.streaming && is_deep_tail)
+                            && !attach_trailing;
                         if can_memo_here {
                             let (src_at, src_n) = (self.next_source.get(), pb.map_or_else(|| memo::source_count(b), |p| p.src_n as usize));
                             let (task_at, task_n) = (self.next_task.get(), pb.map_or_else(|| memo::task_count(b), |p| p.task_n as usize));
@@ -219,11 +232,11 @@ impl Renderer {
                                     self.next_source.set(src_at);
                                     self.next_task.set(task_at);
                                     let mut sub_qpc = plain::QuotePlainCache::default();
-                                    let child_el = self.unmemoised_block(b, pb, map, dirs, &mut sub_qpc);
+                                    let child_el = self.unmemoised_block(b, pb, map, dirs, &mut sub_qpc, *top_level);
                                     debug_assert_eq!(self.next_source.get(), src_at + src_n);
                                     debug_assert_eq!(self.next_task.get(), task_at + task_n);
                                     let drawn = if prose { bidi::directed(child_el, dir) } else { child_el };
-                                    cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose)).key(key_c).mt(top)
+                                    cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose), self.s.prose_center).key(key_c).mt(top)
                                 });
                                 self.next_source.set(src_at + src_n);
                                 self.next_task.set(task_at + task_n);
@@ -254,22 +267,41 @@ impl Renderer {
                                     Some([bullets, numbers]) if saved.lists > 0 => if start.is_some() { numbers } else { bullets },
                                     _ => self.s.list_indent,
                                 };
-                                let space = if self.s.list_outside { rune::text::measure("x x", &[], self.s.body, None).0 - rune::text::measure("xx", &[], self.s.body, None).0 } else { 0.0 };
-                                stack.push(RenderFrame::List { list_block: b, start: *start, items, pre_items: pb.map(|p| &*p.items), item_maps, saved_flow: saved, indent, space, open_tail: child_open_tail, allow_memo: am, idx: 0, col: list_container(*start), pending_item: None });
+                                stack.push(RenderFrame::List { list_block: b, start: *start, items, pre_items: pb.map(|p| &*p.items), item_maps, saved_flow: saved, indent, space: None, open_tail: child_open_tail, allow_memo: am, idx: 0, col: list_container(*start), pending_item: None });
                                 descended = true;
                                 break;
                             }
                             _ => {
-                                let child_el = self.leaf_block(b, pb, map);
+                                let mut child_el = self.leaf_block(b, pb, map, *top_level);
+                                if attach_trailing
+                                    && let Some((gap, trailing_child)) = self.trailing_last_line.borrow_mut().take()
+                                {
+                                    child_el = child_el.trailing_on_last_line(gap, trailing_child);
+                                }
                                 let drawn = if prose { bidi::directed(child_el, dir) } else { child_el };
-                                let drawn = cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose));
+                                let drawn = cap_prose_width(drawn, self.s.prose_width.filter(|_| cap_prose), self.s.prose_center);
                                 if own.is_some() { *last_dir = own; }
                                 *cur_col = std::mem::replace(cur_col, el()).child(drawn.key(key).mt(top));
                             }
                         }
                     }
                     if !descended {
-                        let Some(RenderFrame::Blocks { col: done, .. }) = stack.pop() else { unreachable!() };
+                        let Some(RenderFrame::Blocks { col: mut done, blocks: done_blocks, top_level: is_top, .. }) = stack.pop() else { unreachable!() };
+                        if is_top
+                            && let Some((_, trailing_child)) = self.trailing_last_line.borrow_mut().take()
+                        {
+                            let mt = if done_blocks.is_empty() { 0.0 } else { 4.0 };
+                            let cap = done_blocks.last().is_some_and(|b| {
+                                is_prose_block(b) || (self.s.prose_center && !matches!(b, Block::Table(_)))
+                            });
+                            let trailing_row = cap_prose_width(
+                                row().w_full().justify_end().child(trailing_child),
+                                self.s.prose_width.filter(|_| cap),
+                                self.s.prose_center,
+                            )
+                            .mt(mt);
+                            done = done.child(trailing_row);
+                        }
                         ret = Some(done);
                     }
                 }
@@ -301,10 +333,10 @@ impl Renderer {
                             *list_col = std::mem::replace(list_col, el()).child(
                                 row().key(format!("i{k}")).w_full().mt(gap_mt).pl(*indent).child(item_body.shrink()),
                             );
-                        } else if let Some((checked, marker_offset)) = task {
-                            *list_col = std::mem::replace(list_col, el()).child(self.task_item_body((k, real_n), *indent, &items[k], item_body, marker_offset, checked).mt(gap_mt));
+                        } else if let Some((state, marker_offset)) = task {
+                            *list_col = std::mem::replace(list_col, el()).child(self.task_item_body((k, real_n), *indent, &items[k], item_body, marker_offset, state).mt(gap_mt));
                         } else {
-                            let marker = self.with_reveal(self.list_marker(*start, k, *indent, *space));
+                            let marker = self.with_reveal(self.list_marker(*start, k, *indent, space));
                             let marker = if start.is_some() { marker.role("list-marker") } else { marker.a11y_hidden() };
                             *list_col = std::mem::replace(list_col, el()).child(
                                 row().key(format!("i{k}")).role("listitem").position_in_set(k + 1, real_n).w_full().mt(gap_mt)
@@ -331,7 +363,6 @@ impl Renderer {
                         self.next_task.set(task_idx + 1);
                         let sf = *saved_flow;
                         let ind = *indent;
-                        let sp = *space;
                         let st = *start;
                         if is_deep_tail {
                             self.flow.set(Flow { lists: sf.lists + 1, inset: sf.inset + ind, cols: sf.cols, lead: None, ..sf });
@@ -340,12 +371,12 @@ impl Renderer {
                         } else {
                             let task = self.tasks.get(task_idx).copied().flatten();
                             let lead = match (task, st) {
-                                (Some((checked, _)), _) => Lead::Task(checked),
+                                (Some((state, _)), _) => Lead::Task(state),
                                 (None, Some(num)) => Lead::Number(num + k as u64),
                                 (None, None) => Lead::Bullet,
                             };
                             let item_inset = if task.is_some() {
-                                ind.max(self.s.task.left + self.s.task.size)
+                                self.s.task_inset(ind)
                             } else {
                                 ind
                             };
@@ -370,7 +401,7 @@ impl Renderer {
                                     });
                                     self.next_source.set(src_at + src_n);
                                     self.next_task.set(task_at + task_n);
-                                    let marker = self.with_reveal(self.list_marker(st, k, ind, sp));
+                                    let marker = self.with_reveal(self.list_marker(st, k, ind, space));
                                     let marker = if st.is_some() { marker.role("list-marker") } else { marker.a11y_hidden() };
                                     *list_col = std::mem::replace(list_col, el()).child(
                                         row().key(format!("i{k}")).role("listitem").position_in_set(k + 1, real_n).w_full().mt(gap_mt)
@@ -395,19 +426,26 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn task_item_body(&self, (k, n): (usize, usize), indent: f32, item: &[Block], item_body: El, item_idx: usize, checked: bool) -> El {
+    fn task_item_body(&self, (k, n): (usize, usize), indent: f32, item: &[Block], item_body: El, item_idx: usize, state: TaskState) -> El {
         let t = &self.s.task;
         let interactive = self.on_task.is_some() && !self.tasks_read_only;
-        let (fill, border) = if checked {
-            (t.fill_on, t.border_on)
-        } else {
-            (t.fill_off, t.border_off)
+        let checked = state == TaskState::Done;
+        let active = (state == TaskState::Active).then(|| self.s.task_active_look());
+        let (fill, border) = match (state, active) {
+            (TaskState::Done, _) => (t.fill_on, t.border_on),
+            (_, Some(a)) => (a.fill, a.border),
+            _ => (t.fill_off, t.border_off),
         };
+        let mark = match active {
+            Some(a) => active_mark(a, t.size).key("active"),
+            None => icon(t.check, t.size * 0.625).key("mark").color(t.mark).opacity(if checked { 1.0 } else { 0.0 }),
+        };
+        let (ml, mr) = self.s.task_margins(indent);
         let mut control = el()
             .key("control")
             .size(t.size, t.size)
-            .ml(t.left)
-            .mr((indent - t.left - t.size).max(0.0))
+            .ml(ml)
+            .mr(mr)
             .mt(t.top.unwrap_or(((self.s.body.line_height - t.size) * 0.5).max(0.0)))
             .center()
             .radius(t.radius)
@@ -415,7 +453,7 @@ impl Renderer {
             .border(1.0, border)
             .token_motion(t.motion)
             .focus_ring(1.0, 0.0, t.focus_ring)
-            .child(icon(t.check, t.size * 0.625).key("mark").color(t.mark).opacity(if checked { 1.0 } else { 0.0 }))
+            .child(mark)
             .a11y_hidden();
         if interactive {
             control = control.hover(t.hover);
@@ -423,11 +461,8 @@ impl Renderer {
                 control = control.token_hover_motion(enter, exit);
             }
         }
-        let mut r = row()
-            .key(format!("i{k}"))
-            .role("checkbox")
-            .label(item_label(item))
-            .checked(checked)
+        let r = row().key(format!("i{k}")).role("checkbox").label(item_label(item));
+        let mut r = if active.is_some() { r.checked_mixed().description_static("In progress") } else { r.checked(checked) }
             .read_only(!interactive)
             .position_in_set(k + 1, n)
             .focus_selected(checked)
@@ -437,12 +472,13 @@ impl Renderer {
             .child(item_body.shrink());
         if let Some(on_task) = self.on_task.as_ref().filter(|_| !self.tasks_read_only) {
             let block_key = self.current_block_key.borrow().clone();
+            // An open or in-progress box checks; a checked one unchecks.
             r = on_task(r.cursor(Cursor::Pointer), block_key, item_idx, !checked);
         }
         r
     }
 
-    fn list_marker(&self, start: Option<u64>, k: usize, indent: f32, space: f32) -> El {
+    fn list_marker(&self, start: Option<u64>, k: usize, indent: f32, space: &mut Option<f32>) -> El {
         let s = &self.s;
         if start.is_none() && s.list_outside {
             el().w(indent).h(s.body.line_px()).child(el().outside_list_disc(s.body).fill(s.muted))
@@ -452,12 +488,27 @@ impl Renderer {
             // so `1.` aligns with `2.` and `3.`.
             let font = if start.is_some() { TextStyle { features: table::with_tnum(s.body.features), ..s.body } } else { s.body };
             let marker = text(words).font(font).color(s.muted).exact_lines().w(indent);
-            if s.list_outside { marker.align(Align::End).pr(space) } else { marker.align(Align::Center) }
+            if s.list_outside {
+                let sp = *space.get_or_insert_with(|| {
+                    rune::text::measure("x x", &[], s.body, None).0 - rune::text::measure("xx", &[], s.body, None).0
+                });
+                marker.align(Align::End).pr(sp)
+            } else {
+                marker.align(Align::Center)
+            }
         }
     }
 
-    fn leaf_block(&self, b: &Block, pre: Option<&memo::PreBlock>, map: &BlockMap) -> El {
+    fn leaf_block(&self, b: &Block, pre: Option<&memo::PreBlock>, map: &BlockMap, top_level: bool) -> El {
         let s = &self.s;
+        // The width a code block or equation actually gets: the text width, less the prose
+        // measure where a block is capped by it (top-level under `prose_center`, or inside a
+        // top-level quote or list, which `prose_width` always caps).
+        let cap_w = s.prose_width.filter(|_| s.prose_center || !top_level);
+        let eff_w = match (s.text_width, cap_w) {
+            (Some(w), Some(pw)) => Some(w.min(pw)),
+            (w, pw) => w.or(pw),
+        };
         if let (Block::Para(inl), BlockMap::DeepTail { lines, map: tail_map }) = (b, map) {
             return self.deep_tail(inl, *lines, tail_map);
         }
@@ -492,7 +543,7 @@ impl Renderer {
                     if let crate::math::MathStatus::Ready(rendered) =
                         crate::math::poll_or_enqueue(code, self.s.body.size, ink, self.s.math_scale)
                     {
-                        let avail = self.s.text_width.map(|w| (w - self.flow.get().inset).max(0.0));
+                        let avail = eff_w.map(|w| (w - self.flow.get().inset).max(0.0));
                         let digest = self.settled_math_card_digest(code, ink, avail, rendered.id);
                         return rune::memo::cached(digest, || {
                             memo::note_block_build();
@@ -518,7 +569,7 @@ impl Renderer {
                             wrapped,
                             digest: pre.map(|p| p.digest),
                             font: self.s.code_block,
-                            text_width: self.s.text_width,
+                            text_width: eff_w,
                             inset: self.flow.get().inset,
                             pad_x: self.s.code_block_pad[0],
                         })
@@ -561,7 +612,7 @@ impl Renderer {
                     BlockMap::Table { head, rows } => (head.as_slice(), rows.as_slice()),
                     _ => (&[][..], &[][..]),
                 };
-                bidi::directed(self.table(t, pre.and_then(|p| p.table.as_deref()), head_maps, row_maps), bidi::table_dir(t))
+                bidi::directed(self.table(t, pre.and_then(|p| p.table.as_deref()), head_maps, row_maps, top_level), bidi::table_dir(t))
             }
             Block::Image { src, alt, title } => self.image(src, alt, title),
             Block::Rule if s.rule.a <= 0.0 => el().w_full().h(0.0),
@@ -583,8 +634,9 @@ fn is_prose_block(b: &Block) -> bool {
     matches!(b, Block::Para(_) | Block::Heading(..) | Block::List { .. } | Block::Quote(_))
 }
 
-fn cap_prose_width(el: El, width: Option<f32>) -> El {
+fn cap_prose_width(el: El, width: Option<f32>, center: bool) -> El {
     match width {
+        Some(w) if center => el.max_w(w).self_center(),
         Some(w) => el.max_w(w),
         None => el,
     }

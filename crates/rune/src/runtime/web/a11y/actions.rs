@@ -6,6 +6,7 @@ use crate::runtime::Action;
 
 impl RuntimeCore {
     /// Appends hidden custom-action mirror buttons for node `i` under `host` when enabled and allowed.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn push_web_custom_actions(
         &self,
         i: usize,
@@ -69,6 +70,14 @@ impl RuntimeCore {
                     .is_some_and(|list| list.iter().any(|a| a.id == id));
                 if !has { return false; }
                 self.queue_a11y(path.to_owned(), crate::a11y::actions::A11yAct::CustomAction(id.to_owned()));
+                true
+            }
+            Some("a11y_value") => {
+                let Some(text) = event["text"].as_str() else { return false };
+                let Some(i) = self.live(path) else { return false };
+                if self.node_disabled(i) || !self.allowed(i) || self.is_node_read_only(i) { return false; }
+                if !self.tree.nodes[i].input.as_deref().is_some_and(|inp| inp.access.is_some()) { return false; }
+                self.queue_a11y(path.to_owned(), crate::a11y::actions::A11yAct::SetValue(zeroize::Zeroizing::new(text.to_owned())));
                 true
             }
             _ => false,

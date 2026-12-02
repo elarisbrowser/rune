@@ -124,7 +124,6 @@ $reload
 <script type="module">
 $import
 try {
-    if (!navigator.gpu) throw new Error('WebGPU requires a supported browser and HTTPS.');
     $load
     document.querySelector('#status').remove();
 } catch (error) {
@@ -289,10 +288,15 @@ build_once() {
 (() => {
     const url = new URL('.stamp', document.currentScript?.src ?? location.href);
     let last;
-    setInterval(async () => {
+    const timer = setInterval(async () => {
         try {
             const stamp = await (await fetch(url, { cache: 'no-store' })).text();
-            if (last !== undefined && stamp !== last) location.reload();
+            if (last !== undefined && stamp !== last) {
+                clearInterval(timer);
+                try { window.__runeDevSave?.(); } catch {}
+                location.reload();
+                return;
+            }
             last = stamp;
         } catch {}
     }, 500);

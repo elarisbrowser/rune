@@ -30,7 +30,7 @@ use super::{Obj, Shared, builtin, send_sync};
 
 #[derive(Debug)]
 pub(crate) enum ShaderModule {
-    Naga(Ir),
+    Naga(Box<Ir>),
     /// A precompiled library, or why Metal refused it, and its entry points' workgroup sizes.
     Library { library: Result<Obj<dyn MTLLibrary>, String>, entries: Vec<(String, [u32; 3])> },
 }
@@ -93,11 +93,8 @@ impl Ir {
     pub(super) fn new(shared: &Shared, label: &str, source: &str, checks: wgpu::ShaderRuntimeChecks) -> Self {
         let hash = source_hash(source);
         let ir = Ir { label: label.into(), source: source.into(), hash, parsed: OnceLock::new(), checks };
-        if !builtin::known(&hash)
-            && let Err(error) = ir.try_parsed()
-            && !shared.capture_error(wgpu::ErrorFilter::Validation, error.clone())
-        {
-            panic!("{error}");
+        if !builtin::known(&hash) && let Err(error) = ir.try_parsed() {
+            shared.report(wgpu::ErrorFilter::Validation, error.clone());
         }
         ir
     }
@@ -108,7 +105,7 @@ impl Ir {
         ir
     }
 
-    fn try_parsed(&self) -> Result<&(naga::Module, naga::valid::ModuleInfo), String> {
+    pub(super) fn try_parsed(&self) -> Result<&(naga::Module, naga::valid::ModuleInfo), String> {
         self.parsed
             .get_or_init(|| {
                 let (label, source) = (&self.label, &self.source);
@@ -125,11 +122,6 @@ impl Ir {
 
     fn parsed(&self) -> &(naga::Module, naga::valid::ModuleInfo) {
         self.try_parsed().unwrap_or_else(|error| panic!("{error}"))
-    }
-
-    pub(super) fn parts(&self) -> (&naga::Module, &naga::valid::ModuleInfo) {
-        let (module, info) = self.parsed();
-        (module, info)
     }
 
     #[cfg(test)]
@@ -154,7 +146,7 @@ fn source_hash(source: &str) -> blake3::Hash {
 impl ShaderModule {
     pub(crate) fn new(shared: &Shared, desc: wgpu::ShaderModuleDescriptor<'_>, checks: wgpu::ShaderRuntimeChecks) -> Self {
         let wgpu::ShaderSource::Wgsl(source) = desc.source else { super::unsupported!("shaders other than WGSL") };
-        ShaderModule::Naga(Ir::new(shared, desc.label.unwrap_or("shader"), &source, checks))
+        ShaderModule::Naga(Box::new(Ir::new(shared, desc.label.unwrap_or("shader"), &source, checks)))
     }
 
     pub(crate) fn passthrough(shared: &Shared, desc: &wgpu::ShaderModuleDescriptorPassthrough<'_>) -> Self {
@@ -222,18 +214,18 @@ pub(super) fn compile(shared: &Shared, stage: &Stage<'_>, resources: &msl::Entry
 
 /// The library a `.metallib`'s bytes hold, or why Metal refused it.
 pub(super) fn library(shared: &Shared, bytes: &[u8]) -> Result<Obj<dyn MTLLibrary>, String> {
-    NonNull::new(bytes.as_ptr().cast_mut()).ok_or_else(|| "an empty metallib".to_string()).and_then(|buffer| {
-        // SAFETY: dispatch copies `bytes` (the default destructor), and the data object is
-        // released after Metal has read it.
-        unsafe {
-            let data = dispatch_data_create(buffer.cast(), bytes.len(), std::ptr::null_mut(), std::ptr::null_mut());
-            assert!(!data.is_null(), "dispatch data for a metallib");
-            let library: Result<Retained<ProtocolObject<dyn MTLLibrary>>, Retained<NSError>> =
-                msg_send![&*shared.device, newLibraryWithData: data, error: _];
-            dispatch_release(data);
-            library.map_err(|e| e.localizedDescription().to_string())
-        }
-    })
+    // A slice's pointer is never null, even when it is empty, so emptiness is checked by length.
+    if bytes.is_empty() { return Err("an empty metallib".into()) }
+    // SAFETY: `bytes` is valid for its nonzero length; dispatch copies it (the default
+    // destructor), and the data object is released after Metal has read it.
+    unsafe {
+        let data = dispatch_data_create(NonNull::from(bytes).cast(), bytes.len(), std::ptr::null_mut(), std::ptr::null_mut());
+        assert!(!data.is_null(), "dispatch data for a metallib");
+        let library: Result<Retained<ProtocolObject<dyn MTLLibrary>>, Retained<NSError>> =
+            msg_send![&*shared.device, newLibraryWithData: data, error: _];
+        dispatch_release(data);
+        library.map_err(|e| e.localizedDescription().to_string())
+    }
 }
 
 pub(super) fn function(library: &ProtocolObject<dyn MTLLibrary>, name: &str) -> Result<Obj<dyn MTLFunction>, String> {
@@ -280,7 +272,9 @@ pub(super) fn translate(ir: &Ir, point: &Point<'_>, resources: &msl::EntryPointR
         binding_array_length_map: Default::default(),
     };
     let (source, translated) = msl::write_string(&module, &info, &options, &pipeline).map_err(|e| format!("{name}: MSL: {e:?}"))?;
-    let function = translated.entry_point_names[0].as_ref().map_err(|e| format!("{name}: {e}"))?.clone();
+    let function = translated.entry_point_names.first()
+        .ok_or_else(|| format!("{name}: no translated entry point"))?
+        .as_ref().map_err(|e| format!("{name}: {e}"))?.clone();
     // The sizes buffer holds one length per global that needs it, in global order, as naga reads it.
     let sized = module.global_variables.iter()
         .filter(|(_, g)| matches!(g.space, naga::AddressSpace::Uniform | naga::AddressSpace::Storage { .. }))

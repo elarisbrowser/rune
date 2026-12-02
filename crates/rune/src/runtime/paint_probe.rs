@@ -65,14 +65,18 @@ impl RuntimeCore {
             if let Some(c) = paint_tracks::text_color(n) { colors[C_TEXT] = paint_tracks::group_tint(n, self.color(n.id, P_TEXT, c), group).alpha_times(k); }
             // A group's hover lands its colour as the pointer moves, as a hover fill does.
             if v.group_color.is_some() { pointer[0] = pointer[0].max(group); }
+            // Corners as they show: scaled with the element and everything it sits in.
+            let sc = self.paint.inh_scratch.get(i).map_or(p.transform.scale.x, |h| h.scale);
+            let corners = p.radius.0.map(|r| r * sc);
             let mut sizes = [0.0; 5];
-            sizes[S_RADIUS] = p.radius.0[0];
+            sizes[S_RADIUS] = corners[0];
             sizes[S_BORDER] = v.border_width();
             sizes[S_BLUR] = self.paint.inh_scratch.get(i).map_or(p.blur, |h| self.paint.inh_cold_of(h).blur);
             sizes[S_BACKDROP] = v.backdrop_blur;
             if let Some(sh) = v.shadows.iter().find(|s| !s.inset) {
                 let at = self.shadow_at(n.id, 0, sh);
-                colors[C_SHADOW] = self.color(n.id, P_SHADOWS[0], sh.color).alpha_times(k);
+                let la = self.shadow_loop_alpha(n.id, 0);
+                colors[C_SHADOW] = self.color(n.id, P_SHADOWS[0], sh.color).alpha_times(k * la);
                 sizes[S_SHADOW] = at.blur + at.spread.abs() + at.x.abs().max(at.y.abs());
             }
             let gk = k * (1.0 - fill_replace_w).clamp(0.0, 1.0);
@@ -85,11 +89,17 @@ impl RuntimeCore {
                 let end = (g.stops.len() - 1).min(P_RADIAL.len() - 1);
                 gradient_end = if g.stops.len() - 1 < P_RADIAL.len() { self.color(n.id, P_RADIAL[end], last.1) } else { last.1 }.alpha_times(gk);
             }
-            if let Some(o) = v.outline.filter(|o| o.width > 0.0) { colors[C_OUTLINE] = self.color(n.id, P_OUTLINE, o.color); }
+            if let Some(o) = v.outline.filter(|o| o.width > 0.0) { colors[C_OUTLINE] = self.color(n.id, P_OUTLINE, o.color).alpha_times(k); }
+            let eff_b = self.paint.inh_scratch.get(i).map_or(1.0, |h| self.paint.inh_cold_of(h).brightness);
+            if (eff_b - 1.0).abs() > 1e-6 {
+                for c in &mut colors { *c = c.brightness(eff_b); }
+                gradient_end = gradient_end.brightness(eff_b);
+            }
             let intent = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent).fold(0u16, |bits, j| bits | self.tree.nodes[j].vis.motion_intent.bits());
             let paint = Paint {
                 colors,
                 sizes,
+                corners,
                 gradient_end,
                 effect: v.effect.as_ref().map(|e| e.data),
                 image: v.pixels.as_ref().map(crate::pixels::Pixels::signature),

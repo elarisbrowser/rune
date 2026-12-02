@@ -237,7 +237,7 @@ fn inline_code_text_colours_plain_code_spans_and_preserves_links_and_code_links(
 
     assert_ne!(hash_of(&default_style), hash_of(&styled), "inline_code_text must affect MarkdownStyle hash");
 
-    let make_renderer = |style: MarkdownStyle, sources: Rc<[Source]>, tasks: Rc<[Option<(bool, usize)>]>, code_link: Option<CodeLink>| Renderer {
+    let make_renderer = |style: MarkdownStyle, sources: Rc<[Source]>, tasks: Rc<[Option<(TaskState, usize)>]>, code_link: Option<CodeLink>| Renderer {
         s: style,
         highlights: Vec::new(),
         reveal: 0.0,
@@ -273,6 +273,8 @@ fn inline_code_text_colours_plain_code_spans_and_preserves_links_and_code_links(
         emoji: None,
         images: None,
         on_image: None,
+        missing_image: MissingImage::Glyph,
+        trailing_last_line: RefCell::new(None),
         flow: Cell::default(),
     };
 
@@ -361,12 +363,12 @@ fn paragraph_heading_and_image_margins_preserve_defaults_and_apply_overrides() {
     assert_eq!(san.image_margin, [0.0, 0.0]);
 
     // Every margin builder changes the style hash.
-    assert_ne!(hash_of(&base), hash_of(&base.clone().paragraph_margin(0.0, 20.0)));
-    assert_ne!(hash_of(&base), hash_of(&base.clone().heading_margin(1, 10.0, 6.0)));
-    assert_ne!(hash_of(&base), hash_of(&base.clone().heading_margin(2, 10.0, 6.0)));
-    assert_ne!(hash_of(&base), hash_of(&base.clone().heading_margin(3, 10.0, 6.0)));
-    assert_ne!(hash_of(&base), hash_of(&base.clone().heading_margin(4, 10.0, 6.0)));
-    assert_ne!(hash_of(&base), hash_of(&base.clone().image_margin(10.0, 10.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().paragraph_margin(0.0, 20.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().heading_margin(1, 10.0, 6.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().heading_margin(2, 10.0, 6.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().heading_margin(3, 10.0, 6.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().heading_margin(4, 10.0, 6.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().image_margin(10.0, 10.0)));
 
     // Headless layout: check exact block tops for default vs custom margins.
     const DOC: &str = concat!(
@@ -548,7 +550,7 @@ fn code_block_radius_defaults_to_6_and_overrides_code_diff_and_deep_tail_cards()
 
     // Changing code_block_radius changes the style hash and invalidates Markdown's outer cache.
     let base = MarkdownStyle::neutral(false);
-    assert_ne!(hash_of(&base), hash_of(&base.clone().code_block_radius(0.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().code_block_radius(0.0)));
     let mut rt_cache = Runtime::new(
         6.0f32,
         |rad: &f32, _: &mut Cx<f32>| {
@@ -632,9 +634,9 @@ fn list_quote_and_rule_margins_preserve_defaults_and_apply_overrides() {
     assert_eq!(base.block_margin, [[8.0, 12.0], [16.0, 16.0], [32.0, 32.0]]);
     let san = base.clone().list_margin(-1.0, f32::NAN).quote_margin(f32::INFINITY, -2.0).rule_margin(-3.0, 4.0);
     assert_eq!(san.block_margin, [[0.0, 0.0], [0.0, 0.0], [0.0, 4.0]]);
-    assert_ne!(hash_of(&base), hash_of(&base.clone().list_margin(0.0, 6.0)));
-    assert_ne!(hash_of(&base), hash_of(&base.clone().quote_margin(6.0, 6.0)));
-    assert_ne!(hash_of(&base), hash_of(&base.clone().rule_margin(6.0, 6.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().list_margin(0.0, 6.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().quote_margin(6.0, 6.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().rule_margin(6.0, 6.0)));
 
     // Para, Para, List, Para, Quote, Para, Rule, Para: every gap is 6 once all margins say so.
     const DOC: &str = "One.\n\nTwo.\n\n- item\n\nThree.\n\n> quote\n\nFour.\n\n---\n\nFive.";
@@ -784,7 +786,7 @@ fn strong_color_and_heading_color_default_none_hash_and_respect_inline_precedenc
     assert_ne!(hash_of(&base), hash_of(&with_strong), "strong_color must affect MarkdownStyle hash");
     assert_ne!(hash_of(&base), hash_of(&with_heading), "heading_color must affect MarkdownStyle hash");
 
-    let make_renderer = |style: MarkdownStyle, sources: Rc<[Source]>, tasks: Rc<[Option<(bool, usize)>]>, link_look: Option<LinkLook>, code_link: Option<CodeLink>| Renderer {
+    let make_renderer = |style: MarkdownStyle, sources: Rc<[Source]>, tasks: Rc<[Option<(TaskState, usize)>]>, link_look: Option<LinkLook>, code_link: Option<CodeLink>| Renderer {
         s: style,
         highlights: Vec::new(),
         reveal: 0.0,
@@ -820,6 +822,8 @@ fn strong_color_and_heading_color_default_none_hash_and_respect_inline_precedenc
         emoji: None,
         images: None,
         on_image: None,
+        missing_image: MissingImage::Glyph,
+        trailing_last_line: RefCell::new(None),
         flow: Cell::default(),
     };
 
@@ -894,4 +898,49 @@ fn strong_color_and_heading_color_default_none_hash_and_respect_inline_precedenc
     rt.frame(2.0 / 60.0);
     assert!(RENDERS.with(Cell::get) > r1, "heading_color change must invalidate Markdown cache");
 }
+#[test]
+fn table_fade_and_prose_center_hash_and_invalidate_the_outer_cache() {
+    let base = MarkdownStyle::neutral(true).text_width(600.0);
+    assert_eq!(base.table_fade, 24.0, "a wide table fades 24 pt by default");
+    assert!(!base.prose_center, "prose starts at the column's start edge by default");
 
+    assert_ne!(hash_of(&base), hash_of(base.clone().table_fade(0.0)));
+    assert_ne!(hash_of(&base), hash_of(base.clone().prose_center(true)));
+    assert_eq!(hash_of(base.clone().table_fade(-3.0)), hash_of(base.clone().table_fade(0.0)));
+
+    struct State {
+        fade: f32,
+        center: bool,
+    }
+    const DOC: &str = "Intro.\n\n| Who | Role |\n|---|---|\n| Ada | Writer |\n";
+
+    let mut rt = Runtime::new(
+        State { fade: 24.0, center: false },
+        |s: &State, _: &mut Cx<State>| {
+            let style = MarkdownStyle::neutral(true)
+                .text_width(600.0)
+                .prose_width(400.0)
+                .prose_center(s.center)
+                .table_fade(s.fade);
+            col().w(600.0).child(Markdown::new(DOC).scroll_wide(true).render(&style).key("md"))
+        },
+        (600.0, 900.0),
+        Env::new(true, 1.0),
+    );
+    RENDERS.with(|n| n.set(0));
+    rt.frame(0.0);
+    let first = RENDERS.with(Cell::get);
+
+    rt.update(|s, tx| { tx.instant(); s.center = true; });
+    rt.frame(1.0 / 60.0);
+    let centered = RENDERS.with(Cell::get);
+    assert!(centered > first, "toggling prose_center must invalidate the outer Markdown cache");
+    assert!((rect_of(&rt, "b0")[0] - 100.0).abs() < 0.5, "prose is centred at x=100");
+
+    rt.update(|s, tx| { tx.instant(); s.fade = 0.0; });
+    rt.frame(2.0 / 60.0);
+    assert!(
+        RENDERS.with(Cell::get) > centered,
+        "changing table_fade must invalidate the outer Markdown cache"
+    );
+}

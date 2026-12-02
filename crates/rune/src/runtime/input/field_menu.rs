@@ -236,7 +236,7 @@ impl RuntimeCore {
             let token = self.host.field_menu_seq;
             self.host.deferred_field_menu_pick = None;
             self.host.field_menu_fallback = Some(Box::new(PendingFieldMenu { token, menu: menu.clone(), field }));
-            one.field_menu_opened = true;
+            one.cold_mut().field_menu_opened = true;
             self.trace_event("field-menu:open");
             let request = crate::FieldMenuRequest::new(field_key, path, crate::PointerPress { x: at.0, y: at.1 }, menu);
             app.on_field_menu(request, one);
@@ -288,35 +288,7 @@ impl RuntimeCore {
         }
         let mut post_tx = self.transaction(app);
         self.resolve_field_menu_fallback(app, Some(&id), &mut post_tx);
-        let wanted_paste = post_tx.paste;
-        let mut deferred = crate::runtime::frame::EndOfFrameRequests::take_from(&mut post_tx);
-        self.latch_requests(app, &mut post_tx);
-        if wanted_paste && self.edit.clipboard().is_some() {
-            for queued in std::mem::take(&mut self.frame.queue) {
-                if !matches!(queued.action, Action::Paste(..)) {
-                    self.frame.queue.push_queued(queued);
-                    continue;
-                }
-                if self.run_action(app, queued.action, &mut post_tx) {
-                    self.commit.dirty = true;
-                }
-            }
-            deferred.extend_from(&mut post_tx);
-            self.latch_requests(app, &mut post_tx);
-        }
-        if let Some(dst) = end_of_frame {
-            dst.extend(deferred);
-        } else {
-            deferred.restore_into(&mut post_tx);
-        }
-        self.schedule_wakes(post_tx.wakes.drain(..));
-        if self.commit.dirty || self.commit.relayout || self.kbd.focus_request.is_some() {
-            self.capture_keeps(&mut post_tx);
-            self.commit.set_state_unchanged(false);
-            self.commit_for(app, &post_tx, CommitWhy::DIRTY);
-            self.apply_keeps(app);
-        }
-        merge(tx, post_tx);
+        self.flush_popup_post_tx(app, post_tx, tx, end_of_frame);
     }
 
     /// Resolves the pending fallback field menu delivered to `App::on_field_menu` when

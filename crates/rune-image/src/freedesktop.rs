@@ -173,7 +173,10 @@ mod spec {
     use std::path::{Component, Path, PathBuf};
     use std::sync::{Arc, Mutex, OnceLock};
 
-    use crate::{DecodeFailure, Decoded, ImageError, has_svg_extension, is_svg, mip_chain, mip_chain_with_intrinsic, svg_rgba_with_size};
+    use crate::decode::{has_svg_extension, is_svg};
+    use crate::mips::{mip_chain, mip_chain_with_intrinsic};
+    use crate::svg::svg_rgba_with_size;
+    use crate::{DecodeFailure, Decoded, ImageError};
 
     /// Maximum number of parsed icon theme indices kept in the process cache.
     pub(crate) const MAX_CACHED_THEMES: usize = 64;
@@ -183,6 +186,10 @@ mod spec {
     const MAX_TEXT_FILE_BYTES: u64 = 2 * 1024 * 1024;
     const MAX_ICON_FILE_BYTES: u64 = 16 * 1024 * 1024;
     const MAX_ICON_SIDE: u32 = 1024;
+
+    /// A decoded icon: raster width and height, the SVG intrinsic size when there is one, and
+    /// straight-alpha sRGB RGBA8 bytes.
+    pub(crate) type IconRaster = (u32, u32, Option<[f32; 2]>, Vec<u8>);
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum DirType { Fixed, Scalable, Threshold }
@@ -213,7 +220,7 @@ mod spec {
         /// Freedesktop Icon Theme Specification `DirectorySizeDistance`.
         pub(crate) fn size_distance(&self, size: u32, scale: u32) -> u32 {
             let target = size.saturating_mul(scale);
-            let range_dist = |lo: u32, hi: u32| if target < lo { lo - target } else if target > hi { target - hi } else { 0 };
+            let range_dist = |lo: u32, hi: u32| if target < lo { lo - target } else { target.saturating_sub(hi) };
             match self.dir_type {
                 DirType::Fixed => self.size.saturating_mul(self.scale).abs_diff(target),
                 DirType::Scalable => range_dist(self.min_size.saturating_mul(self.scale), self.max_size.saturating_mul(self.scale)),
@@ -634,7 +641,7 @@ mod spec {
 
     /// Decodes a resolved icon file (PNG/raster or SVG at `raster_px`), distinguishing missing
     /// files (`not_found: true`) from corrupt/unreadable/oversized files (`not_found: false`).
-    pub(crate) fn decode_icon_file(file: &Path, raster_px: u32) -> Result<(u32, u32, Option<[f32; 2]>, Vec<u8>), DecodeFailure> {
+    pub(crate) fn decode_icon_file(file: &Path, raster_px: u32) -> Result<IconRaster, DecodeFailure> {
         let bytes = read_bounded_bytes(file, MAX_ICON_FILE_BYTES)?;
         if has_svg_extension(file) || is_svg(&bytes) {
             let (w, h, intrinsic, rgba) = svg_rgba_with_size(&bytes, raster_px).map_err(DecodeFailure::from)?;

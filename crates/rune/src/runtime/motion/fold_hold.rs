@@ -39,7 +39,11 @@ impl RuntimeCore {
         let cut = f64::from(cut);
         let before = st.offset;
         st.offset = (st.offset - cut).max(0.0);
-        if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
+        let actual = st.offset - before;
+        if actual.abs() > 1e-6 {
+            st.note_anchor_shift(actual);
+            st.note_source(crate::ScrollSource::Programmatic);
+        }
         st.max = (st.max - cut).max(0.0);
         if let ScrollMode::Glide { to: GlideTo::Offset(to) | GlideTo::ShrunkEnd(to), .. } = &mut st.mode { *to = (*to - cut).max(0.0); }
     }
@@ -87,11 +91,13 @@ impl RuntimeCore {
     }
 
     /// Row `j` of the commit's `nodes`, a fold opening from rest or again while its contents
-    /// draw lifted, in growth stack `c`: with its viewport pinned to its end, or its header giving way to it
-    /// (`giving`), the holds on it, in it or above it let go, so it grows from its bottom with
-    /// the end (or, short of it, the row below) held and its contents still, rather than pushing
-    /// the end down and then snapping its header up as it lands.
-    pub(in crate::runtime) fn ride_from_end(&mut self, nodes: &[Node], c: usize, j: usize, giving: bool) {
+    /// draw lifted (`lifted`), in growth stack `c`: with its viewport pinned to its end, or its
+    /// header giving way to it (`giving`), the holds on it, in it or above it let go, so it grows
+    /// from its bottom with the end (or, short of it, the row below) held and its contents still,
+    /// rather than pushing the end down and then snapping its header up as it lands. When opening
+    /// from rest (`!giving && !lifted`), an explicit `Tx::keep_on_screen` holding the fold's header
+    /// or any row at or above it unpins the viewport instead of letting go.
+    pub(in crate::runtime) fn ride_from_end(&mut self, nodes: &[Node], c: usize, j: usize, giving: bool, lifted: bool) {
         let Some(s) = std::iter::successors(nodes[c].parent, |&p| nodes[p].parent)
             .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y()) else { return };
         let pinned = self.scroll.scrolls.get(&nodes[s].id).is_some_and(|st| st.pinned());
@@ -99,6 +105,25 @@ impl RuntimeCore {
         let mut end = j + 1;
         while end < nodes.len() && nodes[end].parent.is_some_and(|p| p >= j) { end += 1; }
         let viewport = &nodes[s].path;
+        let held_above = !giving && !lifted && self.scroll.requests.keeps().any(|k| {
+            k.viewport == *viewport
+                && (nodes.iter().position(|n| n.path == k.path).is_some_and(|i| i < end)
+                    || k.virtual_row.as_ref().is_some_and(|(vp, key, _)| {
+                        *vp == nodes[c].path
+                            && self.commit.virtuals.get(vp).is_some_and(|v| {
+                                match (v.index_of(key), nodes[j].key.as_deref().and_then(|rk| v.index_of(rk))) {
+                                    (Some(ki), Some(ji)) => ki <= ji,
+                                    _ => false,
+                                }
+                            })
+                    }))
+        });
+        if held_above {
+            if let Some(st) = self.scroll.scrolls.get_mut(&nodes[s].id) {
+                st.unpin();
+            }
+            return;
+        }
         self.scroll.requests.step(requests::FoldOpens { viewport, end, index: |path: &str| nodes.iter().position(|n| n.path == path) });
         if !pinned && self.paint.drawn.len() == self.tree.nodes.len()
             && let Some(below) = nodes.get(end).filter(|n| n.path.starts_with(viewport.as_str()))
@@ -137,11 +162,13 @@ impl RuntimeCore {
         let (path, id) = (self.tree.nodes[s].path.clone(), self.tree.nodes[s].id);
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
         if st.pinned() { return; }
-        st.offset += f64::from(r);
+        let delta = f64::from(r);
+        st.offset += delta;
+        st.note_anchor_shift(delta);
         st.max = st.max.max(st.offset);
         let Some(&ri) = self.tree.node_index.get(&row) else { return };
         for k in self.scroll.requests.keeps_mut().filter(|k| k.viewport == path) {
-            if self.tree.nodes.iter().position(|n| n.path == k.path).is_some_and(|i| i <= ri) { k.was -= r; }
+            if self.tree.find_path(&k.path, |_| true).is_some_and(|i| i <= ri) { k.was -= r; }
         }
     }
 }

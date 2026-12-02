@@ -1,7 +1,7 @@
 //! Off-screen D3D12-to-D3D11 shared-texture ring and shared-fence plumbing for synchronized drag
 //! resize, plus the narrow [`DragSeam`] trait isolating HWND-bound presentation and DComp calls.
 //!
-//! Non-compositor apps render into the top-left `(width, height)` sub-rectangle of a capacited,
+//! Non-compositor and idle-compositor apps render into the top-left `(width, height)` sub-rectangle of a capacited,
 //! double-buffered shared texture ring (`RING_SLOTS = 2`, grown in 256 px steps) so ordinary
 //! resize steps allocate zero D3D12/D3D11 textures or NT handles and D3D12 does not stall on the
 //! immediately preceding frame's D3D11 copy.
@@ -17,6 +17,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
 };
+use windows::Win32::Graphics::Dxgi::IDXGIDevice3;
 use windows::core::Interface;
 
 /// Allocation granularity (in pixels) for capacited drag shared textures so drag steps inside the
@@ -29,7 +30,8 @@ pub(crate) const RING_SLOTS: usize = 2;
 
 /// Computes the shared texture capacity for `needed` under `max_dim`.
 ///
-/// When `exact` is true (custom compositors that may assume `target.texture().size() == size`),
+/// When `exact` is true (active compositors drawing their own content that may assume
+/// `target.texture().size() == size`),
 /// returns `needed` unchanged. Otherwise reuses `current` whenever it already covers `needed`,
 /// and grows only the overflowing axis in [`CAPACITY_STEP`] increments with headroom, clamped to
 /// `max_dim`.
@@ -65,12 +67,27 @@ pub(crate) fn grow_capacity(
     (grow_axis(cw, need_w), grow_axis(ch, need_h))
 }
 
+/// Pure reusability check for a cached `DragDevice`: rejects mismatched or removed D3D12/D3D11
+/// devices and stale DXGI factories (`IDXGIFactory1::IsCurrent() == FALSE`).
+pub(super) const fn drag_device_usable(
+    same_d3d12: bool,
+    d3d12_ok: bool,
+    d3d11_ok: bool,
+    factory_current: bool,
+) -> bool {
+    same_d3d12 && d3d12_ok && d3d11_ok && factory_current
+}
+
 /// Lazily created D3D11 device and cross-API fence pair bound to one Rune D3D12 device.
+///
+/// Created on the first resize step of a drag and dropped as soon as steady-state DirectComposition
+/// presentation resumes so idle windows retain zero D3D11 memory. Fields drop in declaration
+/// order: shared fences drop before `d3d11` so child COM references release before the device.
 pub(crate) struct DragDevice {
-    pub(super) d3d11: D3d11Device,
-    d3d12_raw: usize,
     pub(super) ready: SharedFence,
     pub(super) release: SharedFence,
+    pub(super) d3d11: D3d11Device,
+    d3d12_raw: usize,
     /// Auto-reset Win32 event waited on once per drag (`BeginDrag`) to confirm the first D3D11
     /// `Present(0, 0)` blt finished on the GPU before detaching DirectComposition.
     fence_event: *mut std::ffi::c_void,
@@ -80,6 +97,19 @@ pub(crate) struct DragDevice {
 
 impl Drop for DragDevice {
     fn drop(&mut self) {
+        // SAFETY: `self.d3d11` stays live until the struct fields drop below. Any child swap chain
+        // and shared textures (`DxgiDragSwapChain`, `DragTargetRing`) were dropped before
+        // `DragDevice`; `ClearState` + `Flush` processes deferred D3D11 destructions and
+        // `IDXGIDevice3::Trim` prompts DXGI/WDDM to reclaim internal driver memory immediately.
+        unsafe {
+            self.d3d11.context.ClearState();
+            self.d3d11.context.Flush();
+            if self.d3d11.device.GetDeviceRemovedReason().is_ok()
+                && let Ok(dxgi_device) = self.d3d11.device.cast::<IDXGIDevice3>()
+            {
+                dxgi_device.Trim();
+            }
+        }
         if !self.fence_event.is_null() {
             // SAFETY: `fence_event` is an owned Win32 event handle created by `CreateEventW`.
             unsafe {
@@ -115,14 +145,18 @@ impl DragDevice {
         Ok(Self { d3d11, d3d12_raw, ready, release, fence_event, next_ready: 0, last_release: 0 })
     }
 
-    /// Whether this D3D11 device matches `device`'s live D3D12 device.
+    /// Whether this D3D11 device matches `device`'s live D3D12 device and still holds a
+    /// live D3D11 device and current DXGI factory.
     pub(crate) fn matches(&self, device: &wgpu::Device) -> bool {
         let Some((d3d12, _)) = d3d12_device_luid(device) else { return false };
-        if d3d12.as_raw() as usize != self.d3d12_raw {
-            return false;
-        }
-        // SAFETY: plain query on a live D3D12 device.
-        unsafe { d3d12.GetDeviceRemovedReason() }.is_ok()
+        let same_d3d12 = d3d12.as_raw() as usize == self.d3d12_raw;
+        // SAFETY: plain status query on the live D3D12 COM device.
+        let d3d12_ok = same_d3d12 && unsafe { d3d12.GetDeviceRemovedReason() }.is_ok();
+        // SAFETY: plain status query on the live D3D11 COM device.
+        let d3d11_ok = d3d12_ok && unsafe { self.d3d11.device.GetDeviceRemovedReason() }.is_ok();
+        // SAFETY: plain status query on the live DXGI factory.
+        let factory_current = d3d11_ok && unsafe { self.d3d11.factory.IsCurrent() }.as_bool();
+        drag_device_usable(same_d3d12, d3d12_ok, d3d11_ok, factory_current)
     }
 
     /// Orders subsequent D3D12 work on `queue` after D3D11 finished reading the target slot
@@ -183,30 +217,39 @@ impl DragDevice {
     /// a stale redirection surface from a previous drag or startup frame before the first drag
     /// frame's `Present(0, 0)` blt has completed on the GPU.
     pub(super) fn wait_for_release(&self, value: u64) -> Result<(), String> {
-        if value == 0 {
-            return Ok(());
-        }
+        use crate::window::resize_sync::{FenceWaitOutcome, wait_for_fence_value};
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{ResetEvent, WaitForSingleObject};
+
         const WAIT_TIMEOUT_MS: u32 = 1_000;
+        let start = crate::time::now();
         // SAFETY: `self.release.d3d11` and `self.fence_event` are owned by `self` and live for
-        // the duration of this synchronous wait.
-        unsafe {
-            if self.release.d3d11.GetCompletedValue() >= value {
-                return Ok(());
-            }
-            self.release
-                .d3d11
-                .SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE(self.fence_event))
-                .map_err(|e| format!("D3D11 release fence SetEventOnCompletion: {e}"))?;
-            let waited = windows_sys::Win32::System::Threading::WaitForSingleObject(
-                self.fence_event,
-                WAIT_TIMEOUT_MS,
-            );
-            if waited == windows_sys::Win32::Foundation::WAIT_OBJECT_0 {
-                Ok(())
-            } else {
-                Err(format!("D3D11 present fence wait timed out or failed ({waited:#x})"))
-            }
-        }
+        // the duration of this synchronous wait. `ResetEvent` runs strictly before
+        // `SetEventOnCompletion` and every wakeup re-checks `GetCompletedValue() >= value` so a
+        // late completion from an earlier timed-out wait never wakes a subsequent resize early.
+        wait_for_fence_value(
+            value,
+            WAIT_TIMEOUT_MS,
+            || unsafe { self.release.d3d11.GetCompletedValue() },
+            || unsafe {
+                let _ = ResetEvent(self.fence_event);
+            },
+            |target| {
+                // SAFETY: `self.release.d3d11` and `self.fence_event` stay alive for the synchronous wait.
+                unsafe {
+                    self.release
+                        .d3d11
+                        .SetEventOnCompletion(target, windows::Win32::Foundation::HANDLE(self.fence_event))
+                }
+                .map_err(|e| format!("D3D11 release fence SetEventOnCompletion: {e}"))
+            },
+            |remaining_ms| match unsafe { WaitForSingleObject(self.fence_event, remaining_ms) } {
+                WAIT_OBJECT_0 => FenceWaitOutcome::Signaled,
+                WAIT_TIMEOUT => FenceWaitOutcome::TimedOut,
+                other => FenceWaitOutcome::Failed(other),
+            },
+            || start.elapsed().as_millis().min(u32::MAX as u128) as u32,
+        )
     }
 
     /// Waits for `ready_value` on D3D11, copies the top-left `copy_size` sub-rectangle of `target`
@@ -523,15 +566,6 @@ impl DragTargetRing {
         if let Some(slot) = self.slots.get_mut(idx).and_then(Option::as_mut) {
             slot.last_release = release_value;
         }
-    }
-
-    /// Releases every shared texture in the ring.
-    pub(crate) fn release(&mut self) {
-        self.slots = [None, None];
-        self.capacity = None;
-        self.format = None;
-        self.exact = false;
-        self.next_slot = 0;
     }
 
     /// Whether zero shared textures are currently allocated.

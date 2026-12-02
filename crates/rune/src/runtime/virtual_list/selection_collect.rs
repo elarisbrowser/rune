@@ -20,7 +20,9 @@ impl TreeState {
 }
 
 impl RuntimeCore {
-    pub(crate) fn copy_virtual_text(&self, app: &dyn ViewDriver) -> Option<String> {
+    /// [`RuntimeCore::copy_content`] for a selection reaching unbuilt rows: its provider's text and
+    /// its HTML when it has `selection_copy_html`, else the drawn HTML as before.
+    pub(crate) fn copy_virtual_content(&self, app: &dyn ViewDriver) -> Option<(String, Option<String>)> {
         let h = self.selection_holder_end()?;
         let f = self.focus_holder_end(h)?;
         let node_for = |e: EndRef| match e {
@@ -31,11 +33,15 @@ impl RuntimeCore {
         if let Some((p, copy_fn)) = self.tree.selection_copy_provider(n0, n1) {
             let sel = self.collect_virtual_selection(app, Some(p))?;
             if let Some(text) = copy_fn(&sel) {
-                return Some(text);
+                let html = match self.tree.nodes[p].handlers.selection_copy_html.clone() {
+                    Some(h) => h(&sel),
+                    None => self.copy_html(),
+                };
+                return Some((text, html));
             }
-            return Some(sel.text);
+            return Some((sel.text, self.copy_html()));
         }
-        self.collect_virtual_selection(app, None).map(|s| s.text)
+        self.collect_virtual_selection(app, None).map(|s| (s.text, self.copy_html()))
     }
 
     /// Builds an unmounted row `r` of `list_path` on demand (view only, no layout/mount/GPU) and
@@ -208,7 +214,7 @@ impl RuntimeCore {
             let list_end = self.tree.subtree_end(list_node);
 
             for r in row_start..=row_end {
-                if v.range.contains(&r) {
+                if v.is_mounted(r) {
                     let row_path = crate::runtime::flatten::node_path(&list_path, Some(&v.keys[r]), 0);
                     let Some(row_node) = self.tree.direct_child_by_path(list_node, list_end + 1, &row_path)
                     else { continue };
@@ -291,7 +297,7 @@ impl RuntimeCore {
 
         // 1. Find the first selectable text under `root`.
         let first_before = (root..list_node)
-            .filter(|&j| self.tree.is_descendant(j, root) && self.is_selectable(j) && !self.subtree_exiting(j) && self.allowed(j))
+            .filter(|&j| self.tree.is_descendant(j, root) && self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j))
             .find(|&j| match &g_path {
                 Some(gp) => self.group_of(j).is_some_and(|g| &self.tree.nodes[g].path == gp),
                 None => true,
@@ -313,7 +319,7 @@ impl RuntimeCore {
                         .filter(|&j| {
                             (self.tree.nodes[j].path == row_path
                                 || self.tree.nodes[j].path.strip_prefix(&row_path).is_some_and(|s| s.starts_with('/')))
-                                && self.is_selectable(j) && !self.subtree_exiting(j) && self.allowed(j)
+                                && self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j)
                         })
                         .find(|&j| match &g_path {
                             Some(gp) => self.group_of(j).is_some_and(|g| &self.tree.nodes[g].path == gp),
@@ -352,7 +358,7 @@ impl RuntimeCore {
         let last_after = (list_end + 1..self.tree.nodes.len())
             .take_while(|&j| self.tree.is_descendant(j, root))
             .filter(|&j| {
-                self.is_selectable(j) && !self.subtree_exiting(j) && self.allowed(j)
+                self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j)
                     && self.group_of(j).is_some_and(|g| self.tree.nodes[g].path == gp)
             })
             .last()
@@ -372,7 +378,7 @@ impl RuntimeCore {
                         .filter(|&j| {
                             (self.tree.nodes[j].path == row_path
                                 || self.tree.nodes[j].path.strip_prefix(&row_path).is_some_and(|s| s.starts_with('/')))
-                                && self.is_selectable(j) && !self.subtree_exiting(j) && self.allowed(j)
+                                && self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j)
                                 && self.group_of(j).is_some_and(|g| self.tree.nodes[g].path == gp)
                         })
                         .last()
@@ -433,7 +439,7 @@ impl RuntimeCore {
                     }
                 }
                 let texts = || (i..self.tree.nodes.len()).take_while(|&j| self.tree.is_descendant(j, i))
-                    .filter(|&j| self.is_selectable(j) && !self.subtree_exiting(j) && self.allowed(j));
+                    .filter(|&j| self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j));
                 let Some(first) = texts().next() else { return };
                 let last = match self.group_of(first) {
                     Some(g) => texts().filter(|&j| self.group_of(j) == Some(g)).last().unwrap_or(first),
@@ -513,7 +519,7 @@ impl RuntimeCore {
                         if let Some(&first_t) = matching.first() {
                             let gp = first_t.group_path.as_deref();
                             let last_t = match gp {
-                                Some(g) => matching.iter().copied().filter(|t| t.group_path.as_deref() == Some(g)).last().unwrap_or(first_t),
+                                Some(g) => matching.iter().copied().rfind(|t| t.group_path.as_deref() == Some(g)).unwrap_or(first_t),
                                 None => first_t,
                             };
                             let (p0, p1) = (first_t.path.clone(), last_t.path.clone());

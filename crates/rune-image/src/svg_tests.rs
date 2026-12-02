@@ -1,4 +1,7 @@
-use super::imp::{MAX_SVG_BYTES, MAX_SVG_DEPTH, MAX_SVG_SIDE, svg_exceeds_depth};
+use std::borrow::Cow;
+
+use super::color::{display_p3_to_srgb, rewrite_display_p3};
+use super::imp::{MAX_SUB_SVG_BYTES, MAX_SVG_BYTES, MAX_SVG_DEPTH, MAX_SVG_SIDE, svg_exceeds_depth};
 use super::{svg_rgba, svg_rgba_cover};
 use crate::gzip;
 
@@ -264,7 +267,7 @@ fn svg_refuses_use_fanout_and_deep_nesting_including_comments_and_entities() {
                 "<g>".repeat(1_000),
                 "</g>".repeat(1_000)
             );
-            assert!(svg_exceeds_depth(&deep, MAX_SVG_DEPTH));
+            assert!(svg_exceeds_depth(&deep, MAX_SVG_DEPTH, MAX_SVG_BYTES));
             assert!(svg_rgba(deep.as_bytes(), 8).is_err());
 
             // 2. Comment-hidden close tags cannot fool the depth scan.
@@ -274,12 +277,11 @@ fn svg_refuses_use_fanout_and_deep_nesting_including_comments_and_entities() {
                 "</g>".repeat(600),
                 "</g>".repeat(600)
             );
-            assert!(svg_exceeds_depth(&comment_trick, MAX_SVG_DEPTH));
+            assert!(svg_exceeds_depth(&comment_trick, MAX_SVG_DEPTH, MAX_SVG_BYTES));
             assert!(svg_rgba(comment_trick.as_bytes(), 8).is_err());
 
             // 3. Deep nesting hidden inside a reachable DTD entity is caught before roxmltree.
-            let entity_deep = format!(
-                r#"<!DOCTYPE svg [
+            let entity_deep = r#"<!DOCTYPE svg [
                     <!ENTITY g10 "<g><g><g><g><g><g><g><g><g><g>">
                     <!ENTITY g100 "&g10;&g10;&g10;&g10;&g10;&g10;&g10;&g10;&g10;&g10;">
                     <!ENTITY c10 "</g></g></g></g></g></g></g></g></g></g>">
@@ -289,9 +291,8 @@ fn svg_refuses_use_fanout_and_deep_nesting_including_comments_and_entities() {
                     &g100;&g100;&g100;&g100;&g100;&g100;
                     <rect width="8" height="8"/>
                     &c100;&c100;&c100;&c100;&c100;&c100;
-                </svg>"#
-            );
-            assert!(svg_exceeds_depth(&entity_deep, MAX_SVG_DEPTH));
+                </svg>"#;
+            assert!(svg_exceeds_depth(entity_deep, MAX_SVG_DEPTH, MAX_SVG_BYTES));
             assert!(svg_rgba(entity_deep.as_bytes(), 8).is_err());
 
             // 4. An unreachable DTD entity with deep tags does not trigger false refusal.
@@ -300,7 +301,7 @@ fn svg_refuses_use_fanout_and_deep_nesting_including_comments_and_entities() {
                 <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#fff"/></svg>"##,
                 "<g>".repeat(600)
             );
-            assert!(!svg_exceeds_depth(&unused_entity, MAX_SVG_DEPTH));
+            assert!(!svg_exceeds_depth(&unused_entity, MAX_SVG_DEPTH, MAX_SVG_BYTES));
             assert!(svg_rgba(unused_entity.as_bytes(), 8).is_ok());
 
             // 5. <use> fan-out expanding to 222,222+ nodes is refused.
@@ -375,4 +376,391 @@ fn svg_refuses_local_file_references_and_file_loader_rejects_non_regular_paths()
     assert_eq!(wide.wait(), Ok([MAX_SVG_SIDE, MAX_SVG_SIDE]));
 
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn pixel_at(rgba: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+    let idx = ((y * w + x) * 4) as usize;
+    [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+}
+
+#[test]
+fn display_p3_preprocessor_fast_path_conversion_and_syntax() {
+    // Fast path: zero allocation when "display-p3" is absent.
+    let plain = r##"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="#112233"/></svg>"##;
+    assert!(matches!(rewrite_display_p3(plain), Cow::Borrowed(_)));
+
+    // Text mentioning display-p3 without a valid color() call also borrows without allocating.
+    let mention = r#"<svg xmlns="http://www.w3.org/2000/svg"><text>display-p3</text></svg>"#;
+    assert!(matches!(rewrite_display_p3(mention), Cow::Borrowed(_)));
+
+    // Exact CSS Color 4 matrix + transfer function checks.
+    assert_eq!(display_p3_to_srgb(0.0, 0.0, 0.0), (0, 0, 0));
+    assert_eq!(display_p3_to_srgb(1.0, 1.0, 1.0), (255, 255, 255));
+    // Pure P3 red clamps to sRGB red; neutral mid-gray stays neutral.
+    assert_eq!(display_p3_to_srgb(1.0, 0.0, 0.0), (255, 0, 0));
+    assert_eq!(display_p3_to_srgb(0.5, 0.5, 0.5), (128, 128, 128));
+
+    // Floats, percentages, optional alpha (float & %), whitespace, case-insensitivity, and `none`.
+    assert_eq!(
+        rewrite_display_p3(r#"fill="color(display-p3 0.075 0.063 0.063 / 1)""#).as_ref(),
+        r#"fill="rgb(20,16,16)""#
+    );
+    assert_eq!(
+        rewrite_display_p3(r#"stop-color="color(display-p3 0 0.02615 0.10459 / 1)""#).as_ref(),
+        r#"stop-color="rgb(0,7,28)""#
+    );
+    assert_eq!(
+        rewrite_display_p3("COLOR(  Display-P3	50%
+50% 50% / 50% )").as_ref(),
+        "rgba(128,128,128,0.5)"
+    );
+    assert_eq!(
+        rewrite_display_p3("color(display-p3 none 100% 0%/0.25)").as_ref(),
+        "rgba(0,255,0,0.25)"
+    );
+
+    // Non-matching prefixes and malformed expressions stay untouched.
+    let untouched = "my-color(display-p3 1 0 0) color(srgb 1 0 0) color(display-p3 1 0) color(display-p3 NaN 0 0)";
+    assert!(matches!(rewrite_display_p3(untouched), Cow::Borrowed(s) if s == untouched));
+
+    // Semi-transparent Display-P3 on fill, stroke, and stop-color renders with alpha intact.
+    let alpha_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        <defs>
+            <linearGradient id="g" x1="0" y1="0" x2="1" y2="0">
+                <stop offset="0%" stop-color="color(display-p3 0 0.5 1 / 0.5)"/>
+                <stop offset="100%" stop-color="color(display-p3 0 0.5 1 / 50%)"/>
+            </linearGradient>
+        </defs>
+        <rect width="16" height="16" fill="url(#g)"/>
+    </svg>"#;
+    let (w, h, rgba) = svg_rgba(alpha_svg, 16).unwrap();
+    assert_eq!((w, h), (16, 16));
+    let px = pixel_at(&rgba, w, 8, 8);
+    let (er, eg, eb) = display_p3_to_srgb(0.0, 0.5, 1.0);
+    assert!(px[3] >= 120 && px[3] <= 136, "expected ~50% alpha, got {px:?}");
+    assert!(px[0].abs_diff(er) <= 2 && px[1].abs_diff(eg) <= 2 && px[2].abs_diff(eb) <= 2, "got {px:?}, expected ({er},{eg},{eb})");
+}
+
+#[test]
+fn svg_icon_composer_gradient_p3_and_nested_svg_mark() {
+    let mark_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+        <rect x="4" y="4" width="8" height="8" fill="#ffffff"/>
+    </svg>"##;
+    let mark_b64 = base64_encode(mark_svg);
+
+    let icon_svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+            <defs>
+                <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="color(display-p3 0 0.02615 0.10459 / 1)"/>
+                    <stop offset="100%" stop-color="color(display-p3 0.05 0.18 0.45 / 1)"/>
+                </linearGradient>
+            </defs>
+            <rect width="32" height="32" fill="url(#bg)"/>
+            <image x="0" y="0" width="32" height="32" href="data:image/svg+xml;base64,{mark_b64}"/>
+        </svg>"#
+    );
+
+    let (w, h, rgba) = svg_rgba(icon_svg.as_bytes(), 32).unwrap();
+    assert_eq!((w, h), (32, 32));
+
+    // Top-left corner sits on the deep Display-P3 blue gradient stop (not black!).
+    let top_corner = pixel_at(&rgba, w, 1, 1);
+    assert_eq!(top_corner[3], 255);
+    assert!(top_corner[2] >= 25, "expected non-black P3 navy blue at top corner, got {top_corner:?}");
+
+    // Bottom-left corner sits on the brighter Display-P3 blue gradient stop.
+    let bottom_corner = pixel_at(&rgba, w, 1, 30);
+    assert_eq!(bottom_corner[3], 255);
+    assert!(bottom_corner[2] > 100 && bottom_corner[1] > 35, "expected bright P3 blue at bottom corner, got {bottom_corner:?}");
+
+    // Center pixel hits the nested SVG white foreground mark.
+    let center = pixel_at(&rgba, w, 16, 16);
+    assert_eq!(center, [255, 255, 255, 255], "nested SVG foreground mark must render crisp white in center");
+}
+
+#[test]
+fn svg_icon_composer_solid_p3_and_nested_p3_xlink_mark() {
+    // Nested SVG mark itself uses color(display-p3 ...) and is referenced via xlink:href.
+    let mark_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+        <rect x="4" y="4" width="8" height="8" fill="color(display-p3 0.9 0.85 0.2 / 1)"/>
+    </svg>"#;
+    let mark_b64 = base64_encode(mark_svg);
+
+    let icon_svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="32" height="32" viewBox="0 0 32 32">
+            <rect width="32" height="32" fill="color(display-p3 0.075 0.063 0.063 / 1)"/>
+            <image x="0" y="0" width="32" height="32" xlink:href="data:image/svg+xml;base64,{mark_b64}"/>
+        </svg>"#
+    );
+
+    let (w, h, rgba) = svg_rgba(icon_svg.as_bytes(), 32).unwrap();
+    assert_eq!((w, h), (32, 32));
+
+    let (bg_r, bg_g, bg_b) = display_p3_to_srgb(0.075, 0.063, 0.063);
+    assert_eq!(pixel_at(&rgba, w, 1, 1), [bg_r, bg_g, bg_b, 255]);
+
+    let (fg_r, fg_g, fg_b) = display_p3_to_srgb(0.9, 0.85, 0.2);
+    assert_eq!(pixel_at(&rgba, w, 16, 16), [fg_r, fg_g, fg_b, 255]);
+}
+
+#[test]
+fn svg_nested_recursion_cap_size_cap_and_external_href_blocking() {
+    // Build a 4-level chain: root (0) -> lvl1 (1, blue) -> lvl2 (2, green) -> lvl3 (3, white).
+    // MAX_SUB_SVG_DEPTH is 2, so lvl1 and lvl2 draw while lvl3 is cleanly skipped without error or stack overflow.
+    let lvl3 = r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+        <rect x="12" y="12" width="8" height="8" fill="#ffffff"/>
+    </svg>"##;
+    let lvl2 = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+            <rect x="8" y="8" width="16" height="16" fill="#00ff00"/>
+            <image width="32" height="32" href="data:image/svg+xml;base64,{}"/>
+        </svg>"##,
+        base64_encode(lvl3.as_bytes())
+    );
+    let lvl1 = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+            <rect x="4" y="4" width="24" height="24" fill="#0000ff"/>
+            <image width="32" height="32" href="data:image/svg+xml;base64,{}"/>
+        </svg>"##,
+        base64_encode(lvl2.as_bytes())
+    );
+    let root = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+            <rect width="32" height="32" fill="#ff0000"/>
+            <image width="32" height="32" href="data:image/svg+xml;base64,{}"/>
+        </svg>"##,
+        base64_encode(lvl1.as_bytes())
+    );
+
+    let (w, h, rgba) = svg_rgba(root.as_bytes(), 32).unwrap();
+    assert_eq!((w, h), (32, 32));
+    assert_eq!(pixel_at(&rgba, w, 1, 1), [255, 0, 0, 255], "depth 0 (root) red");
+    assert_eq!(pixel_at(&rgba, w, 6, 6), [0, 0, 255, 255], "depth 1 nested blue");
+    assert_eq!(pixel_at(&rgba, w, 10, 10), [0, 255, 0, 255], "depth 2 nested green");
+    assert_eq!(pixel_at(&rgba, w, 16, 16), [0, 255, 0, 255], "depth 3 must be capped (not white)");
+
+    // External file:// and https:// hrefs remain refused at both root and nested depths.
+    let nested_ext = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        <image width="16" height="16" href="file:///etc/passwd"/>
+        <image width="16" height="16" href="https://example.com/evil.svg"/>
+    </svg>"#;
+    let ext_root = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+            <image width="16" height="16" href="file:///etc/hosts"/>
+            <image width="16" height="16" href="https://example.com/icon.png"/>
+            <image width="16" height="16" href="data:image/svg+xml;base64,{}"/>
+        </svg>"#,
+        base64_encode(nested_ext.as_bytes())
+    );
+    let (_, _, ext_rgba) = svg_rgba(ext_root.as_bytes(), 16).unwrap();
+    assert!(ext_rgba.iter().all(|&b| b == 0), "external hrefs must never draw at any depth");
+
+    // text/plain SVG fall-through remains refused.
+    let plain_svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+            <image width="8" height="8" href="data:text/plain;base64,{}"/>
+        </svg>"#,
+        base64_encode(TINY_SVG)
+    );
+    let (_, _, plain_rgba) = svg_rgba(plain_svg.as_bytes(), 8).unwrap();
+    assert!(plain_rgba.iter().all(|&b| b == 0), "text/plain SVG data URL must remain refused");
+
+    // Oversized nested data:image/svg+xml (> MAX_SUB_SVG_BYTES) is rejected.
+    let big_sub = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><!-- {} --></svg>"#,
+        "a".repeat(MAX_SUB_SVG_BYTES + 64)
+    );
+    let big_root = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+            <image width="8" height="8" href="data:image/svg+xml;base64,{}"/>
+        </svg>"#,
+        base64_encode(big_sub.as_bytes())
+    );
+    assert!(svg_rgba(big_root.as_bytes(), 8).is_err(), "oversized nested SVG must be rejected");
+}
+
+#[test]
+fn svg_refuses_entity_names_too_long_for_the_expansion_scan() {
+    // The scan resolves `&name;` up to a 256-byte name; a longer name expanded inside roxmltree
+    // would never be counted against MAX_SVG_BYTES, so an amplification bomb could hide behind it.
+    let long = "e".repeat(300);
+    let value = "x".repeat(32 * 1024);
+    let refs = MAX_SVG_BYTES / value.len() + 1;
+    let bomb = format!(
+        r#"<!DOCTYPE svg [<!ENTITY {long} "{value}">]>
+        <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">{}</svg>"#,
+        format!("&{long};").repeat(refs)
+    );
+    assert!(svg_exceeds_depth(&bomb, MAX_SVG_DEPTH, MAX_SVG_BYTES), "a 300-byte entity name must be refused");
+    assert!(svg_rgba(bomb.as_bytes(), 8).is_err(), "{refs} references would expand past MAX_SVG_BYTES");
+
+    // Names within the bound still resolve, and an unreferenced one still costs nothing.
+    let short = "e".repeat(200);
+    let ok = format!(
+        r##"<!DOCTYPE svg [<!ENTITY {short} "ok">]>
+        <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#fff"/></svg>"##
+    );
+    assert!(!svg_exceeds_depth(&ok, MAX_SVG_DEPTH, MAX_SVG_BYTES));
+    let ok = format!(
+        r##"<!DOCTYPE svg [<!ENTITY {short} "x"><!ENTITY unused "<g><g>">]>
+        <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#fff"/>&#160;</svg>"##
+    );
+    assert!(!svg_exceeds_depth(&ok, MAX_SVG_DEPTH, MAX_SVG_BYTES), "numeric character references stay valid");
+    assert!(svg_rgba(ok.as_bytes(), 8).is_ok());
+}
+
+#[test]
+fn svg_extreme_layer_bbox_is_refused_instead_of_overflowing_i32() {
+    // A path at f32's coordinate extremes puts its layer bounds far outside i32.
+    let extreme_path = r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+        <g opacity="0.5"><path d="M-1e30 0 L-1e30 1e20"/></g>
+        <rect width="8" height="8" fill="#0f0"/>
+    </svg>"##;
+    let (_, _, rgba) = svg_rgba(extreme_path.as_bytes(), 8).expect("an f32-extreme path must not overflow");
+    assert_eq!(pixel_at(&rgba, 8, 4, 4), [0, 255, 0, 255], "the off-canvas path draws nothing");
+    // A 4096px child keeps a non-zero width at 3e9, where f32's 256-step would collapse an
+    // 8px rect to an empty layer before its position is ever rounded to i32.
+    for transform in ["translate(-3000000000,0)", "translate(0,-3000000000)", "translate(3000000000,3000000000)"] {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+                <g opacity="0.5" transform="{transform}"><rect width="4096" height="4096" fill="#f00"/></g>
+                <rect width="8" height="8" fill="#0f0"/>
+            </svg>"##
+        );
+        assert!(svg_rgba(svg.as_bytes(), 8).is_err(), "{transform} layer bounds are out of i32 range");
+
+        // A filter takes the `NonZeroRect::to_int_rect` path instead (no 2px pad), which only
+        // overflows near `i32::MAX`; a negative extreme there is representable and simply draws
+        // nothing.
+        let filtered = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+                <filter id="f"><feGaussianBlur stdDeviation="1"/></filter>
+                <g filter="url(#f)" transform="{transform}"><rect width="4096" height="4096" fill="#f00"/></g>
+                <rect width="8" height="8" fill="#0f0"/>
+            </svg>"##
+        );
+        let rendered = svg_rgba(filtered.as_bytes(), 8);
+        if transform.starts_with("translate(3000000000") {
+            assert!(rendered.is_err(), "{transform} filtered layer bounds overflow i32");
+        } else {
+            let (_, _, rgba) = rendered.unwrap_or_else(|e| panic!("{transform}: {e}"));
+            assert_eq!(pixel_at(&rgba, 8, 4, 4), [0, 255, 0, 255], "{transform} filtered group draws off canvas");
+        }
+    }
+
+    // Far off canvas but still representable: drawn as nothing, not refused.
+    let ok = r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+            <g opacity="0.5" transform="translate(-2000000000,0)"><rect width="4096" height="4096" fill="#f00"/></g>
+            <rect width="8" height="8" fill="#0f0"/>
+        </svg>"##;
+    let (_, _, rgba) = svg_rgba(ok.as_bytes(), 8).unwrap();
+    assert_eq!(pixel_at(&rgba, 8, 4, 4), [0, 255, 0, 255], "an off-canvas layer draws nothing");
+}
+
+#[test]
+fn svg_refuses_parameter_entity_and_attribute_expansion_and_sub_svg_entity_bombs() {
+    // Neighbouring valid cases: unused parameter entity and small/numeric attribute refs succeed.
+    let ok_attr = format!(
+        r##"<!DOCTYPE svg [
+            <!ENTITY % unused "{}">
+            <!ENTITY label "icon">
+        ]>
+        <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" data-label="&label; &amp; &#160;">
+            <rect width="8" height="8" fill="#00ff00"/>
+        </svg>"##,
+        "<g>".repeat(600)
+    );
+    assert!(svg_rgba(ok_attr.as_bytes(), 8).is_ok(), "unused % entity and small attr refs stay valid");
+
+    // (a1) Parameter-entity (`<!ENTITY % deep ...>`) nested <g> depth bomb in root and sub-SVG.
+    // Run 25,000-deep `<!ENTITY % deep ...>` on a 2 MiB stack thread so entering roxmltree
+    // recursion would overflow the stack instead of merely failing post-parse.
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let param_root_deep = format!(
+                r#"<!DOCTYPE svg [<!ENTITY % deep "{}{}">]>
+                <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">&deep;</svg>"#,
+                "<g>".repeat(25_000),
+                "</g>".repeat(25_000)
+            );
+            assert!(
+                svg_exceeds_depth(&param_root_deep, MAX_SVG_DEPTH, MAX_SVG_BYTES),
+                "<!ENTITY % deep> depth bomb must be caught by svg_exceeds_depth before roxmltree"
+            );
+            assert!(svg_rgba(param_root_deep.as_bytes(), 8).is_err());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    let param_sub_deep = format!(
+        r#"<!DOCTYPE svg [<!ENTITY % deep "{}{}">]>
+        <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">&deep;</svg>"#,
+        "<g>".repeat(200),
+        "</g>".repeat(200)
+    );
+    let param_sub_root = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+            <image width="8" height="8" href="data:image/svg+xml;base64,{}"/>
+        </svg>"#,
+        base64_encode(param_sub_deep.as_bytes())
+    );
+    assert!(svg_rgba(param_sub_root.as_bytes(), 8).is_err(), "sub-SVG % entity >128 depth must be refused");
+
+    // (a2) Parameter-entity (`<!ENTITY % ...>`) byte-expansion bomb (> MAX_SVG_BYTES).
+    let chunk = "x".repeat(32 * 1024);
+    let refs_1m = "&a;".repeat(32); // 1 MiB
+    let refs_33m = "&b;".repeat(33); // 33 MiB > MAX_SVG_BYTES (32 MiB)
+    let param_bomb = format!(
+        r#"<!DOCTYPE svg [
+            <!ENTITY % a "{chunk}">
+            <!ENTITY % b "{refs_1m}">
+        ]>
+        <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">{refs_33m}</svg>"#
+    );
+    assert!(svg_rgba(param_bomb.as_bytes(), 8).is_err(), "parameter-entity expansion >32 MiB must be refused");
+
+    // (b) Quoted start-tag attribute `&entity;` expansion bomb (> MAX_SVG_BYTES) and >256-byte name.
+    let attr_bomb = format!(
+        r#"<!DOCTYPE svg [
+            <!ENTITY a "{chunk}">
+            <!ENTITY b "{refs_1m}">
+        ]>
+        <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" data-x="{refs_33m}"/>"#
+    );
+    assert!(svg_rgba(attr_bomb.as_bytes(), 8).is_err(), "attribute &entity; expansion >32 MiB must be refused");
+
+    let long = "e".repeat(300);
+    let long_refs = format!("&{long};").repeat(MAX_SVG_BYTES / chunk.len() + 1);
+    let long_attr_bomb = format!(
+        r#"<!DOCTYPE svg [<!ENTITY {long} "{chunk}">]>
+        <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" data-x="{long_refs}"/>"#
+    );
+    assert!(svg_rgba(long_attr_bomb.as_bytes(), 8).is_err(), ">256-byte entity name in attribute must be refused");
+
+    // (c) Nested `data:image/svg+xml` sub-SVG entity expansion > MAX_SUB_SVG_BYTES (256 KiB).
+    let sub_refs = "&a;".repeat(10); // 320 KiB > MAX_SUB_SVG_BYTES (256 KiB), < MAX_SVG_BYTES
+    for sub_svg in [
+        format!(
+            r#"<!DOCTYPE svg [<!ENTITY a "{chunk}">]>
+            <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">{sub_refs}</svg>"#
+        ),
+        format!(
+            r#"<!DOCTYPE svg [<!ENTITY a "{chunk}">]>
+            <svg xmlns="http://www.w3.org/2000/svg" width="8" height="8" data-x="{sub_refs}"/>"#
+        ),
+    ] {
+        assert!(sub_svg.len() < MAX_SUB_SVG_BYTES, "raw sub-SVG fits under 256 KiB");
+        let root = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+                <image width="8" height="8" href="data:image/svg+xml;base64,{}"/>
+            </svg>"#,
+            base64_encode(sub_svg.as_bytes())
+        );
+        assert!(
+            svg_rgba(root.as_bytes(), 8).is_err(),
+            "sub-SVG entity expansion past MAX_SUB_SVG_BYTES must be refused"
+        );
+    }
 }

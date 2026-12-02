@@ -10,6 +10,17 @@ impl Tx {
     /// want every repeat.
     pub fn key_repeat(&self) -> bool { self.key_repeat }
 
+    /// Whether the [`Key::Modifier`](crate::Key::Modifier) release a key handler is seeing was
+    /// inferred by Rune from a modifier-state change (`PhysicalInput::Modifiers`) or focus loss
+    /// (`PhysicalInput::FocusLost`) rather than from a physical key-up. True for those
+    /// synthesized releases (for example when Alt+Tab leaves the window without a key-up);
+    /// false for physical presses and releases, direct [`Runtime::key`](crate::Runtime::key)
+    /// events, non-modifier keys, and outside key handlers.
+    ///
+    /// Hold handlers still see the release so held state never sticks on focus loss; tap
+    /// handlers (such as a lone Alt tap opening a menu) can ignore releases where this is true.
+    pub fn key_inferred(&self) -> bool { self.key_inferred }
+
     /// In an [`El::on_key`](crate::El::on_key) handler, the layout direction of the focused
     /// element the key arrived at ([`El::dir`](crate::El::dir), inherited), so a handler maps
     /// Left and Right to start and end as Rune's own focus navigation does: in `Rtl`, Right moves
@@ -46,6 +57,13 @@ impl Tx {
     /// the key's own [`KeyEvent::mods`](crate::KeyEvent) instead.
     pub fn mods(&self) -> crate::Mods { self.mods }
 
+    /// Extended lock and modifier state as this handler runs: Caps Lock, Num Lock, Scroll Lock,
+    /// AltGr (`ISO_Level3_Shift` / W3C `"AltGraph"`), Hyper (Linux XKB `Hyper` / DOM `"Hyper"`),
+    /// and Linux XKB `Meta` when mapped separately from `Alt` and `Super`. Kept separate from
+    /// [`Tx::mods`] and [`KeyEvent::mods`](crate::KeyEvent) so active lock keys never affect
+    /// chord matching and `Mods` remains literal-constructible.
+    pub fn key_modifier_state(&self) -> crate::KeyModifierState { self.key_modifier_state }
+
     /// When the input this handler runs for arrived, to measure input-to-photon latency
     /// against [`FrameEncoded`](crate::FrameEncoded): on macOS the timestamp of the `NSEvent`
     /// AppKit dispatched it in, elsewhere when the window took it from winit. Input that piles
@@ -71,6 +89,14 @@ impl Tx {
     /// whole order is under "Key routing" in the rune README.
     pub fn focused(&self) -> Option<&str> {
         self.focused.as_deref()
+    }
+
+    /// In [`App::on_key_capture`](crate::App::on_key_capture), whether a text field that takes
+    /// typing has focus (not a read-only or disabled one): the keys it edits with (letters,
+    /// arrows, Home and End, Cmd/Ctrl+A, C, V, X and Z) are its own, so a window-wide keymap
+    /// leaves them to it. False in other handlers, which know their own focus.
+    pub fn text_focused(&self) -> bool {
+        self.text_focused
     }
 
     /// Whether focus is on an element matching `key` or anywhere inside it (CSS `:focus-within`),

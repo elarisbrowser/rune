@@ -17,62 +17,101 @@ use wayland_client::protocol::{wl_seat::{self, WlSeat}, wl_pointer::{self, WlPoi
 use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{self, WpFractionalScaleV1};
+use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
+use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1::{self, ZwpPointerGesturePinchV1};
+use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1};
 
-use super::layer_shell_machine::{activation as activation_machine, connection, exclusive_zone, frame_callback, keyboard, output as output_machine, pointer, readiness::{self, CloseKind}, repeat, text_input as text_input_machine, touch};
-use crate::el::Align;
-use crate::overlay::{Placement, ScreenEdge};
+use super::layer_shell_machine::{activation as activation_machine, connection, frame_callback, idle_inhibit as idle_inhibit_machine, key_watchdog, keyboard, output as output_machine, outside as outside_machine, pinch, placement as placement_machine, pointer, readiness::{self, CloseKind}, repeat, scale as scale_machine, text_input as text_input_machine, touch};
+use crate::overlay::Placement;
 use crate::runtime::Waker;
 use crate::{OverlayInput, OverlayOptions, OverlayPlacement};
 
 mod activation;
 mod compose;
 mod dead;
+mod devices;
 mod globals;
+mod outside;
+mod role;
+mod surface;
 mod sync;
 mod text_input;
 pub(crate) use activation::PendingActivationToken;
+pub(crate) use dead::classify_turn_error;
 pub(crate) use dead::display_error;
-use dead::classify_turn_error;
-pub(crate) use globals::SharedGlobalsHandle;
+pub(crate) use globals::{SharedGlobals, SharedGlobalsHandle};
 pub(crate) use sync::{HideSync, SyncPoll};
 
 pub(crate) enum Input {
-    Move(f32, f32), Leave, Button(bool), Secondary(bool), ExtraButton(crate::PointerButton, bool),
+    Move(f32, f32), Leave, Cancel, Button(bool), Secondary(bool), ExtraButton(crate::PointerButton, bool),
     Wheel(crate::input::host_events::WheelInput),
+    Pinch { delta: f64, phase: crate::GesturePhase },
+    Rotate { degrees: f32, phase: crate::GesturePhase },
     Focus(bool), Key(crate::KeyEvent), KeyRepeat(crate::KeyEvent), KeyUp(crate::KeyEvent),
-    Physical(crate::PhysicalInput, Option<crate::KeyEvent>),
+    Physical(crate::PhysicalInput, Option<crate::KeyEvent>, Option<crate::Modifier>),
+    KeyModifierState(crate::KeyModifierState),
     Ime(crate::Ime),
+    OutsidePress(crate::PointerButton),
 }
 
-/// Whether the pointer is over the surface: the serial of its enter, which setting a cursor
-/// needs, and the cursor the surface set since (none: the one it arrived with).
+/// Which surface on this private seat the pointer currently occupies: the overlay's own
+/// surface (with its enter serial and cursor), the outside-press catcher surface, or neither.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Over {
     #[default]
     Outside,
-    Inside { serial: u32, cursor: Option<crate::el::Cursor> },
+    Overlay { serial: u32, cursor: Option<crate::el::Cursor> },
+    Catcher,
 }
 
 impl Over {
-    fn inside(self) -> bool { matches!(self, Over::Inside { .. }) }
+    fn inside_overlay(self) -> bool { matches!(self, Over::Overlay { .. }) }
+    fn inside_catcher(self) -> bool { matches!(self, Over::Catcher) }
 }
 
 /// User data tag for the `wl_display.sync` callback sent after `zwlr_layer_surface_v1.closed`
 /// to tell whether the surface's `wl_output` went away before the sync was answered.
 struct CloseSync;
 
+/// Wire lifecycle of the post-`closed` `wl_display.sync` callback within `State`.
 #[derive(Default)]
-struct State {
+enum CloseSyncState {
+    #[default]
+    Idle,
+    /// Waiting for `wl_callback.done` on this proxy.
+    Pending(WlCallback),
+    /// `wl_callback.done` arrived in this turn's `dispatch_pending`; `turn` finalizes
+    /// `CloseSyncDone` after reconciling any `wl_registry.global_remove` from the same read.
+    Answered,
+}
+
+impl CloseSyncState {
+    #[cfg(test)]
+    fn as_ref(&self) -> Option<&WlCallback> {
+        match self {
+            Self::Pending(cb) => Some(cb),
+            Self::Idle | Self::Answered => None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(in crate::platform) struct State {
     /// How far the compositor has got with the surface: its first configure is what makes it
     /// drawable, and closing it is final once confirmed by a sync or output removal.
     readiness: readiness::State,
-    /// Pending `wl_display.sync` callback sent when `zwlr_layer_surface_v1.closed` arrived.
-    close_sync: Option<WlCallback>,
+    /// Post-`zwlr_layer_surface_v1.closed` `wl_display.sync` callback state.
+    close_sync: CloseSyncState,
     /// Which `wl_output` global name this surface belongs to (pinned or following enter/leave).
     output: output_machine::SurfaceOutput,
+    /// Bounded `(wl_output protocol_id, global_name)` fallback shared with `SharedGlobals` so
+    /// `wl_surface.enter` / `leave` still resolves an output a peer surface just released.
+    released_outputs: Option<Arc<globals::ReleasedOutputs>>,
     /// Tracks whether the compositor has answered the last presented frame's `wl_surface.frame`
     /// callback so the overlay never blocks in Mesa's FIFO wait when the surface isn't painted.
     frame: frame_callback::State,
@@ -83,7 +122,8 @@ struct State {
     surface: Option<WlSurface>,
     over: Over,
     keyboard_focus: keyboard::FocusState,
-    want_pointer: bool,
+    want_overlay_pointer: bool,
+    want_catcher_pointer: bool,
     want_keys: bool,
     capabilities: Option<wl_seat::Capability>,
     pointer: Option<WlPointer>,
@@ -94,17 +134,45 @@ struct State {
     /// `wp_cursor_shape_manager_v1` when the compositor has it, and its device for `pointer`.
     shapes: Option<WpCursorShapeManagerV1>,
     shape: Option<WpCursorShapeDeviceV1>,
+    /// `zwp_pointer_gestures_v1` when the compositor has it, its pinch proxy, and pinch state.
+    pointer_gestures: Option<ZwpPointerGesturesV1>,
+    pinch_gesture: Option<ZwpPointerGesturePinchV1>,
+    pinch: pinch::State,
     keyboard: Option<WlKeyboard>,
     xkb: Option<xkbcommon::xkb::State>,
+    xkb_mod_masks: crate::input::xkb_mods::ResolvedModMasks,
     compose: compose::Slot,
+    escape_cancel: crate::input::dead_key::State,
     mod_state: Option<keyboard::ModState>,
     repeat_seq: crate::machine::Seq,
     repeat: repeat::State,
     text_input: Option<ZwpTextInputV3>,
     text_input_state: text_input_machine::State,
+    idle_inhibit: idle_inhibit_machine::State,
+    idle_inhibitor: Option<ZwpIdleInhibitorV1>,
+    scale: scale_machine::State,
+    fractional_scale: Option<WpFractionalScaleV1>,
+    viewport: Option<WpViewport>,
+    catcher: outside::CatcherState,
     /// The serial of the user's last key, pointer button, touch press, or keyboard focus enter on
     /// the surface, which an activation token request presents as proof of interaction.
     input_serial: activation_machine::InputSerial,
+    /// Pointer-tracker display key (`wl_display` address) for recording last pointer positions.
+    display_key: usize,
+    /// Known top-left origin of this layer surface in output-local logical points.
+    surface_origin: Option<(f32, f32)>,
+    /// Last pointer/touch logical position while over the overlay surface, for `wl_surface.enter`.
+    last_pointer_local: Option<(f32, f32)>,
+    /// Last pointer/touch logical position while over the full-output outside catcher surface.
+    last_catcher_local: Option<(f32, f32)>,
+    /// Shared session-lock liveness flag for `ext_session_lock_surface_v1` surfaces.
+    lock_alive: Option<Arc<AtomicBool>>,
+    /// Shared session-lock coordinator for `ext_session_lock_surface_v1` surfaces.
+    lock_shared: Option<Arc<crate::platform::session_lock::SharedSessionLock>>,
+    /// Surface id inside `SharedSessionLock`, when this surface holds a session-lock role.
+    lock_surface_id: Option<u64>,
+    /// True once `ext_session_lock_surface_v1.configure` was received and acked.
+    lock_configured: bool,
 }
 
 impl Dispatch<WlSeat, ()> for State {
@@ -119,12 +187,13 @@ impl State {
     fn step_readiness(&mut self, event: readiness::Event, conn: &Connection, qh: &QueueHandle<Self>) {
         for effect in readiness::step(&mut self.readiness, event) {
             let readiness::Effect::SendCloseSync = effect;
-            if let Some(prev) = self.close_sync.take() {
+            if let CloseSyncState::Pending(prev) = std::mem::take(&mut self.close_sync) {
                 conn.backend().destroy_object(&prev.id()).ok();
             }
-            self.close_sync = Some(conn.display().sync(qh, CloseSync));
+            self.close_sync = CloseSyncState::Pending(conn.display().sync(qh, CloseSync));
         }
         if self.readiness.closing() || self.readiness.closed() {
+            self.end_idle_inhibit();
             frame_callback::step(&mut self.frame, frame_callback::Event::Reset);
             if let Some((_, cb)) = self.frame_callback.take() {
                 conn.backend().destroy_object(&cb.id()).ok();
@@ -132,11 +201,25 @@ impl State {
             self.step_repeat(repeat::Event::Stop);
             self.reset_compose();
         }
-        if self.readiness.closed()
-            && let Some(cb) = self.close_sync.take()
-        {
-            conn.backend().destroy_object(&cb.id()).ok();
+        if self.readiness.closed() {
+            if let CloseSyncState::Pending(cb) = std::mem::take(&mut self.close_sync) {
+                conn.backend().destroy_object(&cb.id()).ok();
+            } else {
+                self.close_sync = CloseSyncState::Idle;
+            }
         }
+    }
+
+    fn resolve_output_name(&self, output: &wayland_client::protocol::wl_output::WlOutput) -> Option<u32> {
+        if let Some(globals::OutputGlobal(name)) = output.data::<globals::OutputGlobal>() {
+            return Some(*name);
+        }
+        if output.is_alive() {
+            // Live foreign `WlOutput` (for example winit's own binding on the shared `wl_display`,
+            // even after `wl_display.delete_id` reuses an earlier client protocol id).
+            return None;
+        }
+        self.released_outputs.as_ref()?.lookup(output.id().protocol_id())
     }
 
     fn reconcile_output(&mut self, globals: &globals::SharedGlobals, qh: &QueueHandle<Self>) {
@@ -160,6 +243,28 @@ impl State {
 
     fn reset_compose(&mut self) {
         self.compose.reset();
+        self.escape_cancel.reset();
+    }
+
+    fn step_scale_event(&mut self, event: scale_machine::Event, conn: &Connection, qh: &QueueHandle<Self>) {
+        for effect in scale_machine::step(&mut self.scale, event) {
+            if let scale_machine::Effect::ReportScale(scale) = effect {
+                self.step_readiness(readiness::Event::Scale(scale), conn, qh);
+            }
+        }
+    }
+
+    fn end_idle_inhibit(&mut self) -> bool {
+        let mut destroyed = false;
+        for effect in idle_inhibit_machine::step(&mut self.idle_inhibit, idle_inhibit_machine::Event::End) {
+            if effect == idle_inhibit_machine::Effect::Destroy
+                && let Some(inhibitor) = self.idle_inhibitor.take()
+            {
+                inhibitor.destroy();
+                destroyed = true;
+            }
+        }
+        destroyed
     }
 
     fn step_pointer(&mut self, event: pointer::Event) {
@@ -169,25 +274,58 @@ impl State {
         }
     }
 
+    fn step_pinch(&mut self, event: pinch::Event) {
+        for effect in pinch::step(&mut self.pinch, event) {
+            match effect {
+                pinch::Effect::Pinch { delta, phase } => self.input.push(Input::Pinch { delta, phase }),
+                pinch::Effect::Rotate { degrees, phase } => self.input.push(Input::Rotate { degrees, phase }),
+            }
+        }
+    }
+
+    fn record_overlay_pointer(&mut self, sx: f32, sy: f32) {
+        self.last_pointer_local = Some((sx, sy));
+        self.last_catcher_local = None;
+        if let Some(output_id) = self.output.current() {
+            let pos = self.surface_origin.map_or((sx, sy), |(ox, oy)| (ox + sx, oy + sy));
+            crate::platform::wayland::pointer::record_pointer_motion(self.display_key, output_id, pos);
+        }
+    }
+
+    fn record_catcher_pointer(&mut self, sx: f32, sy: f32) {
+        self.last_catcher_local = Some((sx, sy));
+        self.last_pointer_local = None;
+        if let Some(output_id) = self.output.current() {
+            crate::platform::wayland::pointer::record_pointer_motion(self.display_key, output_id, (sx, sy));
+        }
+    }
+
     fn flush_pointer_frame(&mut self, framed: bool) {
-        let mods = self.xkb.as_ref().map_or_else(crate::Mods::default, key_mods);
+        let masks = self.xkb_mod_masks;
+        let mods = self.xkb.as_ref().map_or_else(crate::Mods::default, |xkb| key_mods(xkb, masks));
         self.step_pointer(pointer::Event::Frame { mods, framed });
     }
     fn emit_key(&mut self, key: u32, pressed: bool, repeat: bool) {
         use winit::platform::scancode::PhysicalKeyExtScancode;
+        // A wire key that overflows XKB's offset (`u32::MAX - 7..=u32::MAX`) is dropped here, so
+        // nothing below can wrap onto keycode 7 or panic on the addition.
+        let Some(keycode) = keyboard::xkb_keycode(key) else { return };
         let Some(xkb) = &self.xkb else { return };
+        let masks = self.xkb_mod_masks;
         let physical = match crate::PhysicalKeyCode::from_scancode(key) {
             winit::keyboard::PhysicalKey::Code(code) => Some(code),
             _ => None,
         };
-        let mods = key_mods(xkb);
+        let mods = key_mods(xkb, masks);
         let compose_action = keyboard::compose_action(pressed, repeat, mods);
-        let (text, fallback) = key_event(xkb, self.compose.for_key(compose_action), key, physical, pressed, repeat);
+        let (text, fallback, logical_modifier) = key_event(xkb, masks, self.compose.for_key(compose_action), &mut self.escape_cancel, keycode, physical, pressed, repeat);
+        self.input.push(Input::KeyModifierState(key_modifier_state(xkb, masks)));
         if let Some(code) = physical {
-            let consumed_mods = crate::window::consumed_from(false, mods, text.as_deref(), unmodified_text(xkb, key).as_deref());
+            let consumed_mods = crate::window::consumed_from(false, mods, text.as_deref(), unmodified_text(xkb, keycode).as_deref());
             self.input.push(Input::Physical(
                 crate::PhysicalInput::Key { key: code, mods, pressed, repeat, text, consumed_mods },
                 fallback,
+                logical_modifier,
             ));
         } else if let Some(key) = fallback {
             self.input.push(match (pressed, repeat) {
@@ -211,200 +349,61 @@ impl State {
         }
     }
 
+    fn need_pointer(&self) -> bool {
+        self.want_overlay_pointer || self.want_catcher_pointer
+    }
+
     fn update_seat(&mut self, seat: &WlSeat, qh: &QueueHandle<Self>) {
         let caps = self.capabilities.unwrap_or_else(wl_seat::Capability::empty);
-        let pointer = self.want_pointer && caps.contains(wl_seat::Capability::Pointer);
+        let need_pointer = self.need_pointer();
+        let pointer = need_pointer && caps.contains(wl_seat::Capability::Pointer);
         let keyboard = self.want_keys && caps.contains(wl_seat::Capability::Keyboard);
         if pointer && self.pointer.is_none() {
             let p = seat.get_pointer(qh, ());
-            self.shape = self.shapes.as_ref().map(|shapes| shapes.get_pointer(&p, qh, ()));
+            if self.want_overlay_pointer {
+                self.shape = self.shapes.as_ref().map(|shapes| shapes.get_pointer(&p, qh, ()));
+                self.pinch_gesture = self.pointer_gestures.as_ref().map(|pg| pg.get_pinch_gesture(&p, qh, ()));
+            }
             self.pointer = Some(p);
+        } else if pointer && self.want_overlay_pointer && let Some(p) = &self.pointer {
+            if self.shape.is_none() {
+                self.shape = self.shapes.as_ref().map(|shapes| shapes.get_pointer(p, qh, ()));
+            }
+            if self.pinch_gesture.is_none() {
+                self.pinch_gesture = self.pointer_gestures.as_ref().map(|pg| pg.get_pinch_gesture(p, qh, ()));
+            }
+        } else if !self.want_overlay_pointer {
+            if let Some(shape) = self.shape.take() { shape.destroy(); }
+            if let Some(pg) = self.pinch_gesture.take() {
+                self.step_pinch(pinch::Event::Reset);
+                pg.destroy();
+            }
         }
-        let touch = self.want_pointer && caps.contains(wl_seat::Capability::Touch);
+        let touch = need_pointer && caps.contains(wl_seat::Capability::Touch);
         if touch && self.touch.is_none() { self.touch = Some(seat.get_touch(qh, ())); }
         if keyboard && self.keyboard.is_none() { self.keyboard = Some(seat.get_keyboard(qh, ())); }
         if !pointer && let Some(p) = self.pointer.take() {
+            if let Some(pg) = self.pinch_gesture.take() { pg.destroy(); }
             if let Some(shape) = self.shape.take() { shape.destroy(); }
             if p.version() >= 3 { p.release(); } else { destroy_proxy(&p); }
             self.over = Over::Outside;
             self.step_pointer(pointer::Event::Reset);
+            self.step_pinch(pinch::Event::Reset);
+            self.step_catcher_gesture(outside_machine::GestureEvent::PointerLeave);
         }
         if !touch && let Some(t) = self.touch.take() {
             if t.version() >= 3 { t.release(); } else { destroy_proxy(&t); }
             touch::step(&mut self.finger, touch::Event::Gone);
+            self.step_catcher_gesture(outside_machine::GestureEvent::TouchCancel);
         }
         if !keyboard && let Some(k) = self.keyboard.take() {
             if k.version() >= 3 { k.release(); } else { destroy_proxy(&k); }
             self.xkb = None;
             self.compose.clear();
+            self.escape_cancel.reset();
             self.mod_state = None;
             self.step_repeat(repeat::Event::KeyboardGone);
             self.step_keyboard_focus(keyboard::FocusEvent::KeyboardGone);
-        }
-    }
-}
-fn pointer_axis(axis: wl_pointer::Axis) -> Option<pointer::Axis> {
-    match axis {
-        wl_pointer::Axis::VerticalScroll => Some(pointer::Axis::Vertical),
-        wl_pointer::Axis::HorizontalScroll => Some(pointer::Axis::Horizontal),
-        _ => None,
-    }
-}
-
-fn pointer_axis_source(source: wl_pointer::AxisSource) -> Option<pointer::AxisSource> {
-    match source {
-        wl_pointer::AxisSource::Wheel => Some(pointer::AxisSource::Wheel),
-        wl_pointer::AxisSource::Finger => Some(pointer::AxisSource::Finger),
-        wl_pointer::AxisSource::Continuous => Some(pointer::AxisSource::Continuous),
-        wl_pointer::AxisSource::WheelTilt => Some(pointer::AxisSource::WheelTilt),
-        _ => None,
-    }
-}
-
-impl Dispatch<WlPointer, ()> for State {
-    fn event(state: &mut Self, wl_pointer: &WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        match event {
-            wl_pointer::Event::Enter { serial, surface, surface_x, surface_y } => {
-                // Until the surface sets a cursor, the pointer keeps the one it arrived with.
-                let inside = state.surface.as_ref() == Some(&surface);
-                state.step_pointer(pointer::Event::Reset);
-                state.over = if inside { Over::Inside { serial, cursor: None } } else { Over::Outside };
-                if inside { state.input.push(Input::Move(surface_x as f32, surface_y as f32)); }
-            }
-            wl_pointer::Event::Motion { surface_x, surface_y, .. } if state.over.inside() => state.input.push(Input::Move(surface_x as f32, surface_y as f32)),
-            wl_pointer::Event::Leave { surface, .. } if state.surface.as_ref() == Some(&surface) => {
-                state.over = Over::Outside;
-                state.step_pointer(pointer::Event::Reset);
-                state.input.push(Input::Leave);
-            }
-            wl_pointer::Event::Button { serial, button, state: wayland_client::WEnum::Value(button_state), .. } if state.over.inside() => {
-                let pressed = button_state == wl_pointer::ButtonState::Pressed;
-                state.input_serial.step(activation_machine::InputEvent::PointerButton { serial, inside: true, pressed });
-                match pointer::button_from_linux(button) {
-                    crate::PointerButton::Primary => {
-                        state.input.push(Input::Button(pressed));
-                        if pressed && let Some(xkb) = &state.xkb {
-                            state.input.push(Input::Physical(crate::PhysicalInput::Modifiers(key_mods(xkb)), None));
-                        }
-                    }
-                    crate::PointerButton::Secondary => state.input.push(Input::Secondary(pressed)),
-                    other => state.input.push(Input::ExtraButton(other, pressed)),
-                }
-            }
-            wl_pointer::Event::Axis { axis: wayland_client::WEnum::Value(axis), value, .. } if state.over.inside() => {
-                if let Some(axis) = pointer_axis(axis) {
-                    state.step_pointer(pointer::Event::Axis { axis, value });
-                    if wl_pointer.version() < 5 { state.flush_pointer_frame(false); }
-                }
-            }
-            wl_pointer::Event::AxisSource { axis_source: wayland_client::WEnum::Value(source) } if state.over.inside() => {
-                if let Some(source) = pointer_axis_source(source) { state.step_pointer(pointer::Event::AxisSource(source)); }
-            }
-            wl_pointer::Event::AxisDiscrete { axis: wayland_client::WEnum::Value(axis), discrete } if state.over.inside() => {
-                if let Some(axis) = pointer_axis(axis) { state.step_pointer(pointer::Event::AxisDiscrete { axis, discrete }); }
-            }
-            wl_pointer::Event::AxisValue120 { axis: wayland_client::WEnum::Value(axis), value120 } if state.over.inside() => {
-                if let Some(axis) = pointer_axis(axis) { state.step_pointer(pointer::Event::AxisValue120 { axis, value120 }); }
-            }
-            wl_pointer::Event::AxisStop { axis: wayland_client::WEnum::Value(axis), .. } if state.over.inside() => {
-                if let Some(axis) = pointer_axis(axis) { state.step_pointer(pointer::Event::AxisStop { axis }); }
-            }
-            wl_pointer::Event::Frame if state.over.inside() => state.flush_pointer_frame(true),
-            _ => {}
-        }
-    }
-}
-impl Dispatch<WlTouch, ()> for State {
-    fn event(state: &mut Self, _: &WlTouch, event: wl_touch::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        use touch::Event as Touch;
-        let event = match event {
-            wl_touch::Event::Down { serial, surface, id, x, y, .. } if state.surface.as_ref() == Some(&surface) => {
-                state.input_serial.step(activation_machine::InputEvent::TouchDown { serial, ours: true });
-                Touch::Down { id, x: x as f32, y: y as f32 }
-            }
-            wl_touch::Event::Motion { id, x, y, .. } => Touch::Motion { id, x: x as f32, y: y as f32 },
-            wl_touch::Event::Up { id, .. } => Touch::Up { id },
-            wl_touch::Event::Cancel => Touch::Cancel,
-            _ => return,
-        };
-        for effect in touch::step(&mut state.finger, event) {
-            state.input.push(match effect {
-                touch::Effect::Move(x, y) => Input::Move(x, y),
-                touch::Effect::Press => Input::Button(true),
-                touch::Effect::Release => Input::Button(false),
-                touch::Effect::Leave => Input::Leave,
-            });
-        }
-    }
-}
-impl Dispatch<WlKeyboard, ()> for State {
-    fn event(state: &mut Self, _: &WlKeyboard, event: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        use xkbcommon::xkb;
-        match event {
-            wl_keyboard::Event::Enter { serial, surface, .. } => {
-                state.step_repeat(repeat::Event::Stop);
-                state.reset_compose();
-                let ours = state.surface.as_ref() == Some(&surface);
-                state.input_serial.step(activation_machine::InputEvent::KeyboardEnter { serial, ours });
-                let focus_event = if ours {
-                    keyboard::FocusEvent::EnterOurs
-                } else {
-                    keyboard::FocusEvent::EnterOther
-                };
-                state.step_keyboard_focus(focus_event);
-            }
-            wl_keyboard::Event::Leave { surface, .. } if state.surface.as_ref() == Some(&surface) => {
-                state.step_repeat(repeat::Event::Stop);
-                state.reset_compose();
-                state.step_keyboard_focus(keyboard::FocusEvent::LeaveOurs);
-            }
-            wl_keyboard::Event::Keymap { format: wayland_client::WEnum::Value(wl_keyboard::KeymapFormat::XkbV1), fd, size } => {
-                if let Some(map) = read_keymap_fd(fd, size) {
-                    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-                    state.xkb = xkb::Keymap::new_from_string(&context, map, xkb::KEYMAP_FORMAT_TEXT_V1, xkb::COMPILE_NO_FLAGS).map(|map| {
-                        let mut xkb_state = xkb::State::new(&map);
-                        if let Some(m) = state.mod_state {
-                            xkb_state.update_mask(m.depressed, m.latched, m.locked, 0, 0, m.group);
-                        }
-                        xkb_state
-                    });
-                    state.compose.on_keymap(state.xkb.is_some());
-                    if let Some(held) = state.repeat.key()
-                        && !state.xkb.as_ref().is_some_and(|xkb| xkb.get_keymap().key_repeats(xkb::Keycode::new(held + 8)))
-                    {
-                        state.step_repeat(repeat::Event::Stop);
-                    }
-                }
-            }
-            wl_keyboard::Event::Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => {
-                state.mod_state = Some(keyboard::ModState { depressed: mods_depressed, latched: mods_latched, locked: mods_locked, group });
-                if let Some(xkb) = &mut state.xkb {
-                    xkb.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
-                    state.input.push(Input::Physical(crate::PhysicalInput::Modifiers(key_mods(xkb)), None));
-                }
-            }
-            wl_keyboard::Event::RepeatInfo { rate, delay } => {
-                state.step_repeat(repeat::Event::RepeatInfo { rate, delay_ms: delay });
-            }
-            wl_keyboard::Event::Key { serial, key, state: wayland_client::WEnum::Value(key_state), .. } if state.keyboard_focus.focused() => {
-                match key_state {
-                    wl_keyboard::KeyState::Pressed => {
-                        state.input_serial.step(activation_machine::InputEvent::Key { serial, focused: true, pressed: true });
-                        state.emit_key(key, true, false);
-                        let repeats = state.xkb.as_ref().is_some_and(|xkb| xkb.get_keymap().key_repeats(xkb::Keycode::new(key + 8)));
-                        state.step_repeat(repeat::Event::Press { key, repeats, now: crate::time::now() });
-                    }
-                    wl_keyboard::KeyState::Released => {
-                        state.emit_key(key, false, false);
-                        state.step_repeat(repeat::Event::Release { key });
-                    }
-                    wl_keyboard::KeyState::Repeated => {
-                        state.emit_key(key, true, true);
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
         }
     }
 }
@@ -419,16 +418,45 @@ fn read_keymap_fd(fd: OwnedFd, size: u32) -> Option<String> {
     keyboard::decode_keymap(size, |buf, offset| file.read_exact_at(buf, offset))
 }
 
-fn key_mods(state: &xkbcommon::xkb::State) -> crate::Mods {
+fn key_mods(state: &xkbcommon::xkb::State, masks: crate::input::xkb_mods::ResolvedModMasks) -> crate::Mods {
     use xkbcommon::xkb;
     let active = |name: &str| state.mod_name_is_active(name, xkb::STATE_MODS_EFFECTIVE);
-    crate::input::key_table::mods_from_keys(active(xkb::MOD_NAME_SHIFT), active(xkb::MOD_NAME_CTRL), active(xkb::MOD_NAME_ALT), active(xkb::MOD_NAME_LOGO))
+    let eff = state.serialize_mods(xkb::STATE_MODS_EFFECTIVE);
+    crate::input::key_table::mods_from_keys(
+        active(xkb::MOD_NAME_SHIFT),
+        active(xkb::MOD_NAME_CTRL),
+        masks.alt_active(eff),
+        masks.super_active(eff),
+    )
 }
 
-/// The text `key` types in its current layout with no modifiers (its first shift level).
-fn unmodified_text(state: &xkbcommon::xkb::State, key: u32) -> Option<String> {
+fn key_modifier_state(state: &xkbcommon::xkb::State, masks: crate::input::xkb_mods::ResolvedModMasks) -> crate::KeyModifierState {
     use xkbcommon::xkb;
-    let code = xkb::Keycode::new(key + 8);
+    let effective = xkb::STATE_MODS_EFFECTIVE;
+    let eff = state.serialize_mods(effective);
+    let caps_lock = state.mod_name_is_active(xkb::MOD_NAME_CAPS, effective);
+    let num_lock = state.mod_name_is_active(xkb::MOD_NAME_NUM, effective);
+    let scroll_lock = state.mod_name_is_active("ScrollLock", effective)
+        || state.led_name_is_active(xkb::LED_NAME_SCROLL);
+    let alt_graph = if state.get_keymap().mod_get_index("LevelThree") != xkb::MOD_INVALID {
+        state.mod_name_is_active("LevelThree", effective)
+    } else {
+        state.mod_name_is_active(xkb::MOD_NAME_ISO_LEVEL3_SHIFT, effective)
+    };
+    crate::KeyModifierState::default()
+        .with_caps_lock(caps_lock)
+        .with_num_lock(num_lock)
+        .with_scroll_lock(scroll_lock)
+        .with_alt_graph(alt_graph)
+        .with_hyper(masks.hyper_active(eff))
+        .with_xkb_meta(masks.meta_active(eff))
+}
+
+/// The text `code` (an XKB keycode, wire key + 8) types in its current layout with no
+/// modifiers (its first shift level).
+fn unmodified_text(state: &xkbcommon::xkb::State, code: u32) -> Option<String> {
+    use xkbcommon::xkb;
+    let code = xkb::Keycode::new(code);
     let sym = *state.get_keymap().key_get_syms_by_level(code, state.key_get_layout(code), 0).first()?;
     Some(xkb::keysym_to_utf8(sym)).filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
 }
@@ -453,18 +481,25 @@ fn feed_compose(compose: &mut xkbcommon::xkb::compose::State, sym: xkbcommon::xk
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn key_event(
     state: &xkbcommon::xkb::State,
+    masks: crate::input::xkb_mods::ResolvedModMasks,
     compose: Option<&mut xkbcommon::xkb::compose::State>,
-    key: u32,
+    escape_cancel: &mut crate::input::dead_key::State,
+    code: u32,
     physical: Option<crate::PhysicalKeyCode>,
     pressed: bool,
     repeat: bool,
-) -> (Option<String>, Option<crate::KeyEvent>) {
+) -> (Option<String>, Option<crate::KeyEvent>, Option<crate::Modifier>) {
     use xkbcommon::xkb;
-    let code = xkb::Keycode::new(key + 8);
+    let code = xkb::Keycode::new(code);
     let sym = state.key_get_one_sym(code);
-    let mods = key_mods(state);
+    let base_sym = state.get_keymap().key_get_syms_by_level(code, state.key_get_layout(code), 0).first().map(|s| s.raw());
+    let mods = key_mods(state, masks);
+    let named = named_keysym(sym.raw());
+    let logical_modifier = modifier_keysym(sym.raw(), base_sym);
+    let is_escape = named == Some(crate::Key::Escape);
     let outcome = match (compose, keyboard::compose_action(pressed, repeat, mods)) {
         (Some(compose), keyboard::ComposeAction::Feed) => feed_compose(compose, sym),
         (Some(compose), keyboard::ComposeAction::ResetAndBypass) => {
@@ -473,11 +508,31 @@ fn key_event(
         }
         (_, keyboard::ComposeAction::Bypass) | (None, _) => keyboard::ComposeOutcome::Nothing,
     };
+    if matches!(outcome, keyboard::ComposeOutcome::Cancelled) && is_escape {
+        escape_cancel.arm_swallow_escape();
+        return (None, None, None);
+    }
+    if escape_cancel.step_escape_swallow(is_escape, pressed, repeat) {
+        return (None, None, None);
+    }
     let state_utf8 = state.key_get_utf8(code);
     let sym_utf8 = xkb::keysym_to_utf8(sym);
     let text = keyboard::physical_text(pressed, &outcome, &state_utf8, &sym_utf8);
-    let logical = keyboard::key_event_with_compose(outcome, named_keysym(sym.raw()), xkb::keysym_to_utf32(sym), state_utf8, mods, physical);
-    (text, logical)
+    let logical = keyboard::key_event_with_compose(outcome, named, xkb::keysym_to_utf32(sym), state_utf8, mods, physical);
+    (text, logical, logical_modifier)
+}
+
+/// Layout-level logical modifier override for an XKB keysym (`ISO_Level3_*` -> `AltGraph`,
+/// `Hyper_L/R` -> `HyperLeft/Right`, `Meta_L/R` -> `MetaLeft/Right` unless level 0 is `Alt_L/R`).
+fn modifier_keysym(symbol: u32, base_symbol: Option<u32>) -> Option<crate::Modifier> {
+    match symbol {
+        0xfe03..=0xfe05 => Some(crate::Modifier::AltGraph),
+        0xffed => Some(crate::Modifier::HyperLeft),
+        0xffee => Some(crate::Modifier::HyperRight),
+        0xffe7 => (!matches!(base_symbol, Some(0xffe9 | 0xffea))).then_some(crate::Modifier::MetaLeft),
+        0xffe8 => (!matches!(base_symbol, Some(0xffe9 | 0xffea))).then_some(crate::Modifier::MetaRight),
+        _ => None,
+    }
 }
 
 /// The named key an XKB keysym is, or None for one that types (or nothing Rune names).
@@ -493,7 +548,9 @@ fn named_keysym(symbol: u32) -> Option<crate::Key> {
         0xff91..=0xff94 => crate::Key::Function((symbol - 0xff91 + 1) as u8),
         0xff67 => crate::Key::ContextMenu,
         0xff63 | 0xff9e => crate::Key::Insert, 0xff61 | 0xff15 => crate::Key::PrintScreen,
-        0xff14 => crate::Key::ScrollLock, 0xff13 | 0xff6b => crate::Key::Pause,
+        0xffe5 => crate::Key::CapsLock, 0xff7f => crate::Key::NumLock,
+        0xff14 => crate::Key::ScrollLock, 0xff7e => crate::Key::ModeChange,
+        0xfe08 => crate::Key::GroupNext, 0xff13 | 0xff6b => crate::Key::Pause,
         0x1008_ff14 => crate::Key::Media(crate::MediaKey::Play),
         0x1008_ff31 => crate::Key::Media(crate::MediaKey::Pause),
         0x1008_ff17 => crate::Key::Media(crate::MediaKey::Next),
@@ -513,6 +570,19 @@ impl Dispatch<WlRegion, ()> for State {
 impl Dispatch<WpCursorShapeDeviceV1, ()> for State {
     fn event(_: &mut Self, _: &WpCursorShapeDeviceV1, _: <WpCursorShapeDeviceV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
+impl Dispatch<ZwpIdleInhibitorV1, ()> for State {
+    fn event(_: &mut Self, _: &ZwpIdleInhibitorV1, _: <ZwpIdleInhibitorV1 as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+impl Dispatch<WpFractionalScaleV1, ()> for State {
+    fn event(state: &mut Self, _: &WpFractionalScaleV1, event: wp_fractional_scale_v1::Event, _: &(), conn: &Connection, qh: &QueueHandle<Self>) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            state.step_scale_event(scale_machine::Event::PreferredFractional(scale), conn, qh);
+        }
+    }
+}
+impl Dispatch<WpViewport, ()> for State {
+    fn event(_: &mut Self, _: &WpViewport, _: <WpViewport as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
 
 /// The cursor-shape-v1 shape for `c`, as `os_cursor` maps winit's. An image is the arrow.
 fn shape(c: crate::el::Cursor) -> Shape {
@@ -525,6 +595,7 @@ fn shape(c: crate::el::Cursor) -> Shape {
         Cursor::Grabbing => Shape::Grabbing,
         Cursor::NotAllowed => Shape::NotAllowed,
         Cursor::Move => Shape::Move,
+        Cursor::AllScroll => Shape::AllScroll,
         Cursor::ResizeColumn => Shape::ColResize,
         Cursor::ResizeRow => Shape::RowResize,
         Cursor::ResizeEw => Shape::EwResize,
@@ -543,6 +614,7 @@ fn shape(c: crate::el::Cursor) -> Shape {
         Cursor::ZoomOut => Shape::ZoomOut,
         Cursor::Help => Shape::Help,
         Cursor::Progress => Shape::Progress,
+        Cursor::Wait => Shape::Wait,
     }
 }
 impl Dispatch<WlCallback, u64> for State {
@@ -556,11 +628,14 @@ impl Dispatch<WlCallback, u64> for State {
     }
 }
 impl Dispatch<WlCallback, CloseSync> for State {
-    fn event(state: &mut Self, _: &WlCallback, event: wl_callback::Event, _: &CloseSync, conn: &Connection, qh: &QueueHandle<Self>) {
-        if matches!(event, wl_callback::Event::Done { .. }) {
+    fn event(state: &mut Self, cb: &WlCallback, event: wl_callback::Event, _: &CloseSync, _: &Connection, _: &QueueHandle<Self>) {
+        if matches!(event, wl_callback::Event::Done { .. })
+            && matches!(&state.close_sync, CloseSyncState::Pending(pending) if pending == cb)
+        {
             // `wl_callback.done` is a destructor event; libwayland already destroyed the proxy.
-            state.close_sync = None;
-            state.step_readiness(readiness::Event::CloseSyncDone, conn, qh);
+            // Defer `CloseSyncDone` until `turn` reconciles `wl_registry.global_remove` events
+            // from this read so an output unplug wins over the sync answer.
+            state.close_sync = CloseSyncState::Answered;
         }
     }
 }
@@ -568,16 +643,22 @@ impl Dispatch<WlSurface, ()> for State {
     fn event(state: &mut Self, _: &WlSurface, event: wl_surface::Event, _: &(), conn: &Connection, qh: &QueueHandle<Self>) {
         match event {
             wl_surface::Event::PreferredBufferScale { factor } => {
-                state.step_readiness(readiness::Event::Scale(factor.max(1)), conn, qh);
+                state.step_scale_event(scale_machine::Event::PreferredInteger(factor), conn, qh);
             }
             wl_surface::Event::Enter { output } => {
-                if let Some(globals::OutputGlobal(name)) = output.data::<globals::OutputGlobal>() {
-                    state.output.enter(*name);
+                if let Some(name) = state.resolve_output_name(&output) {
+                    state.output.enter(name);
+                    if let Some((sx, sy)) = state.last_pointer_local {
+                        let pos = state.surface_origin.map_or((sx, sy), |(ox, oy)| (ox + sx, oy + sy));
+                        crate::platform::wayland::pointer::record_pointer_motion(state.display_key, name, pos);
+                    } else if let Some((sx, sy)) = state.last_catcher_local {
+                        crate::platform::wayland::pointer::record_pointer_motion(state.display_key, name, (sx, sy));
+                    }
                 }
             }
             wl_surface::Event::Leave { output } => {
-                if let Some(globals::OutputGlobal(name)) = output.data::<globals::OutputGlobal>() {
-                    state.output.leave(*name);
+                if let Some(name) = state.resolve_output_name(&output) {
+                    state.output.leave(name);
                 }
             }
             _ => {}
@@ -602,28 +683,43 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
 /// Wakes the event loop when an XWayland overlay's own X connection becomes readable.
 /// Wayland layer surfaces wake through winit's `set_wake_on_wayland_read` instead of a
 /// background reader thread.
+#[cfg_attr(wayland_only, allow(dead_code))]
 pub(crate) struct Watch {
     stop: Arc<AtomicBool>,
+    /// Wakes `poll(2)` immediately on drop so teardown joins without waiting out a poll timeout.
+    stop_signal: Option<Arc<crate::platform::wayland::pipe::unix::StopSignal>>,
     /// How many times the overlay has dispatched, so the watcher waits for the loop to read
     /// what woke it instead of spinning on a socket that stays readable until then.
     turns: Arc<(Mutex<u64>, Condvar)>,
-    #[cfg(test)]
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+#[cfg_attr(wayland_only, allow(dead_code))]
 impl Watch {
     #[allow(unsafe_code)]
     pub(crate) fn spawn(fd: RawFd, wake: Waker) -> Watch {
         let stop = Arc::new(AtomicBool::new(false));
+        let stop_signal = crate::platform::wayland::pipe::unix::StopSignal::new().map(Arc::new);
         let turns = Arc::new((Mutex::new(0u64), Condvar::new()));
-        let (stopped, seen) = (stop.clone(), turns.clone());
+        let (stopped, stop_fd, seen) = (stop.clone(), stop_signal.clone(), turns.clone());
         let thread = std::thread::Builder::new().name("rune-layer-watch".into()).spawn(move || {
             while !stopped.load(Ordering::Acquire) {
-                let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-                // SAFETY: one pollfd for a display socket. winit's outlives the event loop; an
-                // XWayland surface drops its watch before closing its connection, so at worst a
-                // reused descriptor wakes the loop once more before this thread stops.
-                let ret = unsafe { libc::poll(&mut poll, 1, 250) };
+                let mut pfds = [
+                    libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
+                    libc::pollfd {
+                        fd: stop_fd.as_ref().map_or(-1, |signal| signal.poll_fd()),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let (nfds, timeout): (libc::nfds_t, libc::c_int) = if stop_fd.is_some() { (2, -1) } else { (1, 250) };
+                // SAFETY: `fd` belongs to the display connection and stays open until `Watch::drop`
+                // joins this thread; when `nfds == 2`, `stop_fd` stays owned by `Arc<StopSignal>`
+                // for the thread's lifetime.
+                let ret = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout) };
+                if stopped.load(Ordering::Acquire) || (nfds == 2 && pfds[1].revents != 0) {
+                    break;
+                }
                 let result = if ret < 0 {
                     if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                         connection::WatchPoll::Interrupted
@@ -634,9 +730,9 @@ impl Watch {
                     connection::WatchPoll::TimedOut
                 } else {
                     connection::WatchPoll::Ready {
-                        readable: poll.revents & libc::POLLIN != 0,
-                        hangup_or_error: poll.revents & (libc::POLLHUP | libc::POLLERR) != 0,
-                        invalid: poll.revents & libc::POLLNVAL != 0,
+                        readable: pfds[0].revents & libc::POLLIN != 0,
+                        hangup_or_error: pfds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0,
+                        invalid: pfds[0].revents & libc::POLLNVAL != 0,
                     }
                 };
                 match connection::watch_action(result) {
@@ -649,6 +745,7 @@ impl Watch {
                     connection::WatchAction::Wake => {
                         let (count, turned) = &*seen;
                         let before = *count.lock().unwrap_or_else(|e| e.into_inner());
+                        if stopped.load(Ordering::Acquire) { break; }
                         wake();
                         turned.wait_timeout_while(
                             count.lock().unwrap_or_else(|e| e.into_inner()),
@@ -659,47 +756,57 @@ impl Watch {
                 }
             }
         }).ok();
-        #[cfg(not(test))]
-        drop(thread);
-        Watch {
-            stop,
-            turns,
-            #[cfg(test)]
-            thread,
-        }
+        Watch { stop, stop_signal, turns, thread }
     }
 
     #[cfg(test)]
     pub(crate) fn join(mut self) {
-        if let Some(handle) = self.thread.take() {
+        if let Some(handle) = self.thread.take()
+            && handle.thread().id() != std::thread::current().id()
+        {
             handle.join().ok();
         }
     }
 
     pub(crate) fn turned(&self) {
         let (count, turned) = &*self.turns;
-        *count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        let mut count = count.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.wrapping_add(1);
         turned.notify_all();
     }
 }
 
 impl Drop for Watch {
-    /// The thread notices immediately when parked, or within one poll timeout; joining would
-    /// stall hiding.
+    /// Signals the watch thread out of `poll(2)` or its turn wait and joins it so the watched
+    /// descriptor cannot be closed or reused while the thread still polls it.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        let (count, turned) = &*self.turns;
-        let _guard = count.lock().unwrap_or_else(|e| e.into_inner());
-        turned.notify_all();
+        if let Some(signal) = &self.stop_signal {
+            signal.signal();
+        }
+        {
+            let (count, turned) = &*self.turns;
+            let _guard = count.lock().unwrap_or_else(|e| e.into_inner());
+            turned.notify_all();
+        }
+        if let Some(handle) = self.thread.take()
+            && handle.thread().id() != std::thread::current().id()
+        {
+            handle.join().ok();
+        }
     }
 }
 
-/// Why `LayerSurface::new` did not produce a surface.
+/// Why `LayerSurface::new` or `LayerSurface::new_session_lock` did not produce a surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NewError {
     /// The targeted `wl_output` global is already gone from the registry: make no fallback
     /// surface on another output and report no failure.
     OutputGone,
+    /// Another session-lock surface is already attached to this `wl_output`.
+    DuplicateOutput,
+    /// No active `ext_session_lock_v1` lock exists on this display.
+    NoActiveLock,
     /// The display isn't Wayland, the compositor lacks layer-shell, or the display connection
     /// failed.
     Unavailable,
@@ -709,7 +816,7 @@ pub(crate) enum NewError {
 pub(crate) struct Changes {
     pub size: Option<(u32, u32)>,
     pub input: Vec<Input>,
-    pub scale: Option<i32>,
+    pub scale: Option<scale_machine::SurfaceScale>,
     pub closed: Option<CloseKind>,
 }
 
@@ -718,14 +825,26 @@ pub(crate) struct LayerSurface {
     regions: std::cell::RefCell<Option<Vec<[i32; 4]>>>,
     seat: Option<WlSeat>,
     options: OverlayOptions,
+    layer_config: crate::overlay::wayland_layer::WaylandLayerConfig,
+    output_area: Option<(f32, f32)>,
+    pointer_anchor: Option<(f32, f32)>,
     queue: EventQueue<State>,
     state: State,
-    layer: ZwlrLayerSurfaceV1,
+    role: role::SurfaceRole,
     surface: WlSurface,
+    current_scale: scale_machine::SurfaceScale,
     display: NonNull<std::ffi::c_void>,
     seen_drain_gen: u64,
     /// Why the surface closed when a fatal display error ended it; `None` for compositor `closed`.
     close_reason: Option<String>,
+    /// Wakes the overlay event loop for the exclusive-keyboard stall watchdog.
+    wake: Option<Waker>,
+    /// Monitors event-loop liveness while holding `KeyboardInteractivity::Exclusive`, spawned
+    /// lazily on the first exclusive hold. Declared before `globals` (and cleared first in
+    /// `Drop`) so the watchdog thread stops before any Wayland proxy or connection is destroyed.
+    key_watchdog: Option<key_watchdog::KeyWatchdog>,
+    #[cfg(test)]
+    key_watchdog_stall: Duration,
     /// Shared per-display registry and singleton globals; declared last so per-surface fields drop
     /// before releasing our reference to the shared connection.
     globals: Arc<globals::SharedGlobals>,
@@ -738,13 +857,7 @@ fn destroy_proxy<P: Proxy>(proxy: &P) {
 }
 
 fn drain_event_queue(queue: &mut EventQueue<State>, state: &mut State) {
-    loop {
-        match queue.dispatch_pending(state) {
-            Ok(0) => break,
-            Ok(_) | Err(DispatchError::BadMessage { .. }) => {}
-            Err(_) => break,
-        }
-    }
+    let _ = crate::platform::wayland::drain_queue(queue, state);
 }
 
 fn wayland_interactivity(mode: keyboard::Interactivity) -> KeyboardInteractivity {
@@ -755,438 +868,28 @@ fn wayland_interactivity(mode: keyboard::Interactivity) -> KeyboardInteractivity
     }
 }
 
-impl LayerSurface {
-    /// Creates and commits a Wayland layer-shell surface without waiting for the compositor's
-    /// initial `configure`. The caller holds it without a GPU surface until `dispatch()`
-    /// delivers the first `configure` (`is_configured()`), a compositor `closed` / output
-    /// removal, or a fatal display error. When `hold_keys` is true and `options.keys` is supported
-    /// by the bound `zwlr_layer_shell_v1` version, the surface requests keyboard interactivity in
-    /// its initial commit so a recreated surface never maps without the keyboard. Returns `None`
-    /// when the display isn't Wayland, the compositor lacks layer-shell, or the display connection
-    /// fails.
-    pub fn new(display: RawDisplayHandle, namespace: &str, at: Placement, interactive: bool, options: &OverlayOptions, output_id: Option<u32>, hold_keys: bool) -> Result<LayerSurface, NewError> {
-        let RawDisplayHandle::Wayland(display) = display else { return Err(NewError::Unavailable) };
-        let want_keys = options.keys.takes_keys();
-        if want_keys { compose::warm(); }
-        let globals = globals::SharedGlobals::acquire(display, namespace).ok_or(NewError::Unavailable)?;
-        let queue = globals.conn().new_event_queue::<State>();
-        let qh = queue.handle();
-        let output = match output_id {
-            Some(id) => Some(globals.output(id).ok_or(NewError::OutputGone)?),
-            None => {
-                globals.bind_all_outputs();
-                None
-            }
-        };
-        let want_pointer = options.input.resolved(interactive) != OverlayInput::None;
-        let seat = if want_pointer || want_keys { globals.bind_seat(&qh) } else { None };
-        let surface = globals.compositor().create_surface(&qh, ());
-        let region = globals.compositor().create_region(&qh, ());
-        surface.set_input_region(Some(&region));
-        region.destroy();
-        // Preserve existing overlay-layer semantics. There is no layer above Overlay;
-        // relative ordering of peers is compositor policy, unlike AppKit's numeric levels.
-        let layer = globals.shell().get_layer_surface(&surface, output.as_ref(), Layer::Overlay, namespace.to_owned(), &qh, ());
-        layer.set_keyboard_interactivity(wayland_interactivity(keyboard::interactivity(options.keys, layer.version(), hold_keys)));
-        let shapes = globals.cursor_shape_manager();
-        let text_input = want_keys
-            .then(|| globals.text_input_manager())
-            .flatten()
-            .zip(seat.as_ref())
-            .map(|(manager, seat)| manager.get_text_input(seat, &qh, ()));
-        let state = State {
-            output: output_machine::SurfaceOutput::new(output_id),
-            surface: Some(surface.clone()),
-            want_pointer,
-            want_keys,
-            shapes,
-            text_input,
-            ..State::default()
-        };
-        let seen_drain_gen = globals.inner_drain_gen();
-        let mut this = LayerSurface {
-            namespace: namespace.to_owned(),
-            regions: std::cell::RefCell::new(Some(Vec::new())),
-            seat,
-            options: options.clone(),
-            queue,
-            state,
-            layer,
-            surface,
-            display: display.display,
-            seen_drain_gen,
-            close_reason: None,
-            globals,
-        };
-        this.place(at);
-        this.surface.commit();
-        this.flush_checked();
-        if this.state.readiness.closed() { return Err(NewError::Unavailable); }
-        Ok(this)
-    }
-
-    /// Returns a lightweight handle that keeps this display's shared layer-shell globals alive
-    /// across overlay hide/show cycles without retaining any per-surface resources.
-    pub(crate) fn globals_handle(&self) -> SharedGlobalsHandle {
-        self.globals.handle()
-    }
-
-    pub fn set_placement(&mut self, placement: Option<OverlayPlacement>) {
-        self.options.placement = placement;
-    }
-
-    pub fn place(&mut self, at: Placement) {
-        self.layer.set_exclusive_zone(exclusive_zone(self.options.placement));
-        match self.options.placement {
-            Some(OverlayPlacement::FullScreen) => {
-                self.layer.set_size(0, 0);
-                self.layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
-                self.layer.set_margin(0, 0, 0, 0);
-                return;
-            }
-            Some(OverlayPlacement::Rect { x, y, .. }) => {
-                self.layer.set_size(at.size.0.ceil().max(1.0) as u32, at.size.1.ceil().max(1.0) as u32);
-                self.layer.set_anchor(Anchor::Top | Anchor::Left);
-                self.layer.set_margin(y.round() as i32, 0, 0, x.round() as i32);
-                return;
-            }
-            _ => {}
-        }
-        let at = match self.options.placement {
-            Some(OverlayPlacement::Edge { edge, margin, align, inset }) => Placement { size: at.size, edge, margin, align, inset },
-            _ => at,
-        };
-        let (margin, inset) = (at.margin.round() as i32, at.inset.round() as i32);
-        let (vertical, top, bottom) = match at.edge {
-            ScreenEdge::Top => (Anchor::Top, margin, 0),
-            ScreenEdge::Bottom => (Anchor::Bottom, 0, margin),
-        };
-        let (horizontal, left, right) = match at.align {
-            Align::Start => (Anchor::Left, inset, 0),
-            Align::Center => (Anchor::empty(), 0, 0),
-            Align::End => (Anchor::Right, 0, inset),
-        };
-        self.layer.set_size(at.size.0.ceil() as u32, at.size.1.ceil() as u32);
-        self.layer.set_anchor(vertical | horizontal);
-        self.layer.set_margin(top, right, bottom, left);
-    }
-
-    /// True once the compositor has sent the initial `configure` and the surface is still open.
-    pub fn is_configured(&self) -> bool { self.state.readiness.is_ready() }
-
-    /// Sets the surface's pending input region; true when it changed, so it waits for a commit.
-    pub fn input_regions(&self, regions: &[[f32; 4]], interactive: bool) -> bool {
-        let next = match self.options.input.resolved(interactive) {
-            OverlayInput::All => None,
-            OverlayInput::Regions => Some(regions.iter().filter_map(|r| {
-                let (x, y) = (r[0].floor() as i32, r[1].floor() as i32);
-                let (w, h) = (r[2].ceil() as i32 - x, r[3].ceil() as i32 - y);
-                (w > 0 && h > 0).then_some([x, y, w, h])
-            }).collect()),
-            _ => Some(Vec::new()),
-        };
-        if *self.regions.borrow() == next { return false; }
-        if let Some(rects) = &next {
-            let region = self.globals.compositor().create_region(&self.queue.handle(), ());
-            for &[x, y, w, h] in rects { region.add(x, y, w, h); }
-            self.surface.set_input_region(Some(&region));
-            region.destroy();
-        } else {
-            self.surface.set_input_region(None);
-        }
-        *self.regions.borrow_mut() = next;
-        // No commit here: a drawn frame's presentation commits input and pixels together, and a
-        // frame that draws nothing commits it alone (`Overlay::unchanged_frame`).
-        true
-    }
-
-    pub fn set_input(&mut self, input: OverlayInput) {
-        self.options.input = input;
-        self.state.want_pointer = input != OverlayInput::None;
-        if self.state.want_pointer && self.state.shapes.is_none() {
-            self.state.shapes = self.globals.cursor_shape_manager();
-        }
-        if self.seat.is_none() && self.state.want_pointer {
-            self.seat = self.globals.bind_seat(&self.queue.handle());
-        }
-        if let Some(seat) = &self.seat { self.state.update_seat(seat, &self.queue.handle()); }
-    }
-
-    /// Asks for keyboard interactivity: exclusive for `KeyPolicy::Exclusive`, else on demand.
-    /// True when an earlier `release_keys` left the compositor's focus on our surface (no
-    /// `wl_keyboard.leave` came), so the overlay is focused again at once, for the caller to
-    /// deliver; otherwise focus follows the compositor's `enter`.
-    pub fn request_keys(&mut self) -> bool {
-        let mode = keyboard::interactivity(self.options.keys, self.layer.version(), true);
-        if mode == keyboard::Interactivity::None { return false; }
-        self.layer.set_keyboard_interactivity(wayland_interactivity(mode));
-        self.surface.commit();
-        self.queue.flush().ok();
-        let effects = keyboard::step(&mut self.state.keyboard_focus, keyboard::FocusEvent::Requested);
-        effects.into_iter().any(|keyboard::FocusEffect::Focus(focused)| focused)
-    }
-
-    /// Sets keyboard interactivity back to none on the mapped layer, for `release_keys`. Some
-    /// compositors send no `wl_keyboard.leave` for it, so the surface stops repeat and drops its
-    /// focus itself (`FocusState::Released`); a leave that does arrive later changes nothing,
-    /// and a later `request_keys` refocuses if none came. True when it held the keys, for the
-    /// caller to deliver the blur at once.
-    pub fn release_keys(&mut self) -> bool {
-        if !self.options.keys.takes_keys() { return false; }
-        self.layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-        self.surface.commit();
-        self.queue.flush().ok();
-        self.state.step_repeat(repeat::Event::Stop);
-        self.state.reset_compose();
-        let effects = keyboard::step(&mut self.state.keyboard_focus, keyboard::FocusEvent::Released);
-        effects.into_iter().any(|keyboard::FocusEffect::Focus(focused)| !focused)
-    }
-
-    /// Starts a non-blocking XDG activation token request for a program launched from the overlay
-    /// and returns immediately without waiting in a compositor roundtrip; see `activation`.
-    pub fn start_activation_token(&self) -> Option<PendingActivationToken> {
-        if self.state.readiness.closed() || self.state.readiness.closing() { return None; }
-        PendingActivationToken::start(
-            &self.globals,
-            &self.surface,
-            self.seat.as_ref().zip(self.state.input_serial.get()),
-            self.state.readiness.closed(),
-        )
-    }
-
-    pub fn supports_keys(&self) -> bool {
-        keyboard::supports_keys(self.options.keys, self.layer.version(), self.seat.is_some())
-    }
-
-    pub fn has_keyboard_focus(&self) -> bool {
-        self.state.keyboard_focus.focused()
-    }
-
-    /// Synchronizes `zwp_text_input_v3` enablement and cursor rectangle with `step`.
-    pub fn sync_ime(&mut self, step: crate::input::host_events::ImeStep) -> Option<crate::Ime> {
-        if self.state.readiness.closed() || self.state.readiness.closing() { return None; }
-        let (sent, ime) = self.state.sync_text_input(step);
-        if sent { self.flush_checked(); }
-        ime
-    }
-
-    /// Shows `want` while the pointer is over the surface, once per change. Without
-    /// cursor-shape-v1 only `Cursor::Hidden` applies; others keep the cursor the pointer
-    /// arrived with, such as a terminal's I-beam.
-    pub fn set_cursor(&mut self, want: crate::el::Cursor) {
-        let (Over::Inside { serial, cursor }, Some(pointer)) = (self.state.over, &self.state.pointer) else { return };
-        if cursor == Some(want) { return; }
-        match (want, &self.state.shape) {
-            (crate::el::Cursor::Hidden, _) => pointer.set_cursor(serial, None, 0, 0),
-            (want, Some(device)) => device.set_shape(serial, shape(want)),
-            (_, None) => return,
-        }
-        self.state.over = Over::Inside { serial, cursor: Some(want) };
-        self.flush_checked();
-    }
-
-    /// Requests a `wl_surface.frame` callback on this surface's private queue without committing,
-    /// so it commits alongside the buffer in the immediately following `queue.present`.
-    pub fn request_frame(&mut self) {
-        if self.state.readiness.closed() || self.state.readiness.closing() { return; }
-        for effect in frame_callback::step(&mut self.state.frame, frame_callback::Event::Request) {
-            let frame_callback::Effect::Request(id) = effect;
-            if let Some((_, prev)) = self.state.frame_callback.take() {
-                self.globals.conn().backend().destroy_object(&prev.id()).ok();
-            }
-            let cb = self.surface.frame(&self.queue.handle(), id);
-            self.state.frame_callback = Some((id, cb));
-        }
-    }
-
-    /// True when no `wl_surface.frame` callback is outstanding and the surface is not closing, so
-    /// acquiring and presenting will not block in Mesa's FIFO wait or draw to a closing surface.
-    pub fn frame_ready(&self) -> bool {
-        !self.state.readiness.closing() && self.state.frame.ready()
-    }
-
-    /// Refresh rate in millihertz of the `wl_output` this surface is currently on, if known.
-    pub fn refresh_rate_millihertz(&self) -> Option<u32> {
-        self.state.output.current().and_then(|id| self.globals.output_refresh_mhz(id))
-    }
-
-    /// Commit role state (placement) without a new buffer; wgpu's present commits buffers.
-    pub fn commit(&mut self) {
-        self.surface.commit();
-        self.flush_checked();
-    }
-
-    pub fn set_buffer_scale(&mut self, scale: i32) {
-        if self.surface.version() >= 3 {
-            self.surface.set_buffer_scale(scale);
-        }
-    }
-
-    /// True while the surface has not been closed by the compositor or a fatal display error.
-    pub fn is_live(&self) -> bool {
-        !self.state.readiness.closed()
-    }
-
-    /// Why the surface closed when a fatal display error ended it; `None` for a clean compositor
-    /// `zwlr_layer_surface_v1.closed` event.
-    pub fn close_reason(&self) -> Option<&str> {
-        self.close_reason.as_deref()
-    }
-
-    /// True when the surface is still live and libwayland's private event queue already holds
-    /// unread events (for example from a mid-turn `wl_display` read during swapchain acquire,
-    /// present, or a roundtrip). Checks the queue in memory without syscalls by immediately
-    /// dropping any prepared-read guard.
-    pub fn has_pending_events(&self) -> bool {
-        !self.state.readiness.closed()
-            && self.globals.has_pending_events(self.seen_drain_gen, self.queue.prepare_read().is_none())
-    }
-
-    /// Next held-key repeat deadline for the overlay's wake timer, or `None` when idle.
-    pub fn repeat_deadline(&self) -> Option<crate::time::Instant> {
-        self.state.repeat.deadline()
-    }
-
-    /// Handles what the compositor sent since the last call (winit reads the socket) and fires
-    /// any due held-key repeat.
-    pub fn dispatch(&mut self) -> Changes {
-        let armed = self.state.repeat.attempt();
-        self.turn();
-        if !self.state.readiness.closed() && !self.state.readiness.closing() && let Some(attempt) = armed {
-            self.state.fire_repeat(attempt, crate::time::now());
-        }
-        Changes {
-            size: self.state.readiness.take_size(),
-            input: std::mem::take(&mut self.state.input),
-            scale: self.state.readiness.take_scale(),
-            closed: self.state.readiness.close_kind(),
-        }
-    }
-
-    /// Handles what the compositor sent to a hidden surface and drops its input, keeping size
-    /// and scale for the next `dispatch`; returns why the surface ended once it has. libwayland
-    /// frees an undispatched event without closing its fd, so a queue left alone leaks every
-    /// `wl_keyboard.keymap` (each virtual keyboard a paste tool makes sends a few).
-    pub fn drain(&mut self) -> Option<CloseKind> {
-        self.turn();
-        self.state.step_repeat(repeat::Event::Stop);
-        self.state.reset_compose();
-        self.state.step_pointer(pointer::Event::Reset);
-        if !self.state.readiness.closed() && !self.state.readiness.closing() && self.state.drain_text_input() {
-            self.flush_checked();
-        }
-        self.state.input.clear();
-        self.state.readiness.close_kind()
-    }
-
-    fn turn(&mut self) {
-        let was_closed = self.state.readiness.closed();
-        if was_closed {
-            return;
-        }
-        let qh = self.queue.handle();
-        let inner_err = self.globals.dispatch_inner_queue().err().map(DispatchError::Backend);
-        // Check output removal before dispatching our queue so a global_remove that landed in the
-        // same read as a post-close wl_callback.done resolves as OutputGone rather than Closed.
-        self.state.reconcile_output(&self.globals, &qh);
-        let dispatch_err = self.queue.dispatch_pending(&mut self.state).err().or(inner_err);
-        // Check again after dispatching wl_surface.enter/leave events from this turn.
-        self.state.reconcile_output(&self.globals, &qh);
-        self.seen_drain_gen = self.globals.inner_drain_gen();
-        let flush_err = self.queue.flush().err();
-        let last_err = self.globals.conn().backend().last_error();
-        let (kind, reason) = classify_turn_error(dispatch_err, flush_err, last_err);
-        match connection::turn_action(was_closed, kind, self.state.readiness.closed()) {
-            connection::TurnAction::Continue
-            | connection::TurnAction::StopClosed
-            | connection::TurnAction::AlreadyClosed => {}
-            connection::TurnAction::FailAndClose => self.fail_connection(reason),
-        }
-    }
-
-    fn flush_checked(&mut self) {
-        if self.state.readiness.closed() { return; }
-        let flush_err = self.queue.flush().err();
-        let (kind, reason) = classify_turn_error(None, flush_err, self.globals.conn().backend().last_error());
-        if kind.is_some_and(connection::is_fatal) {
-            self.fail_connection(reason);
-        }
-    }
-
-    fn fail_connection(&mut self, reason: Option<String>) {
-        let was_closed = self.state.readiness.closed();
-        let _ = readiness::step(&mut self.state.readiness, readiness::Event::ConnectionFailed);
-        frame_callback::step(&mut self.state.frame, frame_callback::Event::Reset);
-        if let Some((_, cb)) = self.state.frame_callback.take() {
-            self.globals.conn().backend().destroy_object(&cb.id()).ok();
-        }
-        if let Some(cb) = self.state.close_sync.take() {
-            self.globals.conn().backend().destroy_object(&cb.id()).ok();
-        }
-        self.state.step_repeat(repeat::Event::Stop);
-        self.state.reset_text_input_gone();
-        self.state.input.clear();
-        if !was_closed {
-            let msg = match reason {
-                Some(reason) => format!("the display connection failed: {reason}"),
-                None => "the display connection failed".to_owned(),
-            };
-            eprintln!("rune: Wayland layer surface '{}' closed: {msg}", self.namespace);
-            self.close_reason = Some(msg);
-        }
-    }
-
-    pub fn raw_handles(&self) -> (RawDisplayHandle, RawWindowHandle) {
-        let surface = NonNull::new(self.surface.id().as_ptr().cast()).expect("live wl_surface");
-        (
-            RawDisplayHandle::Wayland(WaylandDisplayHandle::new(self.display)),
-            RawWindowHandle::Wayland(WaylandWindowHandle::new(surface)),
-        )
+fn wayland_layer(layer: crate::WaylandLayer) -> Layer {
+    match layer {
+        crate::WaylandLayer::Background => Layer::Background,
+        crate::WaylandLayer::Bottom => Layer::Bottom,
+        crate::WaylandLayer::Top => Layer::Top,
+        crate::WaylandLayer::Overlay => Layer::Overlay,
     }
 }
 
-impl Drop for LayerSurface {
-    fn drop(&mut self) {
-        self.state.want_pointer = false;
-        self.state.want_keys = false;
-        self.state.surface = None;
-        // Mark ended before draining so a queued `closed` does not send a new sync during teardown.
-        let _ = readiness::step(&mut self.state.readiness, readiness::Event::ConnectionFailed);
-        self.state.input_serial.step(activation_machine::InputEvent::Reset);
-        self.state.reset_text_input_gone();
-        // Drain pending events before destroying proxies so any queued `wl_keyboard.keymap` fd is
-        // received and closed via `OwnedFd` rather than dropped open by libwayland.
-        let _ = self.globals.dispatch_inner_queue();
-        drain_event_queue(&mut self.queue, &mut self.state);
-        let backend = self.globals.conn().backend();
-        if let Some((_, cb)) = self.state.frame_callback.take() { backend.destroy_object(&cb.id()).ok(); }
-        if let Some(cb) = self.state.close_sync.take() { backend.destroy_object(&cb.id()).ok(); }
-        if let Some(ti) = self.state.text_input.take() { ti.destroy(); }
-        if let Some(shape) = self.state.shape.take() { shape.destroy(); }
-        // `shapes` (`wp_cursor_shape_manager_v1`) is owned by `SharedGlobals`: drop the handle
-        // without destroying the shared global.
-        self.state.shapes = None;
-        if let Some(pointer) = self.state.pointer.take() {
-            if pointer.version() >= 3 { pointer.release(); } else { backend.destroy_object(&pointer.id()).ok(); }
-        }
-        if let Some(touch) = self.state.touch.take() {
-            if touch.version() >= 3 { touch.release(); } else { backend.destroy_object(&touch.id()).ok(); }
-        }
-        if let Some(keyboard) = self.state.keyboard.take() {
-            if keyboard.version() >= 3 { keyboard.release(); } else { backend.destroy_object(&keyboard.id()).ok(); }
-        }
-        if let Some(seat) = self.seat.take() {
-            if seat.version() >= 5 { seat.release(); } else { backend.destroy_object(&seat.id()).ok(); }
-        }
-        self.layer.destroy();
-        self.surface.destroy();
-        // Drain again after destroying every per-surface proxy so `EventQueueInner` holds no
-        // queued events (each retains `QueueHandle` in a cycle) and no proxy can enqueue more.
-        let _ = self.globals.dispatch_inner_queue();
-        drain_event_queue(&mut self.queue, &mut self.state);
-        self.queue.flush().ok();
-    }
+fn wayland_anchor(anchor: placement_machine::LayerAnchor) -> Anchor {
+    let mut bits = Anchor::empty();
+    if anchor.top { bits |= Anchor::Top; }
+    if anchor.bottom { bits |= Anchor::Bottom; }
+    if anchor.left { bits |= Anchor::Left; }
+    if anchor.right { bits |= Anchor::Right; }
+    bits
 }
+
+
+#[cfg(test)]
+#[path = "layer_shell/bar_dock_tests.rs"]
+mod bar_dock_tests;
 
 #[cfg(test)]
 #[path = "layer_shell/configure_tests.rs"]
@@ -1197,9 +900,33 @@ mod configure_tests;
 mod tests;
 
 #[cfg(test)]
+#[path = "layer_shell/idle_inhibit_tests.rs"]
+mod idle_inhibit_tests;
+
+#[cfg(test)]
 #[path = "layer_shell/keys_tests.rs"]
 mod keys_tests;
 
 #[cfg(test)]
 #[path = "layer_shell/output_tests.rs"]
 mod output_tests;
+
+#[cfg(test)]
+#[path = "layer_shell/outside_tests.rs"]
+mod outside_tests;
+
+#[cfg(test)]
+#[path = "layer_shell/scale_tests.rs"]
+mod scale_tests;
+
+#[cfg(test)]
+#[path = "layer_shell/pinch_tests.rs"]
+mod pinch_tests;
+
+#[cfg(test)]
+#[path = "layer_shell/touch_tests.rs"]
+mod touch_tests;
+
+#[cfg(test)]
+#[path = "layer_shell/watch_tests.rs"]
+mod watch_tests;

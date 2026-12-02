@@ -123,6 +123,7 @@ impl NodeCache {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn open(&self, eff_scale: f32, s: f32, settled: bool, now: f64, commit_gen: u64,
         is_resident: bool, scale_motion: ScaleMotion, paint_hash: u64, check: impl FnOnce() -> bool,
         glyph_start: usize) -> (ScaleSettle, RasterPass, Option<AnotherFrame>) {
@@ -175,7 +176,7 @@ impl RuntimeCore {
                 .hash(&mut h);
             // A selection's colours follow the window's focus (`El::selection_style`).
             if !sel_ranges.is_empty() {
-                self.host.window_focused.hash(&mut h);
+                self.caret_window_focused().hash(&mut h);
             }
             mark_ranges.hash(&mut h);
             let mut scroll_mix = 0u64;
@@ -214,22 +215,34 @@ impl RuntimeCore {
                     // Sticky and anchored descendants move within a raster without motion tracks.
                     || self.sticky_of(i).is_some()
                     || n.above.is_some()
+                    || n.vis.cold.get().and_then(|vc| vc.shader.as_ref()).is_some_and(|s| s.uses_clock() || s.has_live())
                     || (!self.reduced_motion && self.motion.loop_active(n.id, store.node_time(n.id)))
                     || (!self.reduced_motion
                         && self.text.has_animated_icons()
-                        && (n.vis.icon.is_some_and(|(ic, _)| {
-                            let mount_t = self.paint.icon_mount_time(n.id, ic as *const crate::text::Icon as usize, self.t);
-                            self.text.icon_anim_live(ic, self.t, mount_t)
-                        }) || n.text.as_ref().is_some_and(|t| {
-                            t.cold.pills.iter().any(|p| {
-                                p.icon.is_some_and(|ic| {
-                                    let mount_t = self.paint.icon_mount_time(n.id, ic as *const crate::text::Icon as usize, self.t);
-                                    self.text.icon_anim_live(ic, self.t, mount_t)
+                        && {
+                            let el_pb = self
+                                .scene
+                                .get(n.id, P_ICON_PROGRESS)
+                                .map(crate::AnimPlayback::progress)
+                                .unwrap_or(n.vis.icon_playback);
+                            n.vis.icon.is_some_and(|(ic, _)| {
+                                let clock = self.paint.icon_playback_clock(n.id, n.id.0, ic as *const crate::text::Icon as usize);
+                                let input = crate::text::PlaybackInput { playback: el_pb, clock, reduced_motion: false };
+                                self.text.icon_anim_live_with_playback(ic, self.t, input)
+                            }) || n.text.as_ref().is_some_and(|t| {
+                                t.cold.pills.iter().any(|p| {
+                                    p.icon.is_some_and(|ic| {
+                                        let scope = super::content::icon::pill_icon_scope(n.id, p.start);
+                                        let pb = p.icon_playback.unwrap_or(el_pb);
+                                        let clock = self.paint.icon_playback_clock(n.id, scope, ic as *const crate::text::Icon as usize);
+                                        let input = crate::text::PlaybackInput { playback: pb, clock, reduced_motion: false };
+                                        self.text.icon_anim_live_with_playback(ic, self.t, input)
+                                    })
                                 })
                             })
-                        })))
+                        })
                     || self.motion.grows.get(&n.id).is_some_and(|g| g.moving())
-                    || self.scroll.scrolls.get(&n.id).is_some_and(|st| st.slack.height() > 0.0)
+                    || self.scroll.scrolls.get(&n.id).is_some_and(|st| st.slack.height() != 0.0)
                     || self.motion.reveal_fading(n.id)
                     || self.subtree_exiting(i)
                     || (!self.motion.flying.is_empty() && self.motion.flying.iter().any(|f| f.0 == n.id))
@@ -249,6 +262,7 @@ impl RuntimeCore {
                     // Never retain a raster of a secret, even when the field is unfocused.
                     || n.text.as_ref().is_some_and(|t| t.redacted)
                     || n.input.as_ref().is_some_and(|inp| inp.edit.focused || inp.edit.is_secure())
+                    || self.edit.caret_blink.is_target_node(n.id)
                     || n.text.as_ref().is_some_and(|t| t.cold.advance_in.is_some());
                 let check = n.text.as_ref().is_some_and(|t| t.cold.live.is_some())
                     || n.live.iter().any(|b| !n.vis_flags.cache() || !matches!(b.property, crate::live::Property::Offset | crate::live::Property::Scale));
@@ -258,10 +272,10 @@ impl RuntimeCore {
                 // pointer move inside one text), so hash what this frame samples.
                 let links = n.text.as_ref().is_some_and(|t| !t.cold.links.is_empty());
                 let press_id = press_scale_source(&self.tree.nodes, n).unwrap_or(n.id);
-                if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.handlers.get().is_some_and(|h| h.press_scale.is_some() || h.press_scale_of.is_some() || h.press_offset.is_some()) || links {
+                if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.vis.brightness != 1.0 || self.scene.store().has(n.id, P_BRIGHTNESS) || n.handlers.get().is_some_and(|h| h.press_scale.is_some() || h.press_scale_of.is_some() || h.press_offset.is_some()) || links {
                     let mut ph = rune_motion::Fx::default();
                     ph.write_u64(n.id.0);
-                    for prop in [P_HOVER, P_PRESS, P_PRESS_SCALE, P_PRESS_OX, P_PRESS_OY] {
+                    for prop in [P_HOVER, P_PRESS, P_PRESS_SCALE, P_PRESS_OX, P_PRESS_OY, P_BRIGHTNESS] {
                         ph.write_u32(self.scene.get(n.id, prop).unwrap_or(0.0).to_bits());
                     }
                     ph.write_u32(self.scene.get(press_id, P_PRESS_SCALE).unwrap_or(0.0).to_bits());
@@ -278,6 +292,54 @@ impl RuntimeCore {
         }
         paint_state_hash
     }
+}
+
+/// The device-pixel bounds a cached layer's contents `insts` need, grown from `bounds` (its
+/// element's rect): each primitive's reach into an isolated layer, intersected with its clip and
+/// turned with any turned scope it sits in.
+pub(in crate::runtime) fn cached_bounds(mut bounds: [f32; 4], insts: &[Instance]) -> [f32; 4] {
+    let mut turn_stack: Vec<Option<Turn>> = Vec::new();
+    for inst in insts {
+        if inst.params[1] == crate::render::KIND_LAYER_END {
+            turn_stack.pop();
+        } else {
+            let active_turn = turn_stack.last().copied().flatten();
+            let (mut c0, mut c1, mut c2, mut c3) = if inst.params[1] == crate::render::KIND_LAYER {
+                let next = if inst.border[1] != 0.0 {
+                    let own = Turn::about(inst.border[1], [inst.border[2], inst.border[3]], inst.rect, NO_CLIP);
+                    Some(active_turn.map_or(own, |t| t.after(own)))
+                } else {
+                    active_turn
+                };
+                turn_stack.push(next);
+                let g = (3.0 * crate::render::layer_blur::sigma(inst.params[2])).ceil();
+                let mut r = [inst.rect[0] - g, inst.rect[1] - g, inst.rect[0] + inst.rect[2] + g, inst.rect[1] + inst.rect[3] + g];
+                if inst.border[1] != 0.0 {
+                    r = Turn::about(inst.border[1], [inst.border[2], inst.border[3]], inst.rect, NO_CLIP).bbox(r);
+                }
+                (
+                    r[0].max(inst.clip[0]),
+                    r[1].max(inst.clip[1]),
+                    r[2].min(inst.clip[2]),
+                    r[3].min(inst.clip[3]),
+                )
+            } else {
+                // What it adds to an isolated layer, as `render/layers.rs` sizes one: a
+                // band of a big shadow or ring only its window.
+                inst.layer_bounds_non_scope()
+            };
+            if c2 > c0 && c3 > c1 {
+                if let Some(t) = active_turn {
+                    [c0, c1, c2, c3] = t.bbox([c0, c1, c2, c3]);
+                }
+                bounds[0] = bounds[0].min(c0);
+                bounds[1] = bounds[1].min(c1);
+                bounds[2] = bounds[2].max(c2);
+                bounds[3] = bounds[3].max(c3);
+            }
+        }
+    }
+    bounds
 }
 
 impl state::PaintState {
@@ -364,7 +426,7 @@ impl state::PaintState {
             return;
         }
 
-        let mut bounds = [ac.origin[0], ac.origin[1], ac.origin[0] + ac.size[0], ac.origin[1] + ac.size[1]];
+        let bounds = cached_bounds([ac.origin[0], ac.origin[1], ac.origin[0] + ac.size[0], ac.origin[1] + ac.size[1]], &instances[start + 1..]);
         let mut h = rune_motion::Fx::default();
         h.write_u64(ac.node_id.0);
         // Blur is baked into the target, unlike opacity and clipping on the composite.
@@ -379,82 +441,10 @@ impl state::PaintState {
         } else {
             h.write_u8(0);
         }
-        let q = |v: f32| (v * 64.0).round() as i64;
-        let mut turn_stack: Vec<Option<Turn>> = Vec::new();
+        // Relative to the layer's origin, every point an instance places included, so a scrolled
+        // subtree signs as it did and keeps its raster.
         for inst in &instances[start + 1..] {
-            if inst.params[1] == crate::render::KIND_LAYER_END {
-                turn_stack.pop();
-            } else {
-                let active_turn = turn_stack.last().copied().flatten();
-                let (mut c0, mut c1, mut c2, mut c3) = if inst.params[1] == crate::render::KIND_LAYER {
-                    let next = if inst.border[1] != 0.0 {
-                        let own = Turn::about(inst.border[1], [inst.border[2], inst.border[3]], inst.rect, NO_CLIP);
-                        Some(active_turn.map_or(own, |t| t.after(own)))
-                    } else {
-                        active_turn
-                    };
-                    turn_stack.push(next);
-                    let g = (3.0 * crate::render::layer_blur::sigma(inst.params[2])).ceil();
-                    let mut r = [inst.rect[0] - g, inst.rect[1] - g, inst.rect[0] + inst.rect[2] + g, inst.rect[1] + inst.rect[3] + g];
-                    if inst.border[1] != 0.0 {
-                        r = Turn::about(inst.border[1], [inst.border[2], inst.border[3]], inst.rect, NO_CLIP).bbox(r);
-                    }
-                    (
-                        r[0].max(inst.clip[0]),
-                        r[1].max(inst.clip[1]),
-                        r[2].min(inst.clip[2]),
-                        r[3].min(inst.clip[3]),
-                    )
-                } else {
-                    let mut rect = inst.rect;
-                    if inst.params[1] == KIND_GLYPH && inst.params[0] != 0.0 {
-                        let (sin, cos) = inst.params[0].sin_cos();
-                        let width = cos.abs() * rect[2] + sin.abs() * rect[3];
-                        let height = sin.abs() * rect[2] + cos.abs() * rect[3];
-                        rect = [rect[0] + (rect[2] - width) * 0.5, rect[1] + (rect[3] - height) * 0.5, width, height];
-                    }
-                    let grow = match inst.params[1] {
-                        KIND_GLYPH => 0.0,
-                        KIND_SHADOW => inst.params[2] * 3.0 + 1.0,
-                        KIND_EFFECT => inst.params[2] + 1.0,
-                        KIND_RECT | KIND_GRADIENT | KIND_DASHED | KIND_RADIAL => 1.0 + inst.params[2] * 2.0,
-                        _ => 1.0,
-                    };
-                    (
-                        (rect[0] - grow).max(inst.clip[0]),
-                        (rect[1] - grow).max(inst.clip[1]),
-                        (rect[0] + rect[2] + grow).min(inst.clip[2]),
-                        (rect[1] + rect[3] + grow).min(inst.clip[3]),
-                    )
-                };
-                if c2 > c0 && c3 > c1 {
-                    if let Some(t) = active_turn {
-                        [c0, c1, c2, c3] = t.bbox([c0, c1, c2, c3]);
-                    }
-                    bounds[0] = bounds[0].min(c0);
-                    bounds[1] = bounds[1].min(c1);
-                    bounds[2] = bounds[2].max(c2);
-                    bounds[3] = bounds[3].max(c3);
-                }
-            }
-            h.write_i64(q(inst.rect[0] - ac.origin[0]));
-            h.write_i64(q(inst.rect[1] - ac.origin[1]));
-            h.write_i64(q(inst.rect[2]));
-            h.write_i64(q(inst.rect[3]));
-            for r in inst.radii { h.write_u32(r.to_bits()); }
-            for f in inst.fill { h.write_u32(f.to_bits()); }
-            for b in inst.border { h.write_u32(b.to_bits()); }
-            for p in inst.params { h.write_u32(p.to_bits()); }
-            for u in inst.uv { h.write_u32(u.to_bits()); }
-            for k in 0..4 {
-                let cv = inst.clip[k];
-                if cv.abs() < 1e6 {
-                    h.write_i64(q(cv - ac.origin[k & 1]));
-                } else {
-                    h.write_u32(cv.to_bits());
-                }
-            }
-            for fd in inst.fade { h.write_u32(fd); }
+            inst.hash_relative(ac.origin, &mut h);
         }
         let b0 = (bounds[0] - layer_grow).floor();
         let b1 = (bounds[1] - layer_grow).floor();
@@ -462,9 +452,14 @@ impl state::PaintState {
         let b3 = (bounds[3] + layer_grow).ceil();
         let bw = (b2 - b0).max(0.0);
         let bh = (b3 - b1).max(0.0);
-        if bw > 4096.0 || bh > 4096.0 {
+        if bw > crate::render::MAX_CACHE_DIM as f32 || bh > crate::render::MAX_CACHE_DIM as f32 {
             self.evict_cache(text, ac.node_id);
+            let before = instances.len();
+            let opacity = instances[start].fill[3];
             crate::render::end_layer(instances, surfaces, marks, start, surface_start);
+            if instances.len() < before {
+                self.keep.cycles.layer_folded(start, opacity);
+            }
             return;
         }
         let mut sig = h.finish();

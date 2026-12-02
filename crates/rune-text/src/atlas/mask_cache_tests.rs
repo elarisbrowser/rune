@@ -15,7 +15,7 @@ fn slots(text: &mut TextSystem) -> Vec<Vec<u8>> {
         assert!(text.icon_quad_sized(&ICON, size, [0.0, 0.0], facing).is_some());
         assert_eq!(text.atlas.icons.len(), before + 1, "each ask is an atlas entry of its own");
         let short = ((size.0 as f32 - size.1) * 64.0).round() as u32;
-        let key = (&ICON as *const Icon as usize, size.0 | (short << 24) | (u32::from(facing == Facing::Mirrored) << 31));
+        let key = super::super::IconKey { icon: &ICON as *const Icon as usize, size: size.0 | (short << 24) | (u32::from(facing == Facing::Mirrored) << 31), stroke_scale: crate::icon::stroke_scale::DEFAULT_STROKE_SCALE_Q };
         let g = text.atlas.icons[&key].expect("placed");
         let page = text.atlas.page_data(g.page as usize).expect("its page");
         (0..g.h).flat_map(|row| {
@@ -79,4 +79,115 @@ fn another_builds_icons_are_drawn_afresh() {
     let mut second = TextSystem::default();
     second.masks.offered = Some(Arc::new(cache));
     assert_eq!(slots(&mut second), drawn);
+}
+
+#[test]
+fn saved_icons_keep_distinct_stroke_scales_apart() {
+    static STROKED: Icon = Icon {
+        name: "stroked-line",
+        view: 24.0,
+        body: r#"<path d="M2 12H22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="butt"/>"#,
+    };
+    let read_slot = |text: &mut TextSystem, scale: f32| -> Vec<u8> {
+        let q = text.icon_quad_sized_scaled(&STROKED, (24, 24.0), [0.0, 0.0], Facing::Upright, scale).expect("placed");
+        let (scale_q, _) = crate::icon::stroke_scale::quantize(scale);
+        let key = super::super::IconKey { icon: &STROKED as *const Icon as usize, size: 24, stroke_scale: scale_q };
+        let g = text.atlas.icons[&key].expect("entry");
+        let page = text.atlas.page_data(g.page as usize).expect("page");
+        let _ = q;
+        (0..g.h).flat_map(|row| {
+            let at = ((g.y + row) * ATLAS_SIZE + g.x) as usize;
+            page[at..at + g.w as usize].iter().copied()
+        }).collect()
+    };
+
+    let mut first = TextSystem::default();
+    let half = read_slot(&mut first, 0.5);
+    let two = read_slot(&mut first, 2.0);
+    assert_ne!(half, two);
+
+    let cache = decode(&first.mask_snapshot(9).encode(), Some(9)).expect("cache");
+    assert_eq!(cache.len(), 2);
+
+    let mut second = TextSystem::default();
+    second.masks.offered = Some(Arc::new(cache));
+    assert_eq!(read_slot(&mut second, 0.5), half);
+    assert_eq!(read_slot(&mut second, 2.0), two);
+}
+
+/// A cache file made of `count` table entries and `data` bytes, under a build's stamp.
+fn cache_bytes(stamp: u64, count: u32, table: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut b = MAGIC.to_vec();
+    b.extend_from_slice(&FORMAT.to_le_bytes());
+    b.extend_from_slice(&stamp.to_le_bytes());
+    b.extend_from_slice(&count.to_le_bytes());
+    b.extend_from_slice(table);
+    b.extend_from_slice(data);
+    b
+}
+
+#[test]
+fn a_cache_entry_larger_than_the_file_is_no_cache() {
+    let mut entry = [0u8; ENTRY_BYTES];
+    entry[KEY_BYTES..KEY_BYTES + 4].copy_from_slice(&0x3fff_ffffu32.to_le_bytes()); // width
+    entry[KEY_BYTES + 4..KEY_BYTES + 8].copy_from_slice(&u32::MAX.to_le_bytes()); // height
+    let bytes = cache_bytes(7, 1, &entry, &[]);
+    assert!(decode(&bytes, Some(7)).is_none(), "w * h overflows the texel count");
+}
+
+#[test]
+fn a_cache_entry_count_larger_than_the_file_is_no_cache() {
+    let bytes = cache_bytes(7, u32::MAX, &[0u8; ENTRY_BYTES], &[]);
+    assert!(decode(&bytes, Some(7)).is_none(), "the table would run past the bytes");
+}
+
+#[test]
+fn a_cache_mask_bigger_than_an_atlas_page_is_no_cache() {
+    let mut entry = [0u8; ENTRY_BYTES];
+    entry[KEY_BYTES..KEY_BYTES + 4].copy_from_slice(&65_536u32.to_le_bytes()); // width
+    entry[KEY_BYTES + 4..KEY_BYTES + 8].copy_from_slice(&65_536u32.to_le_bytes()); // height
+    let bytes = cache_bytes(7, 1, &entry, &[]);
+    assert!(decode(&bytes, Some(7)).is_none(), "no mask is larger than a page");
+}
+
+#[test]
+fn blank_entries_count_toward_snapshot_budget() {
+    let icons: Vec<(StableKey, Item)> = (0..25_000u32)
+        .map(|i| {
+            let key = StableKey {
+                font: ICON_FONT,
+                index: 0,
+                glyph: i,
+                size: 16,
+                coords: u64::from(i),
+                dilation: 0,
+                subpx: 0,
+                subpy: 0,
+                apple: 0,
+                skew: 0,
+                bold: false,
+                color: false,
+            };
+            (key, Item::Blank)
+        })
+        .collect();
+    let snap = Snapshot {
+        stamp: 11,
+        items: Vec::new(),
+        icons,
+        fills: Vec::new(),
+        store: None,
+        fonts: FxHashMap::default(),
+        earlier: None,
+    };
+    let encoded = snap.encode();
+    let header_bytes = MAGIC.len() + 16;
+    assert!(
+        encoded.len() <= header_bytes + BUDGET,
+        "blank entries pushed encoded snapshot ({}) past header + BUDGET ({})",
+        encoded.len(),
+        header_bytes + BUDGET,
+    );
+    let cache = decode(&encoded, Some(11)).expect("valid bounded cache");
+    assert_eq!(cache.len(), BUDGET / ENTRY_BYTES);
 }

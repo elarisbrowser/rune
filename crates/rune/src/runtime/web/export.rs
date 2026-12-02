@@ -117,8 +117,10 @@ impl RuntimeCore {
         } else {
             "div"
         };
-        if matches!(tag, "a" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") || roles::container_tag(n.role).is_some() {
-            if let Some(id) = anchor_id(n.key.as_deref()) { write!(attrs, " id=\"{id}\"").ok(); }
+        if (matches!(tag, "a" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") || roles::container_tag(n.role).is_some())
+            && let Some(id) = anchor_id(n.key.as_deref())
+        {
+            write!(attrs, " id=\"{id}\"").ok();
         }
         if let Some(start) = list_start.filter(|&s| s != 1) { write!(attrs, " start=\"{start}\"").ok(); }
         let mut has_aria_role = false;
@@ -127,10 +129,14 @@ impl RuntimeCore {
             has_aria_role = true;
         }
         if let Some(h) = &href { write!(attrs, " href=\"{}\"", escape(h)).ok(); }
+        let help_label = label.is_none()
+            .then(|| self.a11y_help_name(i))
+            .flatten();
         if let Some(url) = pixels_url {
             let [x0, y0, x1, y1] = n.target;
+            let alt = label.or(help_label.as_deref()).unwrap_or("");
             write!(attrs, " src=\"{}\" alt=\"{}\" width=\"{}\" height=\"{}\" decoding=\"async\"",
-                escape(url), escape(label.unwrap_or("")), (x1 - x0).round(), (y1 - y0).round()).ok();
+                escape(url), escape(alt), (x1 - x0).round(), (y1 - y0).round()).ok();
             // `page` adds `sizes`, which needs every width.
             if let Some(set) = pixels.and_then(|p| p.source_set()) { write!(attrs, " srcset=\"{}\"", escape(set)).ok(); }
             // Images below the first screen wait until the reader scrolls near them.
@@ -143,6 +149,22 @@ impl RuntimeCore {
                 ""
             };
             write!(attrs, "{role} aria-label=\"{}\"", escape(l)).ok();
+        } else if let Some(h) = help_label.as_deref().filter(|_| {
+            n.text.is_none()
+                && (tag == "a"
+                    || n.role == "button"
+                    || matches!(n.role, "image" | "img")
+                    || n.role == "progressbar"
+                    || roles::web_control_role(n.role).is_some())
+                && self.descendant_label(i, self.subtree_end(i)).is_empty()
+        }) {
+            let role = if matches!(n.role, "image" | "img") {
+                has_aria_role = true;
+                " role=\"img\""
+            } else {
+                ""
+            };
+            write!(attrs, "{role} aria-label=\"{}\"", escape(h)).ok();
         }
         if !n.a11y.hidden && let Some(rd) = self.a11y_role_description(i) {
             let implicit_role = !matches!(tag, "div" | "span");
@@ -169,6 +191,11 @@ impl RuntimeCore {
         }
         if !n.a11y.hidden && let Some(cur) = n.a11y.more.as_deref().and_then(|m| m.current) {
             write!(attrs, " aria-current=\"{}\"", cur.as_aria()).ok();
+        }
+        if !n.a11y.hidden
+            && let Some(ti) = n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty())
+        {
+            write!(attrs, " {}=\"{}\"", self.test_id_attribute(), escape(ti)).ok();
         }
         if n.a11y.hidden || n.role == "list-marker" { attrs.push_str(" aria-hidden=\"true\""); }
         let mut decls = css::layout(&self.commit.layout.style(n.taffy).to_style(), i == 0);

@@ -19,13 +19,18 @@ mod open_url;
 mod overlay;
 mod platform;
 mod popup_menu;
+mod power;
 mod quit;
+mod session_lock;
 mod shortcuts;
 mod states;
 mod system_material;
+#[cfg(all(test, target_os = "macos"))]
+mod testing;
 mod web_image;
 mod window;
 
+pub mod app_drag;
 pub mod clipboard;
 pub mod compose;
 pub mod credentials;
@@ -36,12 +41,16 @@ pub mod file_dialog;
 pub mod hot;
 pub mod jump_list;
 pub mod labels;
+pub mod login_item;
 pub mod memo;
+pub mod message_dialog;
 pub mod motion_gate;
 pub mod playground;
+pub mod print;
 pub mod render;
 pub mod rewind;
 pub mod runtime;
+pub mod spotlight;
 pub mod taskbar;
 pub mod text;
 pub mod tooling;
@@ -69,9 +78,25 @@ pub use app::CloseResponse;
 pub use app::{CloseRequestHook, CloseRequestOutput};
 pub use app::GpuFallback;
 pub use app::GpuFallbackStage;
+pub use app::IslandHandle;
 pub use app::QuitResponse;
+pub use app::WebIsland;
+pub use app_drag::ActiveAppDragInfo;
+pub use app_drag::AppDragId;
+pub use app_drag::AppDragPreview;
+pub use app_drag::DragPayload;
+pub use app_drag::PayloadDragOutcome;
+pub use app_drag::PayloadHover;
+pub use app_drag::PayloadHoverPhase;
 pub use audio::AudioBackend;
 pub use audio::AudioEvent;
+pub use audio::AudioInputCallback;
+pub use audio::AudioInputConfig;
+pub use audio::AudioInputDevice;
+pub use audio::AudioInputError;
+pub use audio::AudioInputFeeder;
+pub use audio::AudioInputState;
+pub use audio::AudioInputStream;
 pub use audio::AudioOutput;
 pub use audio::AudioOutputError;
 pub use audio::AudioOutputSpec;
@@ -79,8 +104,10 @@ pub use audio::AudioOutputState;
 pub use audio::AudioPosition;
 pub use audio::AudioPushError;
 pub use audio::SampleFormat;
+pub use audio::list_audio_input_devices;
 pub use clipboard::ClipboardContent;
 pub use clipboard::ClipboardImage;
+pub use clipboard::ClipboardOffer;
 pub use clipboard::ClipboardWrite;
 pub use clipboard::CopyError;
 pub use clipboard::CopyImageError;
@@ -95,6 +122,7 @@ pub use color::oklcha_wide;
 pub use compose::Compositor;
 pub use compose::EffectSlot;
 pub use compose::Frame;
+pub use compose::GpuHandle;
 pub use drag_out::DragImage;
 pub use drag_out::DragItem;
 pub use drag_out::DragOperation;
@@ -103,10 +131,15 @@ pub use drag_out::DragOutcome;
 pub use edit::Block;
 pub use edit::Caret;
 pub use edit::Clause;
+pub use edit::CodeBlockStyle;
+pub use edit::DisplayMap;
+pub use edit::DisplaySpan;
 pub use edit::Ime;
 pub use edit::Key;
 pub use edit::KeyEvent;
+pub use edit::KeyModifierState;
 pub use edit::KeySide;
+pub use edit::MAX_HEADING_LEVEL;
 pub use edit::MAX_LIST_LEVEL;
 pub use edit::Mark;
 pub use edit::MarkRange;
@@ -131,13 +164,21 @@ pub use el::DropDescriptionKind;
 pub use el::DropFeedback;
 pub use el::DropInfo;
 pub use el::El;
+pub use el::ElementShader;
+pub use el::FileDragId;
 pub use el::GridRow;
+pub use el::GridTrack;
 pub use el::GrowthSpec;
 pub use el::HasPopup;
-pub use el::{InlineIcon, InlineImage};
+pub use el::HelpKey;
+pub use el::ImePurpose;
+pub use el::InlineIcon;
+pub use el::InlineImage;
 pub use el::InputMode;
 pub use el::LineFill;
 pub use el::LiveRegion;
+pub use el::MAX_SHADER_UNIFORM_BYTES;
+pub use el::MAX_SHADER_UNIFORM_FLOATS;
 pub use el::OptionAsAlt;
 pub use el::Orientation;
 pub use el::Outline;
@@ -151,10 +192,15 @@ pub use el::RadialRadius;
 pub use el::ScrollFade;
 pub use el::ScrollSpec;
 pub use el::SelectionStyle;
+pub use el::ShaderSpec;
+pub use el::ShaderUniforms;
 pub use el::Shadow;
 pub use el::Shell;
 pub use el::Side;
 pub use el::SwipeEdge;
+pub use el::TextGeometryLine;
+pub use el::TextShadow;
+pub use el::TextStroke;
 pub use el::Tx;
 pub use el::VirtualItems;
 pub use el::anchor_rect;
@@ -190,19 +236,24 @@ pub use file_dialog::FileHandleProvider;
 pub use file_dialog::FileHandleResult;
 pub use file_dialog::FileHandlesResult;
 pub use file_dialog::ScriptedFileDialog;
+pub use frame::capture::CaptureError;
+pub use frame::capture::FramePixels;
 pub use frame::encoded::FrameEncoded;
 pub use frame::encoded::FrameOutcome;
 pub use frame::presented::FramePresented;
 #[cfg(feature = "frame-profile")]
 #[doc(hidden)]
 pub use frame::profile::PHASES;
+pub use frame::profile::ThreadCpuMark;
 #[cfg(feature = "frame-profile")]
 #[doc(hidden)]
 pub use frame::profile::take_frame_phases;
+pub use frame::profile::thread_cpu_mark;
 #[cfg(feature = "frame-profile")]
 #[doc(hidden)]
 pub use frame::profile::thread_cpu_ms;
-pub use frame::profile::{ThreadCpuMark, thread_cpu_mark, thread_cpu_ns, thread_cpu_since};
+pub use frame::profile::thread_cpu_ns;
+pub use frame::profile::thread_cpu_since;
 pub use frame::stage::FrameStage;
 pub use frame::stage::FrameStageEvent;
 pub use frame::stage::StageBoundary;
@@ -218,6 +269,7 @@ pub use gpu::memory::GpuMemoryPolicy;
 #[doc(hidden)]
 pub use gpu::metal::bench::dispatch_overhead as __metal_dispatch_overhead;
 pub use gpu::springs as gpu_springs;
+pub use gradient::Gradient;
 pub use growth::GROWTH;
 pub use growth::StreamEdge;
 pub use growth::edge;
@@ -242,8 +294,13 @@ pub use input::chord::ChordKey;
 pub use input::chord::ChordMod;
 pub use input::chord::KeyPlatform;
 pub use input::chord::Keybind;
+pub use input::key_table::dom_key;
+pub use input::key_table::key_from_dom;
 pub use input::physical_input::PhysicalInput;
+pub use input::pointer_input::PointerButtonEvent;
+pub use input::pointer_input::PointerGrab;
 pub use input::pointer_input::PointerInput;
+pub use input::pointer_input::PointerMode;
 pub use input::pointer_input::WheelDelta;
 pub use input::time::last_input;
 pub use jump_list::JumpItem;
@@ -255,9 +312,19 @@ pub use latest::Latest;
 pub use live::Live;
 pub use live::LiveText;
 pub use live::Tween;
+pub use login_item::LoginItemError;
+pub use login_item::LoginItemOptions;
+pub use login_item::LoginItemStatus;
+pub use login_item::login_item_status;
+pub use login_item::set_login_item;
 pub use memo::memo;
 pub use memo::region;
 pub use memo::region_with;
+pub use message_dialog::MessageButton;
+pub use message_dialog::MessageButtonRole;
+pub use message_dialog::MessageDialog;
+pub use message_dialog::MessageKind;
+pub use message_dialog::MessageResult;
 pub use native_menu::MenuError;
 pub use native_menu::MenuItem;
 pub use native_surface::NativeSurface;
@@ -266,7 +333,7 @@ pub use open_path::OpenPathError;
 pub use open_path::PathAction;
 pub use open_path::PathRequest;
 pub use open_url::OpenUrlError;
-pub use platform::preferences::{Appearance, last_appearance};
+pub use open_url::instance::LaunchArgs;
 pub use open_url::instance::release_instance;
 pub use open_url::instance::single_instance;
 pub use open_url::instance::url_schemes;
@@ -281,6 +348,7 @@ pub use overlay::options::DisplayId;
 pub use overlay::options::DisplayTarget;
 pub use overlay::options::KeyPolicy;
 pub use overlay::options::NativeDisplayId;
+pub use overlay::options::OutsideArea;
 pub use overlay::options::OverlayCapabilities;
 pub use overlay::options::OverlayCreated;
 pub use overlay::options::OverlayInput;
@@ -290,7 +358,10 @@ pub use overlay::options::NativePopover;
 pub use overlay::options::PopoverEdge;
 pub use overlay::options::OverlayPlacement;
 pub use overlay::options::OverlaySupport;
+pub use overlay::options::WaylandSurface;
 pub use overlay::sizing::ContentSizing;
+pub use overlay::wayland_layer::ExclusiveZone;
+pub use overlay::wayland_layer::WaylandLayer;
 pub use pixels::Pixels;
 pub use platform::accent::SystemAccent;
 pub use platform::accent::system_accent;
@@ -307,13 +378,18 @@ pub use platform::desktop_settings::DesktopSettingWatch;
 pub use platform::desktop_settings::desktop_setting;
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 pub use platform::embed;
+#[cfg(target_os = "ios")]
+pub use platform::ios;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use platform::macos::appearance as macos_appearance;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use platform::macos::panel_bridge as macos_panel_bridge;
+pub use platform::preferences::Appearance;
 pub use platform::preferences::SystemContrast;
+pub use platform::preferences::last_appearance;
+pub use platform::preferences::leave_preferences_to_app;
 pub use platform::scroll_bars::ScrollBars;
 #[doc(hidden)]
 pub use platform::scroll_bars::current_runtime_id;
@@ -341,12 +417,31 @@ pub use popup_menu::PopupMenuError;
 pub use popup_menu::PopupMenuRequest;
 pub use popup_menu::PopupMenuStyle;
 pub use popup_menu::popup_menu_supported;
+pub use power::PowerEvent;
+pub use print::PageOrientation;
+pub use print::PaperSize;
+pub use print::PrintError;
+pub use print::PrintJob;
+pub use print::PrintMargins;
+pub use print::PrintOptions;
+pub use print::PrintOutcome;
+pub use print::PrintPage;
+pub use print::PrintResult;
+pub use print::PrintSource;
+pub use print::encode_pages_to_pdf;
+pub use print::print_pages;
+pub use print::print_pdf;
+pub use print::print_pixels;
+pub use print::print_supported;
+pub use quit::QuitReason;
 #[cfg(not(target_arch = "wasm32"))]
 pub use quit::exit_deadline;
 pub use quit::fast_exit;
 pub use quit::orderly_exit;
+pub use quit::quit_reason;
 pub use quit::quitting;
 pub use quit::set_guard as set_quit_guard;
+pub use quit::session_ending;
 pub use recorder::FakeMicrophone;
 pub use recorder::Level;
 pub use recorder::MicPermission;
@@ -354,6 +449,8 @@ pub use recorder::RecordFormat;
 pub use recorder::Recorder;
 pub use recorder::RecorderState;
 pub use recorder::Recording;
+pub use render::ELEMENT_SHADER_PRELUDE_WGSL;
+pub use render::Gpu;
 pub use render::GpuLossPolicy;
 pub use render::MAX_BACKDROP_BLURS;
 pub use render::PrewarmEffects;
@@ -362,13 +459,16 @@ pub use render::gpu_events::GpuEvent;
 pub use render::gpu_events::on_gpu;
 pub use render::prewarm_gpu;
 pub use render::prewarm_gpu_on;
+pub use render::prewarm_gpu_with;
 pub use render::set_gpu_memory_policy;
+pub use render::shutdown_gpu;
 pub use render::warm_gpu;
 pub use render::warm_gpu_cache;
 pub use render::warm_gpu_with;
 pub use rune_core::color;
 pub use rune_core::dirs;
 pub use rune_core::env;
+pub use rune_core::gradient;
 pub use rune_core::growth;
 pub use rune_core::latest;
 pub use rune_core::live;
@@ -376,6 +476,7 @@ pub use rune_core::machine;
 pub use rune_core::marks;
 pub use rune_core::prefs;
 pub use rune_core::shape;
+pub use rune_core::sync;
 pub use rune_core::task;
 pub use rune_core::theme;
 pub use rune_core::time;
@@ -386,6 +487,9 @@ pub use rune_image as image;
 pub use rune_media::native_surface;
 pub use rune_motion::Anim;
 pub use rune_motion::AnimExt;
+pub use rune_motion::AnimLoop;
+pub use rune_motion::AnimPlayback;
+pub use rune_motion::AnimRate;
 pub use rune_motion::Beat;
 pub use rune_motion::Blend;
 pub use rune_motion::Clock;
@@ -401,9 +505,13 @@ pub use rune_motion::LoopSpec;
 pub use rune_motion::ManualClock;
 pub use rune_motion::NodeId;
 pub use rune_motion::Phase as PresencePhase;
+pub use rune_motion::PlaybackClock;
+pub use rune_motion::PlaybackSample;
 pub use rune_motion::Presented;
 pub use rune_motion::Reveal;
 pub use rune_motion::Sequence;
+pub use rune_motion::ShadowBeat;
+pub use rune_motion::ShadowSequence;
 pub use rune_motion::Spring;
 pub use rune_motion::SpringPair;
 pub use rune_motion::Stagger;
@@ -422,6 +530,8 @@ pub use runtime::ImageMenu;
 pub use runtime::LayoutSeed;
 pub use runtime::MatchedHandover;
 pub use runtime::MotionElement;
+pub use runtime::PanicPhase;
+pub use runtime::PanicReport;
 pub use runtime::Pick;
 pub use runtime::Picked;
 pub use runtime::Pose;
@@ -435,6 +545,7 @@ pub use runtime::TextSelection;
 pub use runtime::TitlebarAction;
 pub use runtime::TouchPhase;
 pub use runtime::Waker;
+pub use runtime::WheelCurve;
 #[doc(hidden)]
 pub use runtime::child_path;
 pub use runtime::commit_generation;
@@ -444,17 +555,33 @@ pub use runtime::path_segment;
 pub use runtime::register_thread_rest_hook;
 #[doc(hidden)]
 pub use runtime::scroll_watch_state;
+pub use session_lock::SessionLockEvent;
+pub use session_lock::SessionLockHandle;
+pub use session_lock::session_lock_supported;
 pub use shape::Area;
 pub use shape::FillRule;
+pub use shape::Gradient as ShapeGradient;
 pub use shape::LineCap;
 pub use shape::Path;
 pub use shape::Shape;
+pub use shortcuts::DEFAULT_DOUBLE_PRESS_INTERVAL;
+pub use shortcuts::DoublePress;
+pub use shortcuts::GlobalShortcutEvent;
 pub use shortcuts::PhysicalKeyCode;
 pub use shortcuts::Shortcut;
 pub use shortcuts::ShortcutError;
 pub use shortcuts::ShortcutId;
+pub use shortcuts::ShortcutModifier;
+pub use shortcuts::ShortcutPhase;
 pub use shortcuts::modifier_keycaps;
 pub use system_material::GlassLook;
+pub use spotlight::SpotlightError;
+pub use spotlight::SpotlightItem;
+pub use spotlight::spotlight_available;
+pub use spotlight::spotlight_delete;
+pub use spotlight::spotlight_delete_all;
+pub use spotlight::spotlight_delete_domain;
+pub use spotlight::spotlight_index;
 pub use system_material::MAX_NATIVE_MATERIALS;
 pub use system_material::MaterialDraw;
 pub use system_material::MaterialFrame;
@@ -469,9 +596,12 @@ pub use text::InlineBox;
 pub use text::Link;
 pub use text::LinkPaint;
 pub use text::PositionedText;
+pub use text::ScriptTag;
 pub use text::SmoothingSupport;
 pub use text::Span;
 pub use text::SpanBox;
+pub use text::SpanFamily;
+pub use text::SpanStyle;
 pub use text::TextCase;
 pub use text::TextHighlight;
 pub use theme::Theme;
@@ -517,9 +647,13 @@ pub use video::Thumbnails;
 pub use video::Video;
 pub use web_image::WebImageClip;
 pub use web_image::WebImageDraw;
+/// `wgpu` types for [`Compositor`], [`Frame`] and [`GpuHandle`], so compositors stay on the same
+/// `wgpu` version and features Rune built with.
+pub use wgpu;
 pub use window::ColorScheme;
 pub use window::CpuFirst;
 pub use window::KeyboardDispatch;
+pub use window::PointerDispatch;
 pub use window::ResizeSync;
 pub use window::WindowBackdrop;
 pub use window::WindowHandle;
@@ -544,7 +678,11 @@ pub use windows::MacColorSpace;
 pub use windows::MacWindowOptions;
 pub use windows::ResizeAnchor;
 pub use windows::ResizeEdge;
+pub use windows::ResizeEdges;
 pub use windows::RunOptions;
+pub use windows::SharedWindowSpec;
+pub use windows::TransientOutcome;
+pub use windows::TransientParent;
 pub use windows::WindowOptions;
 pub use windows::WindowPlacement;
 pub use windows::WindowSpec;
@@ -605,4 +743,67 @@ pub(crate) fn with_scene_clock<T>(clock: SceneClock, f: impl FnOnce() -> T) -> T
 
     let _restore = Restore(SCENE_CLOCK.replace(clock));
     f()
+}
+
+/// Hover and keyboard focus recorded during a scene fn (`AppSpec::scenes`, `AppSpec::init`,
+/// `AppSpec::setup`, or a Playground story) via [`scene_hover`] and [`scene_focus`], applied
+/// after initial layout and before snapshot capture.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SceneSetup {
+    pub(crate) hover: Option<String>,
+    pub(crate) focus: Option<(String, bool)>,
+}
+
+impl SceneSetup {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.hover.is_none() && self.focus.is_none()
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        if other.hover.is_some() { self.hover = other.hover; }
+        if other.focus.is_some() { self.focus = other.focus; }
+    }
+}
+
+thread_local! {
+    static SCENE_SETUP: std::cell::RefCell<SceneSetup> = const {
+        std::cell::RefCell::new(SceneSetup { hover: None, focus: None })
+    };
+}
+
+/// Place the pointer at the shown centre of the element keyed `key` once the scene lays out,
+/// settling hover tracks, hover groups and `on_hover_change` before frame 0 renders or snaps.
+///
+/// Callable from scene fns (`AppSpec::scenes`, `rune-register`, `Playground`), `AppSpec::init`
+/// and `AppSpec::setup`; a later call replaces an earlier one. Does nothing if no shown
+/// element matches `key`.
+pub fn scene_hover(key: impl Into<String>) {
+    SCENE_SETUP.with(|cell| cell.borrow_mut().hover = Some(key.into()));
+}
+
+/// Focus the element keyed `key` (or its first focusable child or inline link, as
+/// [`Tx::focus`]) once the scene lays out, showing its focus ring when `ring` is `true`.
+///
+/// Callable from scene fns (`AppSpec::scenes`, `rune-register`, `Playground`), `AppSpec::init`
+/// and `AppSpec::setup`; a later call replaces an earlier one. Does nothing if no shown,
+/// focusable element matches `key`.
+pub fn scene_focus(key: impl Into<String>, ring: bool) {
+    SCENE_SETUP.with(|cell| cell.borrow_mut().focus = Some((key.into(), ring)));
+}
+
+/// Runs `f` (a scene fn, `init`, `setup`, or Playground story) with a fresh scene setup buffer
+/// and returns its result alongside any [`scene_hover`] / [`scene_focus`] calls it recorded.
+pub(crate) fn with_scene_setup<T>(f: impl FnOnce() -> T) -> (T, SceneSetup) {
+    struct Restore(SceneSetup);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SCENE_SETUP.with(|cell| *cell.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+
+    let prev = SCENE_SETUP.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    let _restore = Restore(prev);
+    let out = f();
+    let setup = SCENE_SETUP.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    (out, setup)
 }

@@ -108,6 +108,7 @@ impl Clip {
         let c = self.rect;
         let hard = [p[0] - c[0], p[1] - c[1], c[2] - p[0], c[3] - p[1]];
         let mut alpha = 1.0;
+        #[allow(clippy::needless_range_loop, reason = "one index reads four parallel edge channels together")]
         for edge in 0..4 {
             let (f, o, is_stops) = (self.fade[edge], self.offset[edge], self.is_stops[edge]);
             let a = if o >= 1.0 {
@@ -180,7 +181,7 @@ fn shadow(p: [f32; 2], half: [f32; 2], sigma: f32, radii: [f32; 4]) -> f32 {
         return SHADOW_INSIDE;
     }
     let (lo, hi) = (p[1] - half[1], p[1] + half[1]);
-    if !(lo <= hi) || !lo.is_finite() || !hi.is_finite() { return 0.0; }
+    if lo > hi || !lo.is_finite() || !hi.is_finite() { return 0.0; }
     let start = (-shader_consts::SHADOW_WINDOW_SIGMA * sigma).clamp(lo, hi);
     let end = (shader_consts::SHADOW_WINDOW_SIGMA * sigma).clamp(lo, hi);
     let step = (end - start) / shader_consts::SHADOW_SAMPLES as f32;
@@ -259,7 +260,7 @@ pub(super) fn shadow_row(i: &Instance, py: f32) -> ShadowRow {
     let radii = shadow_radii(i, half);
     let corner = radii[0].max(radii[1]).max(radii[2]).max(radii[3]);
     let (lo, hi) = (y - half[1], y + half[1]);
-    if !(lo <= hi) || !lo.is_finite() || !hi.is_finite() {
+    if lo > hi || !lo.is_finite() || !hi.is_finite() {
         return ShadowRow { y, py, samples: [(0.0, 0.0, 0.0); shader_consts::SHADOW_SAMPLES], step: 0.0, half: [0.0, 0.0], sigma, corner: 0.0, k: 0.0, mid: (-1.0, 0.0) };
     }
     let start = (-shader_consts::SHADOW_WINDOW_SIGMA * sigma).clamp(lo, hi);
@@ -518,7 +519,7 @@ pub(super) fn boxes(i: &Instance, kind: Kind, p: [f32; 2]) -> [f32; 4] {
     }
 }
 
-/// `KIND_RADIAL` at `p`: a radial or angled linear stop segment. `inside` says `p` is where the
+/// `KIND_RADIAL` at `p`: a radial, conic or angled linear stop segment. `inside` says `p` is where the
 /// rounded rect covers the pixel whole, so its distance needn't be taken (its coverage is 1).
 pub(super) fn radial(i: &Instance, p: [f32; 2], inside: bool) -> [f32; 4] {
     let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
@@ -534,6 +535,11 @@ pub(super) fn radial(i: &Instance, p: [f32; 2], inside: bool) -> [f32; 4] {
     let t = if i.uv[2] > 0.0 {
         let (dx, dy) = ((p[0] - i.rect[0] - i.uv[0]) / i.uv[2], (p[1] - i.rect[1] - i.uv[1]) / i.uv[3]);
         (dx * dx + dy * dy).sqrt()
+    } else if i.uv[2] < 0.0 {
+        let (dx, dy) = (p[0] - i.rect[0] - i.uv[0], p[1] - i.rect[1] - i.uv[1]);
+        let a = if dx != 0.0 || dy != 0.0 { dx.atan2(-dy) } else { 0.0 } - i.uv[3];
+        let turn = a * (1.0 / std::f32::consts::TAU);
+        turn - turn.floor()
     } else {
         0.5 + (q[0] * i.uv[0] + q[1] * i.uv[1])
     };
@@ -548,7 +554,7 @@ pub(super) fn radial(i: &Instance, p: [f32; 2], inside: bool) -> [f32; 4] {
 /// segment's open stops: `t` is linear along the row, so both ends on one side means every
 /// pixel between is.
 pub(super) fn linear_row_outside(i: &Instance, py: f32, x0: f32, x1: f32) -> bool {
-    if i.uv[2] > 0.0 { return false; }
+    if i.uv[2] != 0.0 { return false; }
     let (cx, cy) = (i.rect[0] + i.rect[2] * 0.5, i.rect[1] + i.rect[3] * 0.5);
     let t = |px: f32| 0.5 + ((px - cx) * i.uv[0] + (py - cy) * i.uv[1]);
     let (ta, tb) = (t(x0), t(x1));

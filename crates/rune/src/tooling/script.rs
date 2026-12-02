@@ -16,13 +16,57 @@ pub(crate) fn paste_content(e: &Value) -> crate::ClipboardContent {
     content
 }
 
+/// The longest moment a script may name: a day. A finite `1e300` would otherwise reach a
+/// `Duration::from_secs_f64` or ask for an unbounded run.
+const MAX_SCRIPT_SECS: f64 = 86_400.0;
+
 pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
     let Value::Array(items) = list else { die("script must be an array of events or {\"events\": [...]}") };
     let mut out = Vec::new();
     for e in items {
         let t = e["t"].as_f64().unwrap_or(0.0);
+        if !(t.is_finite() && (0.0..=MAX_SCRIPT_SECS).contains(&t)) {
+            die(&format!("a script event's \"t\" must be between 0 and {MAX_SCRIPT_SECS} seconds: {t}"));
+        }
+        if let Some(raw_window) = e.get("window") && !raw_window.is_null() {
+            let key = raw_window
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| die("a script event's \"window\" must be a non-empty window key string"));
+            out.push(Ev { t, kind: Kind::SelectWindow(key.to_owned()), pos: Pos::Rel(0.0, 0.0) });
+            let is_switch_only = e.as_object().is_some_and(|obj| {
+                obj.keys().all(|k| k == "t" || k == "window" || (k == "type" && obj[k] == "window"))
+            });
+            if is_switch_only {
+                continue;
+            }
+        }
+        if e["type"] == "window" {
+            let key = e["window"]
+                .as_str()
+                .or_else(|| e["key"].as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| die("a \"window\" event needs a non-empty \"window\" or \"key\""));
+            out.push(Ev { t, kind: Kind::SelectWindow(key.to_owned()), pos: Pos::Rel(0.0, 0.0) });
+            continue;
+        }
         if let Some(focused) = e["focus"].as_bool() {
             out.push(Ev { t, kind: Kind::Focus(focused), pos: Pos::Rel(0.0, 0.0) });
+            continue;
+        }
+        if let Some(raw_key) = e.get("focus_key") && !raw_key.is_null() {
+            let key = raw_key
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| die("a script event's \"focus_key\" must be a non-empty element key string"));
+            let ring = match e.get("ring") {
+                None | Some(Value::Null) => true,
+                Some(v) => v.as_bool().unwrap_or_else(|| die("a script event's \"ring\" must be a boolean")),
+            };
+            if let Some(wait_s) = parse_wait_s(e.get("wait_s")) {
+                out.push(Ev { t, kind: Kind::AwaitKey { key: key.to_owned(), wait_s }, pos: Pos::Rel(0.0, 0.0) });
+            }
+            out.push(Ev { t, kind: Kind::FocusKey { key: key.to_owned(), ring }, pos: Pos::Rel(0.0, 0.0) });
             continue;
         }
         if let Some(item) = e["menu"].as_str() {
@@ -33,13 +77,40 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
             out.push(Ev { t, kind: Kind::Reopen, pos: Pos::Rel(0.0, 0.0) });
             continue;
         }
+        if let Some(power) = e["power"].as_str() {
+            let event = match power {
+                "sleep" | "will-sleep" | "will_sleep" => crate::PowerEvent::WillSleep,
+                "wake" | "did-wake" | "did_wake" => crate::PowerEvent::DidWake {
+                    user: e["user"].as_bool().unwrap_or(true),
+                },
+                "dark-wake" | "dark_wake" => crate::PowerEvent::DidWake { user: false },
+                "lock" | "screen-locked" | "screen_locked" => crate::PowerEvent::ScreenLocked,
+                "unlock" | "screen-unlocked" | "screen_unlocked" => crate::PowerEvent::ScreenUnlocked,
+                other => die(&format!("unknown power event {other:?}; expected sleep, wake, dark-wake, lock, or unlock")),
+            };
+            out.push(Ev { t, kind: Kind::Power(event), pos: Pos::Rel(0.0, 0.0) });
+            continue;
+        }
         if e["close_request"].as_bool() == Some(true) {
             out.push(Ev { t, kind: Kind::CloseRequest, pos: Pos::Rel(0.0, 0.0) });
             continue;
         }
-        if e["quit_request"].as_bool() == Some(true) {
-            out.push(Ev { t, kind: Kind::QuitRequest, pos: Pos::Rel(0.0, 0.0) });
-            continue;
+        if let Some(qr) = e.get("quit_request") {
+            let parse_reason = |s: &str| match s {
+                "user" => crate::QuitReason::User,
+                "session_end" | "session-end" => crate::QuitReason::SessionEnd,
+                "unknown" => crate::QuitReason::Unknown,
+                other => die(&format!("unknown quit_request reason {other:?}; expected user, session_end, or unknown")),
+            };
+            if qr.as_bool() == Some(true) {
+                let reason = e["reason"].as_str().map(parse_reason);
+                out.push(Ev { t, kind: Kind::QuitRequest(reason), pos: Pos::Rel(0.0, 0.0) });
+                continue;
+            }
+            if let Some(s) = qr.as_str() {
+                out.push(Ev { t, kind: Kind::QuitRequest(Some(parse_reason(s))), pos: Pos::Rel(0.0, 0.0) });
+                continue;
+            }
         }
         if let Some(url) = e["open_url"].as_str() {
             out.push(Ev { t, kind: Kind::OpenUrl(url.into()), pos: Pos::Rel(0.0, 0.0) });
@@ -167,17 +238,17 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
             "secondary-up" => out.push(Ev { t, kind: Kind::SecondaryUp, pos }),
             "secondary-click" => {
                 out.push(Ev { t, kind: Kind::SecondaryDown, pos: pos.clone() });
-                out.push(Ev { t: t + e["hold"].as_f64().unwrap_or(0.08), kind: Kind::SecondaryUp, pos });
+                out.push(Ev { t: t + script_secs(&e, "hold", 0.08), kind: Kind::SecondaryUp, pos });
             }
             "tap" | "click" => {
                 out.push(Ev { t, kind: Kind::Move, pos: pos.clone() });
                 out.push(Ev { t, kind: down, pos });
-                out.push(Ev { t: t + e["hold"].as_f64().unwrap_or(0.08), kind: up, pos: Pos::Rel(0.0, 0.0) });
+                out.push(Ev { t: t + script_secs(&e, "hold", 0.08), kind: up, pos: Pos::Rel(0.0, 0.0) });
             }
             "double-click" | "double-tap" | "triple-click" => {
                 // Two (three) presses `gap` apart (default 0.15 s), inside the default double-click interval.
-                let hold = e["hold"].as_f64().unwrap_or(0.06);
-                let gap = e["gap"].as_f64().unwrap_or(0.15).max(hold + 0.01);
+                let hold = script_secs(&e, "hold", 0.06);
+                let gap = script_secs(&e, "gap", 0.15).max(hold + 0.01);
                 let presses = if ty == "triple-click" { 3 } else { 2 };
                 for start in (0..presses).map(|k| t + gap * k as f64) {
                     out.push(Ev { t: start, kind: Kind::Move, pos: pos.clone() });
@@ -186,27 +257,46 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
                 }
             }
             "drag" => {
+                let (dur, steps) = eased_input::gesture_steps(e["dur"].as_f64().unwrap_or(0.3), "drag")
+                    .unwrap_or_else(|why| die(&why));
+                let to = match e.get("to") {
+                    Some(v) if !v.is_null() => {
+                        if e.get("dx").is_some_and(|v| !v.is_null()) || e.get("dy").is_some_and(|v| !v.is_null()) {
+                            die("drag takes either \"to\" or \"dx\"/\"dy\", not both");
+                        }
+                        let key = v.as_str().filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| die("drag \"to\" must be a non-empty element key"));
+                        Some(key.to_owned())
+                    }
+                    _ => None,
+                };
                 let dx = e["dx"].as_f64().unwrap_or(0.0) as f32;
                 let dy = e["dy"].as_f64().unwrap_or(0.0) as f32;
-                let dur = e["dur"].as_f64().unwrap_or(0.3).max(0.01);
                 out.push(Ev { t, kind: Kind::Move, pos: pos.clone() });
                 out.push(Ev { t, kind: down, pos });
-                let steps = (dur * 120.0).ceil() as usize;
                 for s in 1..=steps {
                     let f = s as f32 / steps as f32;
                     // Ease in-out so the hand starts and stops gently.
                     let f = f * f * (3.0 - 2.0 * f);
+                    let step_pos = match &to {
+                        Some(key) => Pos::Toward(key.clone(), f),
+                        None => Pos::Rel(dx * f, dy * f),
+                    };
                     out.push(Ev {
                         t: t + dur * s as f64 / steps as f64,
                         kind: Kind::Move,
-                        pos: Pos::Rel(dx * f, dy * f),
+                        pos: step_pos,
                     });
                 }
-                out.push(Ev { t: t + dur + 0.02, kind: up, pos: Pos::Rel(dx, dy) });
+                let end_pos = match to {
+                    Some(key) => Pos::Toward(key, 1.0),
+                    None => Pos::Rel(dx, dy),
+                };
+                out.push(Ev { t: t + dur + 0.02, kind: up, pos: end_pos });
             }
             "type" => {
                 let text = e["text"].as_str().unwrap_or("");
-                let every = e["every"].as_f64().unwrap_or(0.035);
+                let every = script_secs(&e, "every", 0.035);
                 for (k, c) in text.chars().enumerate() {
                     let ev = KeyEvent { key: Key::Text(c.to_string()), mods: Mods::default() };
                     out.push(Ev { t: t + every * k as f64, kind: Kind::Key(ev, false), pos: Pos::Rel(0.0, 0.0) });
@@ -357,15 +447,35 @@ pub(crate) fn parse_files(e: &Value, t: f64, out: &mut Vec<Ev>) -> bool {
     }
     out.push(Ev { t, kind: Kind::Files(FileStep::Hover(paths.clone())), pos: pos.clone() });
     if drop {
-        let hover = spec["hover"].as_f64().unwrap_or(0.0).max(0.0);
+        let hover = script_secs(spec, "hover", 0.0);
         out.push(Ev { t: t + hover, kind: Kind::Files(FileStep::Drop(paths)), pos });
     }
     true
 }
 
+/// `at` plus `secs`, or why a script cannot wait that long: a wait is held to a duration and a
+/// deadline the clock can hold, so a parsed finite number such as 1e300 reports instead of
+/// panicking in the conversion.
+pub(super) fn wait_until(at: crate::time::Instant, secs: f64) -> Result<crate::time::Instant, String> {
+    std::time::Duration::try_from_secs_f64(secs.max(0.0))
+        .ok().and_then(|wait| at.checked_add(wait))
+        .ok_or_else(|| format!("wait_s {secs} s is beyond what this clock can wait"))
+}
+
+/// A script field holding seconds: finite, not negative and no longer than MAX_SCRIPT_SECS,
+/// or a message naming the field. A 1e300 would otherwise become an event time no clock can
+/// hold and no run can reach.
+fn script_secs(v: &Value, key: &str, default: f64) -> f64 {
+    let secs = v[key].as_f64().unwrap_or(default);
+    if !(secs.is_finite() && (0.0..=MAX_SCRIPT_SECS).contains(&secs)) {
+        die(&format!("a script's \"{key}\" must be between 0 and {MAX_SCRIPT_SECS} seconds: {secs}"));
+    }
+    secs
+}
+
 fn parse_wait_s(v: Option<&Value>) -> Option<f64> {
     let v = v.filter(|v| !v.is_null())?;
-    let wait_s = v.as_f64().filter(|w| w.is_finite() && *w >= 0.0)
-        .unwrap_or_else(|| die("wait_s must be a non-negative finite number of seconds"));
+    let wait_s = v.as_f64().filter(|w| w.is_finite() && (0.0..=MAX_SCRIPT_SECS).contains(w))
+        .unwrap_or_else(|| die(&format!("wait_s must be between 0 and {MAX_SCRIPT_SECS} seconds")));
     (wait_s > 0.0).then_some(wait_s)
 }

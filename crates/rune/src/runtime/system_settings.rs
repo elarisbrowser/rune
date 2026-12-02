@@ -139,6 +139,18 @@ impl window_requests::HostState {
     }
 
     #[inline]
+    pub(super) fn set_system_caret_blink(&mut self, timing: Option<crate::platform::caret_blink::CaretBlinkTiming>) -> bool {
+        if self.system_caret_blink == timing { return false; }
+        self.system_caret_blink = timing;
+        true
+    }
+
+    #[inline]
+    pub(crate) fn system_caret_blink(&self) -> Option<crate::platform::caret_blink::CaretBlinkTiming> {
+        self.system_caret_blink
+    }
+
+    #[inline]
     pub(super) fn set_system_text_scale(&mut self, scale: f32) -> bool {
         let clean = crate::platform::text_scale::sanitize(scale)
             .unwrap_or(crate::platform::text_scale::DEFAULT);
@@ -293,6 +305,16 @@ impl window_requests::HostState {
 }
 
 impl RuntimeCore {
+    /// Updates [`Cx::keep_awake`] and marks the view dirty when it changes; returns `true`
+    /// when the state changed.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn set_keep_awake(&mut self, keep_awake: bool) -> bool {
+        if self.host.keep_awake == keep_awake { return false; }
+        self.host.keep_awake = keep_awake;
+        self.commit.dirty = true;
+        true
+    }
+
     pub fn set_system_dark(&mut self, dark: bool) {
         if dark != self.env.system_dark {
             self.env.system_dark = dark;
@@ -307,7 +329,7 @@ impl RuntimeCore {
         if self.host.set_titlebar_inset(points) { self.commit.dirty = true; }
     }
 
-    /// What [`Cx::is_maximized`] reports. Native windows set it from confirmed OS window state
+    /// What [`Cx::is_maximized`] and [`Tx::window_maximized`] report. Native windows set it from confirmed OS window state
     /// on create, resize, scale change, and focus; a change re-runs the view and its memos.
     #[inline]
     pub fn set_maximized(&mut self, maximized: bool) {
@@ -359,10 +381,13 @@ impl RuntimeCore {
         if self.host.set_window_backdrop_supported_mask(mask) { self.commit.dirty = true; }
     }
 
-    /// What [`Cx::renderer_kind`] reports; a change re-runs the view and its memos.
+    /// What [`Cx::renderer_kind`] reports; a change re-runs the view and its memos. The image
+    /// atlas follows it: the CPU painter reads the atlas's own page copies (`Backing::Cpu`), which
+    /// the GPU drops (`Backing::Gpu`), so a window that falls back to the CPU gets them again.
     #[inline]
     pub fn set_renderer_kind(&mut self, kind: crate::RendererKind) {
         if self.host.set_renderer_kind(kind) { self.commit.dirty = true; }
+        self.images.set_backing(if kind.is_cpu() { crate::pixels::Backing::Cpu } else { crate::pixels::Backing::Gpu });
     }
 
     #[cfg_attr(not(any(all(target_os = "windows", feature = "windows-system-material"), test)), allow(dead_code))]
@@ -450,6 +475,21 @@ impl RuntimeCore {
     pub fn set_system_reduced_motion(&mut self, reduced: bool) -> bool {
         let changed = self.host.set_system_reduced_motion(reduced);
         if changed { self.commit.dirty = true; }
+        changed
+    }
+
+    /// Platform caret blink timing (on/off seconds), or `None` when OS disables blinking.
+    #[inline]
+    pub(crate) fn set_system_caret_blink(&mut self, timing: Option<crate::platform::caret_blink::CaretBlinkTiming>) -> bool {
+        let changed = self.host.set_system_caret_blink(timing);
+        if changed {
+            if timing.is_none() {
+                self.edit.caret_blink.deactivate();
+            }
+            if self.focused_input().is_some() || self.caret_browsing_focused_host().is_some() {
+                self.commit.dirty = true;
+            }
+        }
         changed
     }
 
@@ -621,7 +661,7 @@ impl RuntimeCore {
     /// or a ready touchscreen without a mouse). Updates the window's primary pointer on the initial
     /// sample or when the posture actually transitions, so focus changes on hybrid touchscreen
     /// laptops preserve live touch vs. mouse mode.
-    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    #[cfg(target_os = "windows")]
     #[inline]
     pub(crate) fn sync_system_tablet_mode(&mut self, tablet: bool) -> bool {
         let prev = self.host.system_tablet_mode;

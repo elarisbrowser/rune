@@ -1,3 +1,5 @@
+use objc2_metal::{MTLCounterSamplingPoint, MTLCounterSet, MTLDevice};
+
 use super::bench::{clear, gpu};
 use super::instance;
 
@@ -11,11 +13,27 @@ fn wgpu_metal() -> (wgpu::Device, wgpu::Queue) {
     pollster::block_on(adapter.request_device(&desc)).unwrap()
 }
 
-fn timed() -> (wgpu::Device, wgpu::Queue) {
+/// A Metal device with `TIMESTAMP_QUERY`, or `None` when the host Metal adapter does not support
+/// stage-boundary counter sampling or has no `timestamp` counter set (paravirtualized macOS CI
+/// GPUs, iOS simulator). Still fails if Metal reports both while `MetalAdapter::features` omits
+/// `TIMESTAMP_QUERY`.
+pub(super) fn timed() -> Option<(wgpu::Device, wgpu::Queue)> {
     let adapter = pollster::block_on(instance().request_adapter(&Default::default())).unwrap();
-    assert!(adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY), "Apple GPUs sample at stage boundaries");
+    if !adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        let Some(metal) = adapter.as_custom::<super::MetalAdapter>() else {
+            panic!("expected a Metal adapter");
+        };
+        let timestamps = metal.device.supportsCounterSampling(MTLCounterSamplingPoint::AtStageBoundary)
+            && metal.device.counterSets().is_some_and(|sets| sets.iter().any(|s| s.name().to_string() == "timestamp"));
+        assert!(
+            !timestamps,
+            "Metal device samples timestamps at stage boundaries but adapter omitted TIMESTAMP_QUERY",
+        );
+        eprintln!("skipped: adapter has no TIMESTAMP_QUERY ({:?})", adapter.get_info());
+        return None;
+    }
     let desc = wgpu::DeviceDescriptor { required_features: wgpu::Features::TIMESTAMP_QUERY, ..Default::default() };
-    pollster::block_on(adapter.request_device(&desc)).unwrap()
+    Some(pollster::block_on(adapter.request_device(&desc)).unwrap())
 }
 
 fn texture(device: &wgpu::Device, format: wgpu::TextureFormat, size: wgpu::Extent3d, mips: u32, usage: wgpu::TextureUsages) -> wgpu::Texture {
@@ -175,7 +193,7 @@ fn new_textures_read_as_zero() {
 #[test]
 #[cfg_attr(target_abi = "sim", ignore = "the iOS simulator samples no GPU counters")]
 fn passes_sample_timestamps_at_their_boundaries() {
-    let (device, queue) = timed();
+    let Some((device, queue)) = timed() else { return };
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(r#"
         @compute @workgroup_size(1) fn noop() {}
         @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -701,4 +719,65 @@ fn indirect_dispatch_validation_captures_errors() {
         let err = pollster::block_on(scope.pop());
         assert!(matches!(err, Some(wgpu::Error::Validation { .. })), "{label}: got {err:?}");
     }
+}
+
+/// A compute pipeline that fails to build inside an error scope is captured there rather than
+/// panicking, and a pass that sets it dispatches nothing until a valid pipeline is set again.
+#[test]
+fn error_scope_captures_a_broken_compute_pipeline_and_its_pass_skips_it() {
+    use wgpu::{BufferUsages as B, ShaderStages as S};
+    let (device, queue) = gpu();
+    let wgsl = |source: &str| device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(source.into()) });
+    let entry = wgpu::BindGroupLayoutEntry { binding: 0, visibility: S::COMPUTE, count: None,
+        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None } };
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[entry] });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
+    let pipeline = |module: &wgpu::ShaderModule, label| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label), layout: Some(&layout), module, entry_point: Some("main"), compilation_options: Default::default(), cache: None,
+    });
+    let shader_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let broken_module = wgsl("@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+        @compute @workgroup_size(1) fn main() { out[0] = missing_symbol; }");
+    drop(pollster::block_on(shader_scope.pop()));
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let broken = pipeline(&broken_module, "broken compute");
+    let err = pollster::block_on(scope.pop());
+    assert!(matches!(&err, Some(wgpu::Error::Validation { description, .. }) if description.contains("broken compute")), "got {err:?}");
+
+    let writes = wgsl("@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+        @compute @workgroup_size(1) fn main() { out[0] += 1u; }");
+    let valid = pipeline(&writes, "writes");
+    let out = buffer(&device, 4, B::STORAGE | B::COPY_SRC | B::COPY_DST);
+    let back = buffer(&device, 4, B::COPY_DST | B::MAP_READ);
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &bgl,
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: out.as_entire_binding() }] });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_bind_group(0, &group, &[]);
+        // Valid, then broken: the broken one doesn't run the valid one's state again.
+        pass.set_pipeline(&valid);
+        pass.dispatch_workgroups(1, 1, 1);
+        pass.set_pipeline(&broken);
+        pass.dispatch_workgroups(1, 1, 1);
+        pass.set_pipeline(&valid);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&out, 0, &back, 0, 4);
+    queue.submit([encoder.finish()]);
+    assert_eq!(read(&device, &back), 2u32.to_ne_bytes(), "two valid dispatches ran, the broken one none");
+}
+
+#[test]
+fn limits_are_the_devices_own() {
+    let ours = pollster::block_on(instance().request_adapter(&Default::default())).unwrap().limits();
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::METAL;
+    let theirs = pollster::block_on(wgpu::Instance::new(descriptor).request_adapter(&Default::default())).unwrap().limits();
+    let sizes = |l: &wgpu::Limits| (l.max_buffer_size, l.max_storage_buffer_binding_size, l.max_uniform_buffer_binding_size);
+    assert_eq!(sizes(&ours), sizes(&theirs), "buffer and binding sizes, as wgpu-hal reads them");
+    assert!(ours.max_storage_buffer_binding_size > wgpu::Limits::default().max_storage_buffer_binding_size, "past wgpu's 128 MiB default");
+    let compute = |l: &wgpu::Limits| (l.max_compute_workgroup_storage_size, l.max_compute_invocations_per_workgroup,
+        l.max_compute_workgroup_size_x, l.max_compute_workgroup_size_y, l.max_compute_workgroup_size_z);
+    assert_eq!(compute(&ours), compute(&theirs), "compute workgroups");
 }

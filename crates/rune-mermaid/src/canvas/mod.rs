@@ -1,5 +1,6 @@
 //! Vector canvas, text measurement, geometry primitives and scene assembly for [`crate::render`].
 
+pub(crate) mod code;
 pub(crate) mod drawing;
 pub(crate) mod hover;
 mod ink;
@@ -34,44 +35,53 @@ fn fit(width: f32, paint: &DiagramStyle) -> f32 {
     if width <= room(paint) { 1.0 } else { (room(paint) / width).max(paint.min_scale.clamp(0.0, 1.0)) }
 }
 
-/// Text measured for a diagram: its size, and whether it wraps at [`WRAP`].
+/// Text measured for a diagram: its size, whether it wraps at [`WRAP`], and which of it is
+/// code ([`code::split`]).
 #[derive(Clone, Default)]
 pub(crate) struct Measured {
     pub text: String,
     pub size: [f32; 2],
     pub wrap: bool,
+    pub code: code::Code,
 }
 
 /// Labels wider than this wrap.
 const WRAP: f32 = 200.0;
+/// Code wraps later: a broken line of code reads worse than a long one.
+const CODE_WRAP: f32 = 320.0;
 
 pub(crate) fn measure(s: &str, font: TextStyle) -> Measured {
-    measure_wrap(s, font, WRAP)
+    let m = measure_wrap(s, font, WRAP);
+    if m.wrap && m.code.whole { measure_wrap(s, font, CODE_WRAP) } else { m }
 }
 
 pub(crate) fn measure_wrap(s: &str, font: TextStyle, max_w: f32) -> Measured {
     if s.is_empty() {
         return Measured::default();
     }
-    let (w, h) = rune::text::measure(s, &[], font, None);
+    let (text, code) = code::split(s);
+    let spans = code.spans(font, None);
+    let (w, h) = rune::text::measure(&text, &spans, font, None);
     if w <= max_w {
-        return Measured { text: s.to_owned(), size: [w, h], wrap: false };
+        return Measured { text, size: [w, h], wrap: false, code };
     }
-    let (w, h) = rune::text::measure(s, &[], font, Some(max_w));
-    Measured { text: s.to_owned(), size: [w, h], wrap: true }
+    let (w, h) = rune::text::measure(&text, &spans, font, Some(max_w));
+    Measured { text, size: [w, h], wrap: true, code }
 }
 
 /// [`measure`], wrapped to the narrowest width that takes as few lines, so the lines come out
 /// even and none is a lone word.
 pub(crate) fn measure_balanced(s: &str, font: TextStyle) -> Measured {
     let mut m = measure(s, font);
-    if !m.wrap {
+    // Code breaks where its line runs out, as an editor wraps it, not into even lines.
+    if !m.wrap || m.code.whole {
         return m;
     }
+    let spans = m.code.spans(font, None);
     let (mut lo, mut hi) = (0.0, m.size[0]);
     while hi - lo > 1.0 {
         let mid = (lo + hi) / 2.0;
-        let (w, h) = rune::text::measure(s, &[], font, Some(mid));
+        let (w, h) = rune::text::measure(&m.text, &spans, font, Some(mid));
         if h > m.size[1] + 0.5 {
             lo = mid;
         } else {
@@ -105,6 +115,7 @@ pub(crate) enum Op {
 
 pub(crate) struct Label {
     pub text: String,
+    pub code: code::Code,
     pub at: [f32; 2],
     pub size: [f32; 2],
     pub font: TextStyle,
@@ -203,7 +214,7 @@ impl Canvas {
 
     pub(crate) fn label_at(&mut self, m: &Measured, at: [f32; 2], font: TextStyle, color: Color, align: Align) {
         if !m.text.is_empty() {
-            self.labels.push(Label { text: m.text.clone(), at, size: m.size, font, color, wrap: m.wrap, align });
+            self.labels.push(Label { text: m.text.clone(), code: m.code.clone(), at, size: m.size, font, color, wrap: m.wrap, align });
         }
     }
 
@@ -260,6 +271,7 @@ impl Canvas {
             return None;
         }
         ink::flatten(&mut self.ops, &mut self.traces, paint.surface);
+        let pill = code_pill(paint);
         let b = self.drawn();
         // Store full-size drawing; Scene::el fits each destination before animating it.
         // Labels scale without changing font metrics. Lines scale with everything else, as an
@@ -280,6 +292,7 @@ impl Canvas {
         let size = [full[0] * scale, full[1] * scale];
         let lit = self.hover.map_or(Color::TRANSPARENT, |h| h.1);
         Some(Scene {
+            pill,
             title: None,
             size,
             full,
@@ -312,6 +325,8 @@ pub(crate) struct Scene {
     pub(crate) hovers: Vec<Spot>,
     /// The hover colour.
     lit: Color,
+    /// What code inside a prose label sits on.
+    pill: Color,
     /// What the pieces draw, in the diagram's own points.
     pub(crate) ops: Vec<Op>,
     /// Translation from `ops` coordinates into `0..full` coordinates.
@@ -382,7 +397,10 @@ impl Scene {
         }
         let label = |l: &Label, color: Color| {
             // A point of slack so rounding never breaks a measured line.
-            let t = text(l.text.clone()).font(l.font).color(color).align(l.align).w(l.size[0] + 2.0);
+            let mut t = text(l.text.clone()).font(l.font).color(color).align(l.align).w(l.size[0] + 2.0);
+            if !l.code.is_empty() {
+                t = t.spans(l.code.spans(l.font, Some(self.pill))).span_radius(3.0);
+            }
             if l.wrap { t.wrap() } else { t }
         };
         // Labels and hover groups are placed by offset, as pieces are ([`Piece::el`]).
@@ -421,6 +439,11 @@ impl Scene {
     }
 }
 
+/// What code inside a prose label sits on: a faint wash of the text colour.
+pub(crate) fn code_pill(paint: &DiagramStyle) -> Color {
+    paint.text.alpha(if paint.surface.to_oklab()[0] < 0.5 { 0.09 } else { 0.07 })
+}
+
 /// Points between a diagram's title and its drawing.
 pub(crate) const TITLE_GAP: f32 = 12.0;
 
@@ -434,6 +457,25 @@ pub(crate) fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
 
 pub(crate) fn lerp(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+}
+
+/// The point at `t` along the cubic from `a` to `b` with controls `c1` and `c2`.
+pub(crate) fn bezier(a: [f32; 2], c1: [f32; 2], c2: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
+    let u = 1.0 - t;
+    let (k0, k1, k2, k3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+    [k0 * a[0] + k1 * c1[0] + k2 * c2[0] + k3 * b[0], k0 * a[1] + k1 * c1[1] + k2 * c2[1] + k3 * b[1]]
+}
+
+/// Whether `p` is inside the polygon `poly` (even-odd rule); `false` for an empty polygon.
+pub(crate) fn contains_polygon(poly: &[[f32; 2]], p: [f32; 2]) -> bool {
+    let mut odd = false;
+    for i in 0..poly.len() {
+        let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) {
+            odd = !odd;
+        }
+    }
+    odd
 }
 
 pub(crate) fn unit(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
@@ -515,14 +557,38 @@ pub(crate) fn smooth(pts: &[[f32; 2]]) -> Vec<[f32; 2]> {
         let c2 = [b[0] - tb[0] / 3.0, b[1] - tb[1] / 3.0];
         let steps = ((dist(a, c1) + dist(c1, c2) + dist(c2, b)) / 4.0).ceil().clamp(2.0, 48.0) as usize;
         for s in 1..=steps {
-            let t = s as f32 / steps as f32;
-            let u = 1.0 - t;
-            let (b0, b1, b2, b3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
-            out.push([
-                b0 * a[0] + b1 * c1[0] + b2 * c2[0] + b3 * b[0],
-                b0 * a[1] + b1 * c1[1] + b2 * c2[1] + b3 * b[1],
-            ]);
+            out.push(bezier(a, c1, c2, b, s as f32 / steps as f32));
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bezier, contains_polygon};
+
+    #[test]
+    fn an_empty_polygon_contains_nothing() {
+        assert!(!contains_polygon(&[], [0.0, 0.0]));
+        assert!(!contains_polygon(&[[0.0, 0.0]], [0.0, 0.0]), "a single point has no area");
+    }
+
+    #[test]
+    fn polygon_membership_follows_the_even_odd_rule() {
+        let square = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        assert!(contains_polygon(&square, [5.0, 5.0]));
+        assert!(!contains_polygon(&square, [15.0, 5.0]));
+        assert!(!contains_polygon(&square, [-1.0, 5.0]));
+        let ell = [[0.0, 0.0], [6.0, 0.0], [6.0, 2.0], [2.0, 2.0], [2.0, 6.0], [0.0, 6.0]];
+        assert!(contains_polygon(&ell, [1.0, 1.0]));
+        assert!(!contains_polygon(&ell, [4.0, 4.0]), "the notch is outside");
+    }
+
+    #[test]
+    fn a_cubic_hits_its_ends_and_midpoint() {
+        let (a, c1, c2, b) = ([0.0, 0.0], [0.0, 4.0], [10.0, 6.0], [10.0, 10.0]);
+        assert_eq!(bezier(a, c1, c2, b, 0.0), a);
+        assert_eq!(bezier(a, c1, c2, b, 1.0), b);
+        assert_eq!(bezier(a, c1, c2, b, 0.5), [5.0, 5.0]);
+    }
 }

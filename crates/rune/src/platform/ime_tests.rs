@@ -332,6 +332,114 @@ fn winit_option_as_alt_maps_all_modes_and_resets_when_ime_disallowed() {
 }
 
 #[test]
+fn windows_ime_utf16_mapping_preserves_ascii_cjk_and_surrogate_pair_boundaries() {
+    use super::{
+        confirm_reconvert_range, parse_windows_clauses, reconvert_utf16_range,
+        utf8_to_utf16_offset, utf16_to_utf8_ceil, utf16_to_utf8_floor,
+    };
+    use crate::edit::{Clause, ImeText};
+
+    // Baseline ASCII & BMP CJK: must stay exact.
+    let bmp = "ab漢字cd";
+    assert_eq!(utf16_to_utf8_floor(bmp, 0), 0);
+    assert_eq!(utf16_to_utf8_floor(bmp, 2), 2);
+    assert_eq!(utf16_to_utf8_floor(bmp, 3), 5);
+    assert_eq!(utf16_to_utf8_floor(bmp, 4), 8);
+    assert_eq!(utf16_to_utf8_floor(bmp, 6), bmp.len());
+    assert_eq!(utf8_to_utf16_offset(bmp, 5), 3);
+    assert_eq!(utf8_to_utf16_offset(bmp, 8), 4);
+
+    // Non-BMP surrogate pairs: "a😀漢字🎉b"
+    // UTF-8 byte starts: 'a'@0(1), '😀'@1(4), '漢'@5(3), '字'@8(3), '🎉'@11(4), 'b'@15(1), end=16
+    // UTF-16 unit starts: 'a'@0(1), '😀'@1(2), '漢'@3(1), '字'@4(1), '🎉'@5(2), 'b'@7(1), end=8
+    let mixed = "a😀漢字🎉b";
+    for u in 0..=10 {
+        let floor = utf16_to_utf8_floor(mixed, u);
+        let ceil = utf16_to_utf8_ceil(mixed, u);
+        assert!(mixed.is_char_boundary(floor), "floor({u})={floor} not char boundary");
+        assert!(mixed.is_char_boundary(ceil), "ceil({u})={ceil} not char boundary");
+        assert!(floor <= ceil);
+    }
+    assert_eq!(utf16_to_utf8_floor(mixed, 1), 1);
+    assert_eq!(utf16_to_utf8_floor(mixed, 2), 1); // mid-'😀' snaps down to '😀' start
+    assert_eq!(utf16_to_utf8_ceil(mixed, 2), 5); // mid-'😀' snaps up to '😀' end
+    assert_eq!(utf16_to_utf8_floor(mixed, 3), 5); // right after '😀' -> '漢'
+    assert_eq!(utf16_to_utf8_floor(mixed, 6), 11); // mid-'🎉' snaps down to '🎉' start
+    assert_eq!(utf16_to_utf8_ceil(mixed, 6), 15); // mid-'🎉' snaps up to '🎉' end
+    assert_eq!(utf16_to_utf8_floor(mixed, 7), 15); // 'b'
+    assert_eq!(utf16_to_utf8_floor(mixed, 8), 16);
+
+    // UTF-8 -> UTF-16 round trip, including mid-UTF-8 byte offsets without panic.
+    assert_eq!(utf8_to_utf16_offset(mixed, 1), 1);
+    assert_eq!(utf8_to_utf16_offset(mixed, 2), 1);
+    assert_eq!(utf8_to_utf16_offset(mixed, 4), 1);
+    assert_eq!(utf8_to_utf16_offset(mixed, 5), 3);
+    assert_eq!(utf8_to_utf16_offset(mixed, 11), 5);
+    assert_eq!(utf8_to_utf16_offset(mixed, 15), 7);
+    assert_eq!(utf8_to_utf16_offset(mixed, 16), 8);
+    assert_eq!(utf8_to_utf16_offset(mixed, 99), 8);
+
+    // IMR_CONFIRMRECONVERTSTRING with surrogate pair before and inside selection.
+    assert_eq!(confirm_reconvert_range(mixed, 10, 2, 2), Some(11..15)); // "😀"
+    assert_eq!(confirm_reconvert_range(mixed, 10, 6, 2), Some(15..21)); // "漢字" after emoji
+    // Mid-surrogate boundaries must snap to valid UTF-8 boundaries instead of producing byte 4 (3 from start of emoji).
+    assert_eq!(confirm_reconvert_range(mixed, 0, 2, 1), Some(1..5)); // high surrogate alone -> full "😀"
+    assert_eq!(confirm_reconvert_range(mixed, 0, 4, 1), Some(1..5)); // low surrogate alone -> full "😀"
+    assert_eq!(confirm_reconvert_range(mixed, 0, 4, 0), Some(1..1)); // empty caret mid-surrogate -> valid boundary
+    // Odd byte offset or overflowing length is rejected.
+    assert_eq!(confirm_reconvert_range(mixed, 0, 3, 1), None);
+    assert_eq!(confirm_reconvert_range(mixed, 0, 2, u32::MAX), None);
+    assert_eq!(confirm_reconvert_range(mixed, 0, 18, 1), None);
+
+    // Round-trip IMR_RECONVERTSTRING -> IMR_CONFIRMRECONVERTSTRING across emoji.
+    let ime_text = ImeText { text: mixed.into(), start: 4, selection: 5..11 }; // "漢字"
+    let (start_u16, len_u16) = reconvert_utf16_range(&ime_text, false);
+    assert_eq!((start_u16, len_u16), (3, 2));
+    assert_eq!(
+        confirm_reconvert_range(&ime_text.text, ime_text.start, start_u16 * 2, len_u16),
+        Some(9..15),
+    );
+    // Document feed uses caret at selection.end after emoji.
+    assert_eq!(reconvert_utf16_range(&ime_text, true), (5, 0));
+
+    // GCS_COMPCLAUSE parsing with valid and mid-surrogate clause boundaries.
+    let comp_bytes: Vec<u8> = mixed.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let bounds_bytes = |bs: &[u32]| -> Vec<u8> { bs.iter().flat_map(|b| b.to_le_bytes()).collect() };
+    let attr = vec![0u8, 0, 0, 1, 1, 0, 0, 0];
+    let (decoded, clauses) = parse_windows_clauses(
+        &comp_bytes,
+        &bounds_bytes(&[0, 3, 5, 8]),
+        &attr,
+        |a| a == 1,
+    ).expect("valid UTF-16");
+    assert_eq!(decoded, mixed);
+    assert_eq!(clauses, vec![
+        Clause::new(0..5),
+        Clause::new(5..11).target(),
+        Clause::new(11..16),
+    ]);
+
+    // A malformed IME splitting inside both surrogate pairs must still yield only valid UTF-8
+    // non-empty, non-overlapping clauses covering valid char boundaries.
+    let (_, split_clauses) = parse_windows_clauses(
+        &comp_bytes,
+        &bounds_bytes(&[0, 2, 6, 8]),
+        &attr,
+        |a| a == 1,
+    ).expect("valid UTF-16");
+    assert_eq!(split_clauses, vec![
+        Clause::new(0..1),
+        Clause::new(1..11),
+        Clause::new(11..16),
+    ]);
+    for c in &split_clauses {
+        assert!(decoded.is_char_boundary(c.range().start));
+        assert!(decoded.is_char_boundary(c.range().end));
+        assert!(c.range().start < c.range().end);
+    }
+}
+
+#[test]
 fn rtl_primary_lang_ids_match_windows_rtl_layouts() {
     use super::is_rtl_primary_lang_id;
     // Primary language IDs extracted via PRIMARYLANGID(LOWORD(hkl)) = (hkl as u16) & 0x03ff.
@@ -709,5 +817,48 @@ fn vendored_winit_macos_view_uses_macos_ime_and_clears_marked_text_on_commit() {
         patch.contains("diff --git a/src/platform_impl/macos_ime.rs b/src/platform_impl/macos_ime.rs")
             && patch.contains("InsertTextAction::CommitMarked"),
         "vendor/winit.patch must record the macOS IME commit + follow-up key fix",
+    );
+}
+
+/// Structural seam guard for #3090: vendored winit's macOS `WinitView::keyDown:` must not
+/// disable IME on an input-source change while marked text is active, and `vendor/winit.patch`
+/// must record the guard.
+#[test]
+fn vendored_winit_macos_key_down_guards_input_source_change_while_marked_text_active() {
+    let view_rs = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/winit/src/platform_impl/macos/view.rs"
+    ))
+    .expect("read vendor/winit macOS view.rs");
+
+    let key_down_body = view_rs
+        .split("fn key_down")
+        .nth(1)
+        .and_then(|s| s.split("fn key_up").next())
+        .expect("key_down body");
+    let before_interpret = key_down_body
+        .split("MacosIme::begin_key_down")
+        .next()
+        .expect("key_down before begin_key_down");
+
+    assert!(
+        before_interpret.contains("self.hasMarkedText()")
+            && before_interpret.contains("ime.on_input_source_changed(has_marked_text)"),
+        "key_down must guard input-source-change IME disabling with hasMarkedText(): {before_interpret}",
+    );
+    assert!(
+        !before_interpret.contains("MacosIme::disable"),
+        "key_down must not unconditionally disable IME before interpretKeyEvents: {before_interpret}",
+    );
+
+    let patch = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/winit.patch"
+    ))
+    .expect("read vendor/winit.patch");
+    assert!(
+        patch.contains("ime.on_input_source_changed(has_marked_text)")
+            && patch.contains("pub(crate) fn on_input_source_changed(&mut self, has_marked_text: bool) -> bool"),
+        "vendor/winit.patch must record the macOS input-source-change marked-text guard",
     );
 }

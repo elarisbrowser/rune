@@ -10,7 +10,7 @@ use crate::canvas::parts::{Kind, Part};
 use crate::canvas::shape;
 pub(crate) use crate::canvas::shape::{NodeShape, boundary, node_size, outline};
 use crate::canvas::{Canvas, Measured, Scene, ellipse, measure_balanced, measure_wrap, over_color, room, rounded_rect};
-use crate::chart::small;
+use crate::chart::{bold, small};
 use crate::{DiagramStyle, EdgeStyle, Hover, NodeStyle};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,8 +77,8 @@ pub(crate) struct Edge {
 /// How far a horizontal diagram may shrink to fit before it turns top-down instead.
 const TURN_BELOW: f32 = 0.78;
 
-/// The least room around a subgraph's title, at its sides and above it. The title is centred
-/// in a band across the top of its box, as mermaid.js draws it.
+/// The least room around a subgraph's title, at its sides and above it. The title sits at the
+/// top left of its box.
 const TITLE_INSET: [f32; 2] = [12.0, 7.0];
 /// Subgraph titles wider than this wrap; shorter ones keep one line and widen their box.
 const TITLE_WRAP: f32 = 420.0;
@@ -192,18 +192,17 @@ pub(crate) fn layered_canvas(
     hover: Option<(Hover, Color)>,
 ) -> Option<Canvas> {
     let edge_font = small(paint);
+    let title_font = bold(edge_font);
     let labels: Vec<Option<Measured>> = edges.iter().map(|e| e.label.as_ref().map(|l| measure_balanced(l, edge_font))).collect();
-    let title_font = TextStyle { weight: 500.0, ..edge_font };
     let titles: Vec<Measured> = clusters.iter().map(|c| measure_wrap(&c.title, title_font, TITLE_WRAP)).collect();
-    let fonts = Fonts { edge: edge_font, title: title_font };
-    let parts = Parts { nodes, ids, edges, clusters, labels: &labels, titles: &titles };
-    let mut canvas = draw_in(dir, &parts, fonts, spacing, paint, hover)?;
+    let parts = Parts { nodes, ids, edges, clusters, labels: &labels, titles: &titles, edge_font, title_font, spacing, paint, hover };
+    let mut canvas = draw_in(dir, &parts)?;
     // The turn: a horizontal diagram that would shrink below `TURN_BELOW` of its size to fit
     // the card is drawn top-down instead, when that comes out narrower.
     // A diagram streaming in that has turned stays turned.
     let stay = super::steady::turned();
     if (stay || canvas.width() > room(paint) / TURN_BELOW) && matches!(dir, Dir::Right | Dir::Left) {
-        let down = draw_in(if dir == Dir::Right { Dir::Down } else { Dir::Up }, &parts, fonts, spacing, paint, hover)?;
+        let down = draw_in(if dir == Dir::Right { Dir::Down } else { Dir::Up }, &parts)?;
         if stay || down.width() < canvas.width() {
             canvas = down;
             canvas.turned = true;
@@ -213,12 +212,6 @@ pub(crate) fn layered_canvas(
     Some(canvas)
 }
 
-#[derive(Clone, Copy)]
-struct Fonts {
-    edge: TextStyle,
-    title: TextStyle,
-}
-
 struct Parts<'a> {
     nodes: &'a [DrawNode],
     ids: &'a [String],
@@ -226,10 +219,15 @@ struct Parts<'a> {
     clusters: &'a [ClusterSpec],
     labels: &'a [Option<Measured>],
     titles: &'a [Measured],
+    edge_font: TextStyle,
+    title_font: TextStyle,
+    spacing: &'a Spacing,
+    paint: &'a DiagramStyle,
+    hover: Option<(Hover, Color)>,
 }
 
-fn draw_in(dir: Dir, p: &Parts, fonts: Fonts, spacing: &Spacing, paint: &DiagramStyle, hover: Option<(Hover, Color)>) -> Option<Canvas> {
-    let Parts { nodes, ids, edges, clusters, labels, titles } = *p;
+fn draw_in(dir: Dir, p: &Parts) -> Option<Canvas> {
+    let Parts { nodes, ids, edges, clusters, labels, titles, edge_font, title_font, spacing, paint, hover } = *p;
     let across = matches!(dir, Dir::Right | Dir::Left);
     let ax = |s: [f32; 2]| if across { [s[1], s[0]] } else { s };
     let flip = matches!(dir, Dir::Up | Dir::Left);
@@ -277,6 +275,7 @@ fn draw_in(dir: Dir, p: &Parts, fonts: Fonts, spacing: &Spacing, paint: &Diagram
         v
     };
     let cluster_border = crate::canvas::group_border(paint);
+    let paths: Vec<Vec<[f32; 2]>> = placed.paths.iter().map(|p| p.iter().map(|&q| pt(q)).collect()).collect();
     let mut title_boxes = Vec::new();
     let mut order: Vec<usize> = (0..clusters.len()).collect();
     order.sort_by_key(|&i| chain_of(Some(i)).len());
@@ -288,8 +287,10 @@ fn draw_in(dir: Dir, p: &Parts, fonts: Fonts, spacing: &Spacing, paint: &Diagram
         let (p0, p1) = (pt([b[0], b[1]]), pt([b[2], b[3]]));
         c.part(Some(Part::Index(Kind::Frame, i)));
         c.shape(rounded_rect(p0[0], p0[1], p1[0], p1[1], 6.0), paint.cluster_fill, cluster_border, 1.0);
-        let at = [(p0[0] + p1[0] - titles[i].size[0]) / 2.0, p0[1] + TITLE_INSET[1]];
-        c.label_at(&titles[i], at, fonts.title, paint.muted, Align::Center);
+        // Titles sit at the top left, as a panel's header does, or past the edges through it.
+        let band = p0[1] + TITLE_INSET[1] + titles[i].size[1] / 2.0;
+        let at = [title_x(p0[0], p1[0], titles[i].size[0], &crossings(&paths, band, p0[0], p1[0])), p0[1] + TITLE_INSET[1]];
+        c.label_at(&titles[i], at, title_font, paint.text.alpha(paint.text.a * 0.74), Align::Start);
         if !titles[i].text.is_empty() {
             title_boxes.push(title_box(&titles[i], at));
         }
@@ -314,7 +315,7 @@ fn draw_in(dir: Dir, p: &Parts, fonts: Fonts, spacing: &Spacing, paint: &Diagram
             (0..common).fold(paint.surface, |bg, _| over_color(paint.cluster_fill, bg))
         })
         .collect();
-    connector::edges(&mut c, &ctx, edges, labels, &backs, &title_boxes, flip, fonts.edge, paint);
+    connector::edges(&mut c, &ctx, edges, labels, &backs, &title_boxes, flip, edge_font, paint);
 
     for (i, n) in nodes.iter().enumerate() {
         c.region(i, outline(n.shape(), centers[i], n.size()));
@@ -323,6 +324,28 @@ fn draw_in(dir: Dir, p: &Parts, fonts: Fonts, spacing: &Spacing, paint: &Diagram
     }
     c.part(None);
     Some(c)
+}
+
+/// Where edges' layout paths cross the line `y` between `x0` and `x1`, left to right.
+fn crossings(paths: &[Vec<[f32; 2]>], y: f32, x0: f32, x1: f32) -> Vec<f32> {
+    let mut xs: Vec<f32> = paths
+        .iter()
+        .flat_map(|p| p.windows(2))
+        .filter(|w| (w[0][1] - y) * (w[1][1] - y) <= 0.0 && (w[0][1] - w[1][1]).abs() > 1e-3)
+        .map(|w| w[0][0] + (w[1][0] - w[0][0]) * (y - w[0][1]) / (w[1][1] - w[0][1]))
+        .filter(|x| (x0..=x1).contains(x))
+        .collect();
+    xs.sort_by(f32::total_cmp);
+    xs
+}
+
+/// Where a title `w` wide starts in a box from `x0` to `x1`: at the left inset, or else just past
+/// an edge crossing its band, so no edge runs through it (left of the edges when nothing else fits).
+pub(crate) fn title_x(x0: f32, x1: f32, w: f32, edges: &[f32]) -> f32 {
+    const AIR: f32 = 10.0;
+    let (lo, hi) = (x0 + TITLE_INSET[0], x1 - TITLE_INSET[0] - w);
+    let free = |x: f32| edges.iter().all(|&e| e < x - AIR || e > x + w + AIR);
+    std::iter::once(lo).chain(edges.iter().map(|&e| e + AIR + 1.0)).chain([hi]).filter(|&x| x >= lo - 0.5 && x <= hi + 0.5).find(|&x| free(x)).unwrap_or(lo)
 }
 
 fn draw_node(c: &mut Canvas, node: &DrawNode, ctr: [f32; 2], paint: &DiagramStyle) {
@@ -353,9 +376,7 @@ fn draw_node(c: &mut Canvas, node: &DrawNode, ctr: [f32; 2], paint: &DiagramStyl
             let (fill, border, text_color) = style.resolve(paint);
             let (x0, y0, x1, y1) = (ctr[0] - size[0] / 2.0, ctr[1] - size[1] / 2.0, ctr[0] + size[0] / 2.0, ctr[1] + size[1] / 2.0);
             c.shape(rounded_rect(x0, y0, x1, y1, 4.0), fill, border, 1.0);
-            let head_font = TextStyle { weight: 600.0, ..paint.font };
-            let mem_font = TextStyle { size: paint.font.size - 1.0, line_height: paint.font.line_height - 2.0, ..paint.font };
-            let stereo_font = TextStyle { size: paint.font.size - 2.0, line_height: paint.font.line_height - 4.0, italic: true, ..paint.font };
+            let (head_font, mem_font, stereo_font) = class_fonts(paint);
             let mut y = y0 + 8.0;
             if let Some(st) = stereo {
                 c.label(st, [ctr[0], y + st.size[1] / 2.0], stereo_font, paint.muted, Align::Center);
@@ -395,8 +416,8 @@ fn draw_node(c: &mut Canvas, node: &DrawNode, ctr: [f32; 2], paint: &DiagramStyl
         DrawNode::Entity { name, rows, cols, size, style } => {
             let (fill, border, text_color) = style.resolve(paint);
             let (x0, y0, x1, y1) = (ctr[0] - size[0] / 2.0, ctr[1] - size[1] / 2.0, ctr[0] + size[0] / 2.0, ctr[1] + size[1] / 2.0);
-            let head_font = TextStyle { weight: 600.0, ..paint.font };
-            let row_font = TextStyle { size: paint.font.size - 1.0, line_height: paint.font.line_height - 2.0, ..paint.font };
+            let head_font = bold(paint.font);
+            let row_font = small(paint);
             let head_h = name.size[1] + ENTITY_PAD[1] * 2.0;
             c.shape(rounded_rect(x0, y0, x1, y1, 4.0), fill, border, 1.0);
             c.label(name, [ctr[0], y0 + head_h / 2.0], head_font, text_color, Align::Center);
@@ -424,11 +445,14 @@ fn draw_node(c: &mut Canvas, node: &DrawNode, ctr: [f32; 2], paint: &DiagramStyl
 /// The room a [`DrawNode::Card`]'s person glyph takes above its text.
 pub(crate) const PERSON: f32 = 30.0;
 
+fn class_fonts(paint: &DiagramStyle) -> (TextStyle, TextStyle, TextStyle) {
+    let stereo = TextStyle { size: paint.font.size - 2.0, line_height: paint.font.line_height - 4.0, italic: true, ..paint.font };
+    (bold(paint.font), small(paint), stereo)
+}
+
 /// A box of a stereotype, a name and two sections of rows (class members, requirement fields).
 pub(crate) fn class_box(stereo: Option<&str>, name: &str, fields: &[String], methods: &[String], cluster: Option<usize>, style: NodeStyle, paint: &DiagramStyle) -> DrawNode {
-    let head_font = TextStyle { weight: 600.0, ..paint.font };
-    let mem_font = TextStyle { size: paint.font.size - 1.0, line_height: paint.font.line_height - 2.0, ..paint.font };
-    let stereo_font = TextStyle { size: paint.font.size - 2.0, line_height: paint.font.line_height - 4.0, italic: true, ..paint.font };
+    let (head_font, mem_font, stereo_font) = class_fonts(paint);
     let stereo = stereo.map(|s| measure_wrap(&format!("«{s}»"), stereo_font, 240.0));
     let name = measure_wrap(name, head_font, 240.0);
     let fields: Vec<Measured> = fields.iter().map(|f| measure_wrap(f, mem_font, 240.0)).collect();

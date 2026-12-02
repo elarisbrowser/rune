@@ -191,7 +191,7 @@ impl RuntimeCore {
     /// Moves newly queued pop-ups from `tx.popups` into `self.host.popups`. If a fallback menu
     /// is already open when a fresh request arrives, dismisses the open one with `None` first.
     pub(in crate::runtime) fn latch_popups(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
-        let incoming: Vec<crate::popup_menu::Request> = tx.popups.drain(..).filter_map(|call| call.take()).collect();
+        let incoming: Vec<crate::popup_menu::Request> = tx.take_cold(|cold| &mut cold.popups).into_iter().filter_map(|call| call.take()).collect();
         if incoming.is_empty() {
             return;
         }
@@ -379,9 +379,24 @@ impl RuntimeCore {
                 );
                 for effect in effects {
                     if matches!(effect, PopupFallbackEffect::Deliver) {
-                        post_tx.popup_menu_opened = true;
-                        app.on_popup_menu(request.clone(), post_tx);
-                        self.latch_requests(app, post_tx);
+                        if self.panic_recovery_enabled() {
+                            let mut one = self.transaction(app);
+                            one.cold_mut().popup_menu_opened = true;
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.on_popup_menu(request.clone(), &mut one))) {
+                                Ok(()) => {
+                                    merge(post_tx, one);
+                                    self.latch_requests(app, post_tx);
+                                }
+                                Err(payload) => {
+                                    drop(one);
+                                    self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
+                                }
+                            }
+                        } else {
+                            post_tx.cold_mut().popup_menu_opened = true;
+                            app.on_popup_menu(request.clone(), post_tx);
+                            self.latch_requests(app, post_tx);
+                        }
                     }
                 }
                 self.commit.dirty = true;
@@ -392,15 +407,15 @@ impl RuntimeCore {
 
     /// Flushes a post-commit popup resolution or delivery transaction: drains any memory-clipboard
     /// paste queued by a field menu, carries `EndOfFrameRequests` and wakes, and commits dirty
-    /// state changes in the same frame (matching `finish_deferred_field_menu`).
-    fn flush_popup_post_tx(
+    /// state changes in the same frame. `finish_deferred_field_menu` uses it too.
+    pub(in crate::runtime) fn flush_popup_post_tx(
         &mut self,
         app: &mut dyn AppDriver,
         mut post_tx: Tx,
         tx: &mut Tx,
         end_of_frame: Option<&mut crate::runtime::frame::EndOfFrameRequests>,
     ) {
-        let wanted_paste = post_tx.paste;
+        let wanted_paste = post_tx.cold().is_some_and(|cold| cold.paste);
         let mut deferred = crate::runtime::frame::EndOfFrameRequests::take_from(&mut post_tx);
         self.latch_requests(app, &mut post_tx);
         if wanted_paste && self.edit.clipboard().is_some() {

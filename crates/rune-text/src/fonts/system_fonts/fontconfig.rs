@@ -17,6 +17,7 @@ use std::sync::{Mutex, OnceLock};
 use parley::fontique::{Collection, CollectionOptions, FallbackKey, FamilyId, GenericFamily, Language, Script, SourceKind};
 
 use super::blobs;
+use super::coverage::{canonical_script_cache_key, script_tags};
 use super::warm::WarmSlot;
 
 /// Process-wide fontconfig system collection so building it on any thread (or via
@@ -126,11 +127,16 @@ fn preload_common_fallbacks() {
         let _ = blobs::preload_paths(files);
     }
 
-    // 2. Common CJK script fallbacks matching `language::of_text`'s default locales
-    // (`zh-CN` for untagged Han, `ja` for kana, `ko` for Hangul, plus `None` for direct calls).
+    // 2. Common CJK script fallbacks matching `language::of_text` and common UI locales
+    // (`zh-CN` canonicalizes `zh`/`zh-Hans`/`zh-CN`, `zh-TW` canonicalizes `zh-Hant`/`zh-TW`,
+    // plus `zh-HK`, `ja`, `ko`, and `None` for direct/untagged calls).
     for (sample, locale) in [
         ('\u{6F22}', Some("zh-CN")),
         ('\u{6F22}', None),
+        ('\u{6F22}', Some("zh-TW")),
+        ('\u{6F22}', Some("zh-HK")),
+        ('\u{6F22}', Some("ja")),
+        ('\u{6F22}', Some("ko")),
         ('\u{3042}', Some("ja")),
         ('\u{30A2}', Some("ja")),
         ('\u{D55C}', Some("ko")),
@@ -311,40 +317,17 @@ pub(super) fn emoji() -> Option<(String, Vec<PathBuf>)> {
         .clone()
 }
 
-/// Extracts the distinct non-Common/Inherited/Unknown ISO 15924 script tags of `chars`.
-fn script_tags(chars: &[char]) -> Vec<[u8; 4]> {
-    use icu_properties::{CodePointMapData, PropertyNamesShort, props::Script as UScript};
-    let names = PropertyNamesShort::<UScript>::new();
-    let mut scripts: Vec<[u8; 4]> = Vec::new();
-    for &ch in chars {
-        let script = CodePointMapData::<UScript>::new().get(ch);
-        if matches!(script, UScript::Common | UScript::Inherited | UScript::Unknown) {
-            continue;
-        }
-        let Some(tag) = names.get_locale_script(script) else {
-            continue;
-        };
-        let Ok(bytes) = <[u8; 4]>::try_from(tag.as_str().as_bytes()) else {
-            continue;
-        };
-        if !scripts.contains(&bytes) {
-            scripts.push(bytes);
-        }
-    }
-    scripts
-}
-
 /// Non-blocking cache-only lookup for `fallback_family_files(chars, locale)`.
 pub(super) fn try_cached_fallback_family_files(chars: &[char], locale: Option<&str>) -> Option<Vec<PathBuf>> {
     let scripts = script_tags(chars);
     if scripts.is_empty() {
         return Some(Vec::new());
     }
-    let language = locale.and_then(|tag| Language::parse(tag).ok());
     let cache = script_cache().lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
     for script in scripts {
-        let paths = cache.get(&(script, language))?;
+        let key = canonical_script_cache_key(script, locale);
+        let paths = cache.get(&key)?;
         push_unique(&mut out, paths);
     }
     Some(out)
@@ -361,10 +344,9 @@ pub(super) fn fallback_family_files(chars: &[char], locale: Option<&str>) -> Vec
     if let Some(hit) = try_cached_fallback_family_files(chars, locale) {
         return hit;
     }
-    let language = locale.and_then(|tag| Language::parse(tag).ok());
     let mut out = Vec::new();
     for script in scripts {
-        let key = (script, language);
+        let key = canonical_script_cache_key(script, locale);
         let cached = script_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -375,7 +357,7 @@ pub(super) fn fallback_family_files(chars: &[char], locale: Option<&str>) -> Vec
                 let resolved = with_system(|system| {
                     let mut paths = Vec::new();
                     let ids: Vec<FamilyId> = system
-                        .fallback_families(FallbackKey::new(Script::from_bytes(script), language.as_ref()))
+                        .fallback_families(FallbackKey::new(Script::from_bytes(script), key.1.as_ref()))
                         .take(2)
                         .collect();
                     for id in ids {

@@ -52,7 +52,7 @@ fn chrome_overlay_mirrors_traffic_lights_and_overlap_zone_in_rtl() {
     // Paint into a blank 400x40 frame at 1x and verify discs and all four clearance-box edges.
     let (w, h) = (400u32, 40u32);
     let mut px = vec![0u8; (w * h * 4) as usize];
-    for p in px.chunks_exact_mut(4) { p[3] = 255; }
+    for p in px.as_chunks_mut::<4>().0 { p[3] = 255; }
     super::paint_traffic_lights(&mut px, w, h, 1.0, &rtl);
     let at = |px: &[u8], x: u32, y: u32| -> [u8; 3] {
         let i = ((y * w + x) * 4) as usize;
@@ -342,4 +342,130 @@ fn headless_script_quit_request_defers_and_shows_dialog_without_running_on_quit(
     std::fs::remove_file(&script).ok();
     std::fs::remove_file(&tree).ok();
     assert!(dump.contains("quit-dialog:quits=0"), "expected deferred quit dialog with zero on_quit calls in tree dump: {dump}");
+}
+
+#[test]
+fn headless_script_quit_request_distinguishes_user_from_session_end() {
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = super::headless_run::test_turn();
+    let pid = std::process::id();
+    let script = std::env::temp_dir().join(format!("rune-quit-reason-{pid}.json"));
+    let tree = std::env::temp_dir().join(format!("rune-quit-reason-tree-{pid}.json"));
+    std::fs::write(
+        &script,
+        r#"[{"t": 0.0, "quit_request": "user"}, {"t": 0.02, "quit_request": "session_end"}]"#,
+    ).unwrap();
+
+    #[derive(Default)]
+    struct State {
+        deferred_user: u32,
+        session_quits: u32,
+    }
+    fn view(s: &State, _: &mut crate::Cx<State>) -> crate::El {
+        let label = format!("user-deferred={}:session-quits={}", s.deferred_user, s.session_quits);
+        crate::el().w_full().h_full().child(crate::text(label).key("status"))
+    }
+
+    let spec = crate::AppSpec::new("quit-reason-script", (220.0, 60.0), State::default, view);
+    let app = crate::App::new(spec)
+        .on_quit_request_with_reason(|s, reason, _| {
+            assert_eq!(crate::quit_reason(), Some(reason));
+            assert!(!crate::quitting());
+            if reason == crate::QuitReason::SessionEnd {
+                assert!(crate::session_ending());
+                crate::QuitResponse::Quit
+            } else {
+                assert!(!crate::session_ending());
+                s.deferred_user += 1;
+                crate::QuitResponse::Defer
+            }
+        })
+        .on_quit(|s, _| {
+            if crate::session_ending() {
+                s.session_quits += 1;
+            }
+        });
+    super::headless(app, super::Args {
+        script: Some(script.clone()),
+        tree: Some(tree.clone()),
+        frames: Some(4),
+        fps: 60.0,
+        scale: Some(1.0),
+        ..Default::default()
+    });
+    let dump = std::fs::read_to_string(&tree).unwrap();
+    std::fs::remove_file(&script).ok();
+    std::fs::remove_file(&tree).ok();
+    assert!(
+        dump.contains("user-deferred=1:session-quits=1"),
+        "expected user quit deferred and session_end quit allowed with session_ending()=true in tree dump: {dump}",
+    );
+}
+
+#[test]
+fn headless_script_power_events_run_on_power_hook_and_publish_script_events() {
+    if !crate::render::Gpu::test_adapter_available() { return; }
+    let _turn = super::headless_run::test_turn();
+    let pid = std::process::id();
+    let script = std::env::temp_dir().join(format!("rune-power-{pid}.json"));
+    let tree = std::env::temp_dir().join(format!("rune-power-tree-{pid}.json"));
+    std::fs::write(
+        &script,
+        r#"[
+            {"t": 0.0, "power": "sleep"},
+            {"t": 0.02, "power": "dark-wake"},
+            {"t": 0.04, "power": "wake"},
+            {"t": 0.06, "power": "lock"},
+            {"t": 0.08, "power": "unlock"}
+        ]"#,
+    ).unwrap();
+
+    #[derive(Default)]
+    struct Log { items: Vec<&'static str> }
+    fn view(log: &Log, _: &mut crate::Cx<Log>) -> crate::El {
+        let label = format!("power:{}", log.items.join(","));
+        crate::el().w_full().h_full().child(crate::text(label).key("status"))
+    }
+
+    let spec = crate::AppSpec::new("power-script", (240.0, 60.0), Log::default, view);
+    let app = crate::App::new(spec).on_power(|log, ev, _| {
+        let tag = match ev {
+            crate::PowerEvent::WillSleep => "sleep",
+            crate::PowerEvent::DidWake { user: false } => "dark",
+            crate::PowerEvent::DidWake { user: true } => "wake",
+            crate::PowerEvent::ScreenLocked => "lock",
+            crate::PowerEvent::ScreenUnlocked => "unlock",
+        };
+        log.items.push(tag);
+    });
+    super::headless(app, super::Args {
+        script: Some(script.clone()),
+        tree: Some(tree.clone()),
+        frames: Some(8),
+        fps: 60.0,
+        scale: Some(1.0),
+        ..Default::default()
+    });
+    let dump = std::fs::read_to_string(&tree).unwrap();
+    std::fs::remove_file(&script).ok();
+    std::fs::remove_file(&tree).ok();
+    assert!(
+        dump.contains("power:sleep,dark,wake,lock,unlock"),
+        "expected all scripted power events in order in tree dump: {dump}",
+    );
+    let run = super::headless_run().expect("headless run published");
+    let power_events: Vec<_> = run.events().iter().filter_map(|e| match e.event {
+        super::ScriptEvent::Power(ev) => Some(ev),
+        _ => None,
+    }).collect();
+    assert_eq!(
+        power_events,
+        vec![
+            crate::PowerEvent::WillSleep,
+            crate::PowerEvent::DidWake { user: false },
+            crate::PowerEvent::DidWake { user: true },
+            crate::PowerEvent::ScreenLocked,
+            crate::PowerEvent::ScreenUnlocked,
+        ],
+    );
 }

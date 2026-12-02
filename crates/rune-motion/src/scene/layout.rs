@@ -42,6 +42,9 @@ impl Scene {
         if frame.w != old.w {
             self.rebase_trailing(i, frame.w - old.w);
         }
+        if frame.h != old.h {
+            self.rebase_vertical(i, frame.h - old.h);
+        }
         let had_path = self.nodes[i].path.is_some();
         // An explicit landing also cancels motion toward an unchanged target. Comparing only
         // target frames here used to leave a spring running after Runtime::settle_all().
@@ -52,7 +55,7 @@ impl Scene {
             self.end_path(i);
             self.nodes[i].frame = frame;
             self.track_set(i, prop::FRAME, frame);
-            self.nodes[i].dirty = true;
+            self.mark_dirty(i);
             return;
         }
         if old == frame && !had_path {
@@ -95,6 +98,9 @@ impl Scene {
             let trail = self.trail_dual(i);
             po.x += trail.x;
             pv.x += trail.v;
+            let trail_y = self.trail_y_dual(i);
+            po.y += trail_y.x;
+            pv.y += trail_y.v;
             let mut off = [D::c(0.0); 2];
             self.lanes_dual(i, prop::OFFSET.id, &mut off);
             po.x += off[0].x;
@@ -134,7 +140,7 @@ impl Scene {
             self.store.animate_raw(t, &[e[0], cur[1], e[2], cur[3]], anim.x, None);
             self.store.animate_raw(t, &e, anim.y, None);
         }
-        self.nodes[i].dirty = true;
+        self.mark_dirty(i);
     }
 
     pub(super) fn parent_target_origin(&self, i: usize) -> Vec2 {

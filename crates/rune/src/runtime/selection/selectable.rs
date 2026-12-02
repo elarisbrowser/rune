@@ -277,7 +277,7 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn live(&self, path: &str) -> Option<usize> {
-        (0..self.tree.nodes.len()).find(|&i| self.tree.nodes[i].path == path && !self.subtree_exiting(i) && self.allowed(i))
+        self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.allowed(i))
     }
 
     pub(in crate::runtime) fn content_of(&self, i: usize) -> &str {
@@ -291,7 +291,7 @@ impl RuntimeCore {
 
     /// Node `j` is a selectable text of group `g` (not of a group inside it).
     pub(in crate::runtime) fn member(&self, j: usize, g: usize) -> bool {
-        self.is_selectable(j) && self.group_of(j) == Some(g) && !self.subtree_exiting(j) && self.allowed(j)
+        self.is_selectable(j) && self.group_of(j) == Some(g) && !self.subtree_exiting(j) && self.selection_allowed(j)
     }
 
     /// Group `g`'s selectable texts, in tree order.
@@ -319,7 +319,7 @@ impl RuntimeCore {
             EndRef::Mounted(i) => Some(i),
             EndRef::Offscreen(vi, ti) => match self.focus_holder_end(h) {
                 Some(EndRef::Mounted(j)) => Some(j),
-                _ => self.end_group_path(h).and_then(|g| self.live(g)).or_else(|| self.live(&self.offscreen_text(vi, ti).list_path)),
+                _ => self.end_group_path(h).and_then(|g| self.selection_live(g)).or_else(|| self.selection_live(&self.offscreen_text(vi, ti).list_path)),
             },
         }
     }
@@ -341,7 +341,7 @@ impl RuntimeCore {
             ((f, sel.focus), (h, sel.anchor))
         };
         let Some(g_path) = self.end_group_path(h) else { return Vec::new() };
-        let Some(g) = self.live(g_path) else { return Vec::new() };
+        let Some(g) = self.selection_live(g_path) else { return Vec::new() };
         if let (EndRef::Mounted(i0), EndRef::Mounted(i1)) = (first, last) {
             return (i0..=i1).filter(|&j| self.member(j, g)).filter_map(|j| {
                 let len = self.content_of(j).len();
@@ -435,7 +435,7 @@ impl RuntimeCore {
             return Vec::new();
         }
         let watchers: Vec<usize> = (0..self.tree.nodes.len())
-            .filter(|&i| self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_selection_change.is_some()) && !self.subtree_exiting(i) && self.allowed(i))
+            .filter(|&i| self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_selection_change.is_some()) && !self.subtree_exiting(i) && self.selection_allowed(i))
             .collect();
         if watchers.is_empty() && self.edit.sel_heard.by_path.is_empty() { return Vec::new(); }
         let mut selected: Vec<usize> = self.selection_ranges().into_iter().filter(|r| r.1 < r.2).map(|r| r.0).collect();
@@ -444,7 +444,7 @@ impl RuntimeCore {
         {
             for e in [Some(h), self.focus_holder_end(h)].into_iter().flatten() {
                 if let virtual_selection::EndRef::Offscreen(vi, ti) = e
-                    && let Some(ln) = self.live(&self.offscreen_text(vi, ti).list_path)
+                    && let Some(ln) = self.selection_live(&self.offscreen_text(vi, ti).list_path)
                     && !selected.contains(&ln)
                 {
                     selected.push(ln);
@@ -511,9 +511,17 @@ impl RuntimeCore {
 
     /// What copying the selection puts on the clipboard: the nearest [`El::selection_copy`]
     /// around it says, else the text as drawn.
+    #[cfg(any(test, target_arch = "wasm32"))]
     pub(crate) fn copy_text(&self, app: &dyn ViewDriver) -> Option<String> {
+        self.copy_content(app).map(|(text, _)| text)
+    }
+
+    /// The text and HTML copying puts on the clipboard: the nearest [`El::selection_copy`] around
+    /// the selection when it answers, with its [`El::selection_copy_html`] when it has one (else
+    /// the drawn text's HTML, as before), else the text as drawn and its HTML.
+    pub(crate) fn copy_content(&self, app: &dyn ViewDriver) -> Option<(String, Option<String>)> {
         if self.selection_spans_unmounted() {
-            return self.copy_virtual_text(app);
+            return self.copy_virtual_content(app);
         }
         let ranges = self.selection_ranges();
         let (&(first, ..), &(last, ..)) = (ranges.first()?, ranges.last()?);
@@ -525,13 +533,20 @@ impl RuntimeCore {
             let g = self.group_of(first);
             let texts = (p..self.tree.nodes.len())
                 .take_while(|&j| around(p, j))
-                .filter(|&j| self.is_selectable(j) && !self.subtree_exiting(j) && self.allowed(j))
+                .filter(|&j| self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j))
                 .filter(|&j| match g { Some(g) => self.group_of(j) == Some(g), None => j == first })
                 .map(|j| self.selected_piece(j, range_in(&ranges, j).map_or(0..0, |(a, b)| a..b), Some(p)))
                 .collect();
-            if let Some(text) = f(&TextSelection { texts, text: drawn.clone(), backward: self.selection_backward(), truncated: false }) { return Some(text); }
+            let sel = TextSelection { texts, text: drawn.clone(), backward: self.selection_backward(), truncated: false };
+            if let Some(text) = f(&sel) {
+                let html = match self.tree.nodes[p].handlers.selection_copy_html.clone() {
+                    Some(h) => h(&sel),
+                    None => self.copy_html(),
+                };
+                return Some((text, html));
+            }
         }
-        (!drawn.is_empty()).then_some(drawn)
+        (!drawn.is_empty()).then(|| (drawn, self.copy_html()))
     }
 
     /// The texts of `ranges` joined as copying joins them.
@@ -723,13 +738,10 @@ impl RuntimeCore {
         if c == 'a' { return self.select_all_key(app); }
         let Some(h) = holder else { return false };
         let path = self.end_path(h).to_owned();
-        let Some(text) = self.copy_text(app) else { return false };
+        let Some((text, html)) = self.copy_content(app) else { return false };
         log_event!(self, "copy {path}");
         // Its formatting too, as a browser copies a page's selection.
-        match self.copy_html() {
-            Some(html) => tx.copy_rich(crate::ClipboardContent::new(text).with_html(html)),
-            None => tx.copy(text),
-        }
+        tx.copy_text_or_html(text, html);
         true
     }
 
@@ -749,8 +761,7 @@ impl RuntimeCore {
             self.edit.selectable.presses = Default::default();
             self.select_step(phase::Event::Select(phase::Selection::new(path.to_owned(), content, (a, b), (a, b))));
         }
-        let text = self.copy_text(app);
-        let html = text.as_ref().and_then(|_| self.copy_html());
+        let (text, html) = self.copy_content(app).map_or((None, None), |(t, h)| (Some(t), h));
         let Some(menu) = link_menu::build_context_menu(link_menu::ContextMenuTarget {
             has_link: false,
             has_on_link: false,
@@ -764,10 +775,7 @@ impl RuntimeCore {
             anchor: crate::PopupAnchor::Point(x, y),
             on_pick: Box::new(move |_, picked, tx| {
                 if picked == Some("copy") && let Some(text) = text {
-                    match html {
-                        Some(html) => tx.copy_rich(crate::ClipboardContent::new(text).with_html(html)),
-                        None => tx.copy(text),
-                    }
+                    tx.copy_text_or_html(text, html);
                 }
             }),
             field: None,

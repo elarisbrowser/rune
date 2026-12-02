@@ -3,6 +3,7 @@
 //! machine, and the shared host-to-runtime pointer dispatch seam.
 
 use super::*;
+use crate::window::DriverBridge;
 use crate::input::host_events;
 use crate::machine::Effects;
 use crate::{Mods, PointerButton, PointerInput, WheelDelta};
@@ -202,7 +203,7 @@ impl PointerOwnership {
     }
 
     /// True while an injected press holds capture.
-    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
+    #[cfg_attr(not(x11), allow(dead_code))]
     pub(super) fn captured_by_injected(self) -> bool {
         matches!(self, Self::Captured { owner: InputSource::Injected, .. })
     }
@@ -294,6 +295,12 @@ impl OverlayCore {
                 OwnershipEffect::CancelCapture => {
                     app.rt_mut().cancel_pointer();
                     self.dirty = true;
+                    let handled = if source == InputSource::Injected {
+                        self.dispatch_immediate_injected_pointer(app)
+                    } else {
+                        self.dispatch_immediate_pointer(app)
+                    };
+                    if !handled { self.release_frame_hold(); }
                 }
                 OwnershipEffect::Dispatch => self.dispatch_pointer_inner(app, source, event),
             }
@@ -308,7 +315,10 @@ impl OverlayCore {
             PointerInput::Move { x, y } => {
                 if app.rt().pointer_captured() || in_bounds(x, y) {
                     let (vx, vy) = to_view(x, y);
-                    self.dirty |= app.observe_pointer(vx, vy);
+                    if app.observe_pointer(vx, vy) {
+                        self.dirty = true;
+                        self.release_frame_hold();
+                    }
                     if source == InputSource::Native {
                         self.take_titlebar_action(app);
                         self.begin_drag_out(app.rt_mut());
@@ -318,15 +328,28 @@ impl OverlayCore {
                 } else if app.rt().pointer().is_some() {
                     app.rt_mut().pointer_leave();
                     self.dirty = true;
+                    self.release_frame_hold();
                 }
             }
             PointerInput::Down { x, y, button, mods } => {
                 let (vx, vy) = to_view(x, y);
                 self.dispatch_button(app, source, button, true, Some((vx, vy)), mods);
+                let handled = if source == InputSource::Injected {
+                    self.dispatch_immediate_injected_pointer(app)
+                } else {
+                    self.dispatch_immediate_pointer(app)
+                };
+                if !handled { self.release_frame_hold(); }
             }
             PointerInput::Up { x, y, button, mods } => {
                 let (vx, vy) = to_view(x, y);
                 self.dispatch_button(app, source, button, false, Some((vx, vy)), mods);
+                let handled = if source == InputSource::Injected {
+                    self.dispatch_immediate_injected_pointer(app)
+                } else {
+                    self.dispatch_immediate_pointer(app)
+                };
+                if !handled { self.release_frame_hold(); }
             }
             PointerInput::Wheel { x, y, delta, mods, phase } => {
                 let (vx, vy) = to_view(x, y);
@@ -343,15 +366,23 @@ impl OverlayCore {
                     != host_events::WheelOutcome::Ignored
                 {
                     self.dirty = true;
+                    self.release_frame_hold();
                 }
             }
             PointerInput::Leave => {
                 app.rt_mut().pointer_leave();
                 self.dirty = true;
+                self.release_frame_hold();
             }
             PointerInput::Cancel => {
                 app.rt_mut().cancel_pointer();
                 self.dirty = true;
+                let handled = if source == InputSource::Injected {
+                    self.dispatch_immediate_injected_pointer(app)
+                } else {
+                    self.dispatch_immediate_pointer(app)
+                };
+                if !handled { self.release_frame_hold(); }
             }
         }
     }
@@ -432,6 +463,7 @@ impl OverlayCore {
         if self.pointer_owner.step(OwnershipEvent::Leave(InputSource::Native)).is_empty() { return; }
         app.rt_mut().pointer_leave();
         self.dirty = true;
+        self.release_frame_hold();
     }
 
     /// Native non-primary button routed through `PointerOwnership` and the shared button seam.
@@ -456,6 +488,7 @@ impl OverlayCore {
         let scale = self.live_scale().unwrap_or(1.0);
         host_events::wheel(app.rt_mut(), delta, host_events::gesture_phase(phase), scale, self.mods);
         self.dirty = true;
+        self.release_frame_hold();
     }
 
     /// Wayland/XWayland `Input::Wheel` routed through `PointerOwnership` and `wheel_core`.
@@ -471,7 +504,10 @@ impl OverlayCore {
     pub(super) fn native_surface_move(&mut self, app: &mut dyn OverlayApp, x: f32, y: f32) {
         if self.pointer_owner.step(OwnershipEvent::Move(InputSource::Native)).is_empty() { return; }
         let zoom = app.rt().zoom();
-        self.dirty |= app.observe_pointer(x / zoom, y / zoom);
+        if app.observe_pointer(x / zoom, y / zoom) {
+            self.dirty = true;
+            self.release_frame_hold();
+        }
     }
 
     /// Test helper: publishes an explicit `(origin_px, scale)` snapshot when `presence.shown()`,

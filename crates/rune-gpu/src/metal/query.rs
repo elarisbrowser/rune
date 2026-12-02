@@ -17,14 +17,20 @@ use super::{Obj, send_sync};
 #[derive(Debug)]
 pub(crate) struct QuerySet {
     pub(super) raw: Arc<QueryRaw>,
+    /// The queries the set was made with, which a resolve's range must fit.
+    pub(super) count: u32,
 }
 
 #[derive(Debug)]
 pub(crate) struct QueryRaw(pub(super) Obj<dyn MTLCounterSampleBuffer>);
 send_sync!(QueryRaw);
 
-/// Whether passes can sample timestamps at their boundaries.
-pub(super) fn supported(device: &Obj<dyn MTLDevice>) -> bool { device.supportsCounterSampling(MTLCounterSamplingPoint::AtStageBoundary) }
+/// Whether passes can sample timestamps at their boundaries: stage-boundary sampling and a
+/// `timestamp` counter set, which `QuerySet::new` samples into.
+pub(super) fn supported(device: &Obj<dyn MTLDevice>) -> bool {
+    device.supportsCounterSampling(MTLCounterSamplingPoint::AtStageBoundary)
+        && device.counterSets().is_some_and(|sets| sets.iter().any(|s| s.name().to_string() == "timestamp"))
+}
 
 impl QuerySet {
     pub(super) fn new(device: &Obj<dyn MTLDevice>, desc: &wgpu::QuerySetDescriptor<'_>) -> Self {
@@ -38,7 +44,7 @@ impl QuerySet {
         let timestamp = sets.iter().find(|s| s.name().to_string() == "timestamp").expect("a Metal timestamp counter set");
         d.setCounterSet(Some(&timestamp));
         let raw = device.newCounterSampleBufferWithDescriptor_error(&d).unwrap_or_else(|e| panic!("a Metal counter sample buffer: {}", e.localizedDescription()));
-        QuerySet { raw: Arc::new(QueryRaw(raw)) }
+        QuerySet { raw: Arc::new(QueryRaw(raw)), count: desc.count }
     }
 }
 

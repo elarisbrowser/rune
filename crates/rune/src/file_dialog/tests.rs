@@ -1,5 +1,41 @@
 use super::*;
 #[test]
+fn options_default_to_add_to_recent_true_and_builder_toggles_it() {
+    let default_opts = FileDialogOptions::default();
+    assert!(default_opts.add_to_recent);
+
+    let spread_opts = FileDialogOptions { title: "Subtitles".into(), ..Default::default() };
+    assert!(spread_opts.add_to_recent);
+
+    let private_opts = spread_opts.add_to_recent(false);
+    assert!(!private_opts.add_to_recent);
+    assert_eq!(private_opts.title, "Subtitles");
+
+    let reenabled = private_opts.add_to_recent(true);
+    assert!(reenabled.add_to_recent);
+}
+
+#[test]
+fn headless_tree_json_records_add_to_recent_only_when_opted_out() {
+    fn view(_: &Import, _: &mut Cx<Import>) -> El {
+        el().key("private").size(80.0, 20.0).on_press_tx(|_: &mut Import, tx: &mut Tx| {
+            let options = FileDialogOptions { title: "Pick Subtitle".into(), ..Default::default() }
+                .add_to_recent(false);
+            tx.open_file(options, |s: &mut Import, result, _| s.answers.push(result.map_err(|e| e.0)));
+        })
+    }
+    let mut rt = Runtime::new(Import::default(), view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    press(&mut rt);
+    let (_, opts) = rt.file_dialog().expect("dialog should be open");
+    assert!(!opts.add_to_recent);
+    assert_eq!(
+        rt.file_dialog_json().unwrap(),
+        serde_json::json!({ "kind": "open", "title": "Pick Subtitle", "filters": [], "addToRecent": false })
+    );
+}
+
+#[test]
 fn scripted_dialogs_preserve_order_unicode_paths_and_cancellation() {
     let path = PathBuf::from("/fixture/录音.wav");
     let dialogs = FileDialogs::scripted([
@@ -284,4 +320,42 @@ fn concurrent_host_overlay_and_cancel_paths_work_for_open_files() {
     assert!(ov.file_dialog().is_none());
     ov.frame(2.0 / 60.0);
     assert_eq!(ov.state.answers, [Err("overlays cannot open file dialogs".to_owned())]);
+}
+
+#[test]
+fn options_new_and_filter_patterns_handle_mime_and_extensions() {
+    let options = FileDialogOptions::new().filter("Images", &["image/*"]);
+    assert_eq!(options.title, "");
+    assert!(options.add_to_recent);
+    assert_eq!(options.filters, vec![("Images".to_owned(), vec!["image/*".to_owned()])]);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use super::filter::{FilterPattern, extension_only_filter, parse_filter_pattern};
+
+        assert_eq!(parse_filter_pattern("image/*"), Some(FilterPattern::Mime("image/*".into())));
+        assert_eq!(parse_filter_pattern("IMAGE/PNG"), Some(FilterPattern::Mime("image/png".into())));
+        assert_eq!(
+            parse_filter_pattern("image/svg+xml"),
+            Some(FilterPattern::Mime("image/svg+xml".into()))
+        );
+        assert_eq!(parse_filter_pattern("png"), Some(FilterPattern::Extension("png".into())));
+        assert_eq!(parse_filter_pattern("*.jpg"), Some(FilterPattern::Extension("jpg".into())));
+        assert_eq!(parse_filter_pattern("*"), Some(FilterPattern::Wildcard));
+        assert_eq!(parse_filter_pattern("*/*"), Some(FilterPattern::Wildcard));
+        assert_eq!(parse_filter_pattern(""), None);
+        assert_eq!(parse_filter_pattern("image/"), None);
+        assert_eq!(parse_filter_pattern("/png"), None);
+        assert_eq!(parse_filter_pattern("a/b/c"), None);
+        assert_eq!(parse_filter_pattern("text/plain; charset=utf-8"), None);
+        assert_eq!(parse_filter_pattern("png\0txt"), None);
+
+        // macOS extension-only filtering strips MIME entries and preserves plain extensions.
+        assert!(extension_only_filter(&["image/*".into()]).is_empty());
+        assert_eq!(
+            extension_only_filter(&["image/*".into(), "png".into(), ".jpg".into(), "*.webp".into()]),
+            vec!["png".to_owned(), "jpg".to_owned(), "webp".to_owned()]
+        );
+        assert_eq!(extension_only_filter(&["*".into()]), vec!["*".to_owned()]);
+    }
 }

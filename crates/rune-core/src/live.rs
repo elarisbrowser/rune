@@ -4,6 +4,7 @@ use std::sync::{Arc, Weak, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 use portable_atomic::AtomicU128;
 use rune_motion::{Anim, Spring};
+use crate::sync::lock_unpoisoned;
 use crate::{Color, Waker};
 
 /// A linear, render-time track. Keep it in app state and bind it like a `Live` value.
@@ -36,7 +37,7 @@ struct Linear {
 }
 impl Linear {
     fn start(&self, clock: &Arc<()>, now: f64) -> f64 {
-        let mut starts = self.starts.lock().unwrap();
+        let mut starts = lock_unpoisoned(&self.starts);
         starts.retain(|(clock, _)| clock.strong_count() > 0);
         let clock = Arc::downgrade(clock);
         if let Some((_, start)) = starts.iter().find(|(c, _)| c.ptr_eq(&clock)) { return *start; }
@@ -72,11 +73,11 @@ impl LiveText {
     pub fn new(text: impl Into<Arc<str>>) -> Self {
         Self { text: Arc::new(Mutex::new(text.into())), source: Source::new(0) }
     }
-    pub fn get(&self) -> Arc<str> { self.text.lock().unwrap().clone() }
+    pub fn get(&self) -> Arc<str> { lock_unpoisoned(&self.text).clone() }
     pub fn set(&self, text: impl Into<Arc<str>>) -> bool {
         let text = text.into();
         {
-            let mut current = self.text.lock().unwrap();
+            let mut current = lock_unpoisoned(&self.text);
             if *current == text { return false; }
             *current = text;
             self.source.value.fetch_add(1, Ordering::Release);
@@ -87,7 +88,7 @@ impl LiveText {
     #[doc(hidden)]
     pub fn read(&self, seen: &mut Option<u128>) -> Option<Arc<str>> {
         if *seen == Some(self.source.value.load(Ordering::Acquire)) { return None; }
-        let text = self.text.lock().unwrap();
+        let text = lock_unpoisoned(&self.text);
         *seen = Some(self.source.value.load(Ordering::Acquire));
         Some(text.clone())
     }
@@ -167,6 +168,19 @@ impl<T: LiveValue> Live<T> {
         self.source.notify();
         true
     }
+    /// [`Self::set`], with the velocity (units per second) a smoothed binding's spring starts at
+    /// instead of the one it has: a motion handed over to a new value, as a flight picked up
+    /// mid-way in a new frame of reference, or a gesture's release. Unsmoothed bindings land as
+    /// with `set`, and so do colour (`El::live_fill` and the like), `El::live_range_value` and
+    /// `El::live_rect` bindings, whose motion has no velocity to start from.
+    pub fn set_with_velocity(&self, value: T, velocity: T) -> bool {
+        let (Some(bits), Some(vel)) = (value.encode(), velocity.encode()) else { return false };
+        self.source.value.store(bits, Ordering::Release);
+        self.source.active.store(vel, Ordering::Release);
+        self.source.bump_seq(KIND_MOVING);
+        self.source.notify();
+        true
+    }
     /// Publishes `value` to land immediately on bound elements without running a
     /// [`Self::smooth`] spring, cancelling any running or delayed motion on that property.
     pub fn snap(&self, value: T) -> bool {
@@ -226,6 +240,7 @@ const KIND_MASK: u64 = 0b11;
 const KIND_SET: u64 = 0;
 const KIND_SNAP: u64 = 1;
 const KIND_PULSE: u64 = 2;
+const KIND_MOVING: u64 = 3;
 
 #[doc(hidden)]
 #[derive(Clone, Copy)]
@@ -233,11 +248,13 @@ pub enum LatchOp {
     Snap(u128),
     Set(u128),
     Pulse { active: u128, rest: u128, hold: f64 },
+    /// `Live::set_with_velocity`: `to`, its spring starting at `velocity`.
+    Moving { to: u128, velocity: u128 },
 }
 
 #[doc(hidden)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Property { Opacity, Offset, Scale, Rotation, Fill, Rect, Blur, Trim, TextColor, Border, Shadow, GradientTop, GradientBottom, RangeValue }
+pub enum Property { Opacity, Offset, Scale, Rotation, Fill, Rect, Blur, Trim, TextColor, Border, Shadow, GradientTop, GradientBottom, RangeValue, IconProgress }
 impl Property {
     /// A colour: it moves paint only, never geometry.
     pub fn is_color(self) -> bool {
@@ -290,6 +307,7 @@ impl Bound {
         let op = match seq & KIND_MASK {
             KIND_SNAP => LatchOp::Snap(bits),
             KIND_SET => LatchOp::Set(bits),
+            KIND_MOVING => LatchOp::Moving { to: bits, velocity: self.source.active.load(Ordering::Acquire) },
             _ => LatchOp::Pulse {
                 active: self.source.active.load(Ordering::Acquire),
                 rest: bits,

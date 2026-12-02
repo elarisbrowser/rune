@@ -17,7 +17,7 @@ use crate::sources::{Compiled, Sources};
 use crate::task::{self, Sched};
 use crate::ui::host::HostNode;
 use crate::ui::rows::Spec;
-use crate::ui::view::mix;
+use crate::ui::view::{mix, mix_salt};
 use crate::ui::{Callback, Env, Event, attach, top, with_frame};
 use crate::vm::{Base, Setup, Vm};
 use crate::watchdog;
@@ -87,6 +87,7 @@ pub(crate) struct Inner {
     pub(crate) salt: Cell<u64>,
     pub(crate) dark: Cell<bool>,
     pub(crate) reduced_motion: Cell<bool>,
+    pub(crate) force_reduced_motion: Cell<bool>,
     pub(crate) clock: Cell<f64>,
     /// The earliest task deadline on the frame clock, or infinity.
     deadline: Cell<f64>,
@@ -125,6 +126,7 @@ impl Script {
             salt: Cell::new(1),
             dark: Cell::new(true),
             reduced_motion: Cell::new(false),
+            force_reduced_motion: Cell::new(false),
             clock: Cell::new(0.0),
             deadline: Cell::new(f64::INFINITY),
             metrics: Cell::new(Metrics::default()),
@@ -154,6 +156,28 @@ impl Script {
         self.inner.shared.set_waker(waker);
     }
 
+    /// Forces reduced motion for this script regardless of the window's
+    /// [`Cx::is_reduced_motion`].
+    ///
+    /// While `on` is `true`, surfaces, `view.reducedMotion`, host nodes
+    /// ([`NodeArgs::reduced_motion`](crate::NodeArgs::reduced_motion)), and transition props
+    /// (`enter`, `exit` other than `none`, and `layout`) render as if reduced motion were on,
+    /// whatever the window reports. Setting it back to `false` follows the window again. When
+    /// the effective reduced-motion state changes, every memo rebuilds on the next render.
+    pub fn set_reduced_motion(&self, on: bool) {
+        let i = &self.inner;
+        let prev = i.effective_reduced_motion();
+        if i.force_reduced_motion.replace(on) != on && i.effective_reduced_motion() != prev {
+            i.salt.set(i.salt.get().wrapping_add(1));
+        }
+    }
+
+    /// Whether the host has forced reduced motion for this script via
+    /// [`Script::set_reduced_motion`].
+    pub fn reduced_motion(&self) -> bool {
+        self.inner.force_reduced_motion.get()
+    }
+
     /// Runs what is due: finished host calls, `task.wait`/`task.delay` deadlines up to `now`
     /// (`AppSpec::poll`'s clock) and deferred tasks, then asks for a frame at the next deadline.
     /// Returns true when script code ran. With nothing due it returns at once and never enters
@@ -173,19 +197,20 @@ impl Script {
     pub fn surface<S: 'static>(&self, cx: &Cx<S>, name: &str) -> El {
         let i = &self.inner;
         let dark = cx.system_dark();
-        let reduced = cx.is_reduced_motion();
         i.dark.set(dark);
-        if i.reduced_motion.replace(reduced) != reduced {
-            i.salt.set(i.salt.get().wrapping_add(1));
-        }
+        i.reduced_motion.set(cx.is_reduced_motion());
+        let reduced = i.effective_reduced_motion();
         // The surface's root is keyed by its memo id, whatever key the script gave it.
         let id = format!("{}{name}", i.prefix);
-        rune::memo::memo_with_hash(id.clone(), mix(mix(i.version.get(), i.salt.get()), u64::from(reduced)), || i.render::<S>(name, dark).key(id))
+        let salt = mix_salt(i.salt.get(), dark, reduced);
+        rune::memo::memo_with_hash(id.clone(), mix(i.version.get(), salt), || i.render::<S>(name, dark, reduced).key(id))
     }
 
     /// Runs the surface's render function now, outside any memo: the cost of a rebuild.
     pub fn render_uncached<S: 'static>(&self, name: &str, dark: bool) -> El {
-        self.inner.render::<S>(name, dark)
+        let i = &self.inner;
+        i.dark.set(dark);
+        i.render::<S>(name, dark, i.effective_reduced_motion())
     }
 
     /// Recompiles from `sources` and swaps the VM. `saveHotState()` from the old VM is passed to
@@ -283,6 +308,10 @@ impl Script {
 }
 
 impl Inner {
+    pub(crate) fn effective_reduced_motion(&self) -> bool {
+        self.reduced_motion.get() || self.force_reduced_motion.get()
+    }
+
     pub(crate) fn vm(&self) -> Option<Rc<Vm>> {
         self.vm.borrow().clone()
     }
@@ -355,7 +384,12 @@ impl Inner {
         }
         self.deadline.set(deadline.unwrap_or(f64::INFINITY));
         match (tx, wait) {
-            (Some(tx), Some(wait)) => tx.wake_after(Duration::from_secs_f64(wait)),
+            // A wait no `Duration` holds (`math.huge`) never comes due, so it asks for no wake.
+            (Some(tx), Some(wait)) => {
+                if let Ok(wait) = Duration::try_from_secs_f64(wait) {
+                    tx.wake_after(wait);
+                }
+            }
             (None, Some(_)) if changed => self.shared.wake(),
             _ => {}
         }
@@ -401,6 +435,8 @@ impl Inner {
                 rows: None,
                 entered: None,
                 scroll: Some(item.pos),
+                drag: None,
+                href: None,
                 fields: Rc::new([]),
             };
             self.handle(&item.cb, event, Some(tx));
@@ -567,7 +603,7 @@ impl Inner {
         })
     }
 
-    pub(crate) fn render<S: 'static>(&self, name: &str, dark: bool) -> El {
+    pub(crate) fn render<S: 'static>(&self, name: &str, dark: bool, reduced_motion: bool) -> El {
         let attach = attach::<S>();
         let card = |message: &str| error_card(message, &self.options.palette, dark, attach, self.weak.clone());
         if let Some(err) = self.failed.borrow().as_ref() {
@@ -577,7 +613,6 @@ impl Inner {
         let Some(render) = vm.export(name) else {
             return card(&format!("init.luau exports no {name} function"));
         };
-        let reduced_motion = self.reduced_motion.get();
         let env = self.env(&vm, dark, reduced_motion);
         let built = with_frame(attach, env.clone(), || {
             self.timed(&vm, |vm| {
@@ -607,10 +642,12 @@ impl Inner {
 
     pub(crate) fn row<S: 'static>(&self, spec: &Spec, i: usize) -> El {
         let Some(vm) = self.vm().filter(|vm| vm.id == spec.render.vm) else { return rune::el() };
-        let env = self.env(&vm, self.dark.get(), self.reduced_motion.get());
+        let env = self.env(&vm, spec.dark, spec.reduced_motion);
         let r = spec.render.func.r;
-        let built = with_frame(attach::<S>(), env, || {
+        let built = with_frame(attach::<S>(), env.clone(), || {
             self.timed(&vm, |vm| {
+                vm.view.raw_set("dark", spec.dark)?;
+                vm.view.raw_set("reducedMotion", spec.reduced_motion)?;
                 let out = vm.function(r)?.call::<Value>(i + 1)?;
                 take_root(out)
             })
@@ -619,6 +656,9 @@ impl Inner {
         m.rows += 1;
         self.metrics.set(m);
         self.note_schedule(&vm);
+        if env.memo_failed.get() {
+            self.salt.set(self.salt.get().wrapping_add(1));
+        }
         built.unwrap_or_else(|err| {
             let err = ScriptError::from(err);
             self.log(LogLevel::Error, &err.message);
@@ -651,3 +691,7 @@ pub(crate) fn take_root(out: Value) -> mlua::Result<El> {
 #[cfg(test)]
 #[path = "script_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "reduced_motion_tests.rs"]
+mod reduced_motion_tests;

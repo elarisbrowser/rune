@@ -19,6 +19,9 @@ use crate::Data;
 
 type BuildNode = dyn Fn(&mut NodeArgs) -> Result<El, String>;
 
+/// The props a node has, asked by name ([`HostNode::props`]).
+type KnownProps = dyn Fn(&str) -> bool;
+
 /// A node an app adds to `ui`: `ui.<name>(props, children)` calls `build` with the props as
 /// [`NodeArgs`]. Use it for native views a script places (a code view, a terminal) and for the
 /// app's own controls (a button, a switch).
@@ -28,7 +31,7 @@ pub struct HostNode {
     pub(crate) build: Rc<BuildNode>,
     /// The props the node has ([`HostNode::props`]): a key that is neither one of them nor a
     /// standard prop is unknown ([`super::unknown_prop`]).
-    known: Option<Rc<dyn Fn(&str) -> bool>>,
+    known: Option<Rc<KnownProps>>,
 }
 
 impl HostNode {
@@ -265,9 +268,10 @@ pub(crate) unsafe extern "C-unwind" fn ui_host(state: *mut ffi::lua_State) -> c_
         };
         guard(state, || {
             let args = top(|frame| -> Result<NodeArgs, String> {
-                let mut props = if props_at > 0 { host_props(state, props_at, frame)? } else { Vec::new() };
+                let mut budget = crate::data::MAX_VALUES;
+                let mut props = if props_at > 0 { host_props(state, props_at, frame, &mut budget)? } else { Vec::new() };
                 if over_at > 0 {
-                    props.extend(host_props(state, over_at, frame)?);
+                    props.extend(host_props(state, over_at, frame, &mut budget)?);
                 }
                 let children = match children_at {
                     0 => Vec::new(),
@@ -308,7 +312,7 @@ unsafe fn build_from(state: *mut ffi::lua_State, el: El, tables: [c_int; 2], arg
                     let unknown = |name: &str| !own && node.known.as_ref().is_some_and(|known| !known(name));
                     match props::key_atom(state, -2) {
                         // The build attaches the handlers it takes; one it didn't read is unknown.
-                        Ok(Atom::OnPress | Atom::OnHover | Atom::OnMiddlePress | Atom::OnScroll) => {
+                        Ok(Atom::OnPress | Atom::OnHover | Atom::OnMiddlePress | Atom::OnDrag | Atom::OnLink | Atom::OnScroll) => {
                             if let Some(k) = key
                                 && unknown(k)
                             {
@@ -323,7 +327,7 @@ unsafe fn build_from(state: *mut ffi::lua_State, el: El, tables: [c_int; 2], arg
                 }
             }
         }
-        p.finish(arena.get_mut(slot), env, false, None, *attach);
+        p.finish(arena.get_mut(slot), env, false, None, attach);
         let handle = arena.handle(slot);
         // SAFETY: pushes the handle as this C function's result.
         unsafe { ffi::lua_pushlightuserdata(state, handle) };
@@ -332,7 +336,12 @@ unsafe fn build_from(state: *mut ffi::lua_State, el: El, tables: [c_int; 2], arg
     .unwrap_or_else(|| Err("ui nodes can only be built while rendering".into()))
 }
 
-unsafe fn host_props(state: *mut ffi::lua_State, idx: c_int, frame: &Frame) -> Result<Vec<(Key, Prop)>, String> {
+unsafe fn host_props(
+    state: *mut ffi::lua_State,
+    idx: c_int,
+    frame: &Frame,
+    budget: &mut usize,
+) -> Result<Vec<(Key, Prop)>, String> {
     let mut out = Vec::new();
     // SAFETY: walks the table at `idx`, popping each value.
     unsafe {
@@ -350,7 +359,7 @@ unsafe fn host_props(state: *mut ffi::lua_State, idx: c_int, frame: &Frame) -> R
                 Value::Num(n) => Some(Prop::Number(n)),
                 Value::Str(s) => Some(Prop::String(s.to_owned())),
                 Value::Func => Some(Prop::Function(Handler(frame.env.reference(state, -1)))),
-                Value::Other("table") => Some(Prop::Data(crate::data::from_stack(state, -1))),
+                Value::Other("table") => Some(Prop::Data(crate::data::from_stack_budget(state, -1, budget))),
                 Value::Nil | Value::Other(_) => None,
             };
             if let (Some(k), Some(v)) = (key, value) {

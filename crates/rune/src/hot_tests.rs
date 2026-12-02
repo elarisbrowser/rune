@@ -375,6 +375,7 @@ fn remaining_app_hooks_dispatch_through_patch_table_with_panic_fallback() {
         quits: u32,
         rests: u32,
         reopens: Vec<bool>,
+        power: Vec<crate::PowerEvent>,
         urls: Vec<String>,
         files: Vec<Vec<std::path::PathBuf>>,
     }
@@ -396,6 +397,7 @@ fn remaining_app_hooks_dispatch_through_patch_table_with_panic_fallback() {
         .on_quit(|s, _| { panics_once(); s.quits += 1; })
         .on_rest(|s, _| { panics_once(); s.rests += 1; true })
         .on_reopen(|s, vis, _| { panics_once(); s.reopens.push(vis); true })
+        .on_power(|s, ev, _| { panics_once(); s.power.push(ev); })
         .on_open_url(|s, url, _| { panics_once(); s.urls.push(url.to_owned()); })
         .on_open_files(|s, paths, _| { panics_once(); s.files.push(paths.to_vec()); });
 
@@ -426,7 +428,7 @@ fn remaining_app_hooks_dispatch_through_patch_table_with_panic_fallback() {
     assert_eq!((win.rt.state.close_requests, CALLS.get()), (1, 2), "on_close_request");
 
     CALLS.set(0);
-    assert_eq!(win.run_on_quit_request(), Some(crate::QuitResponse::Defer));
+    assert_eq!(win.run_on_quit_request(crate::QuitReason::User), Some(crate::QuitResponse::Defer));
     assert_eq!((win.rt.state.quit_requests, CALLS.get()), (1, 2), "on_quit_request");
 
     CALLS.set(0);
@@ -446,6 +448,11 @@ fn remaining_app_hooks_dispatch_through_patch_table_with_panic_fallback() {
     for f in win.shared.take_updates() { win.rt.update_if(f); }
     assert!(handled.load(Ordering::Relaxed));
     assert_eq!((win.rt.state.reopens.as_slice(), CALLS.get()), (&[true][..], 2), "on_reopen");
+
+    CALLS.set(0);
+    assert!(win.queue_on_power(crate::PowerEvent::DidWake { user: true }));
+    for f in win.shared.take_updates() { win.rt.update_if(f); }
+    assert_eq!((win.rt.state.power.as_slice(), CALLS.get()), (&[crate::PowerEvent::DidWake { user: true }][..], 2), "on_power");
 
     CALLS.set(0);
     inbox.receive("myapp://open?id=1".into());
@@ -477,6 +484,7 @@ fn cx_defaults_survive_hot_builds_and_discard_panicked_writes() {
         cx.press_cursor(crate::el::Cursor::Pointer);
         cx.force_focus_rings();
         cx.web_focus();
+        cx.press_on_return();
         el().size(40.0, 20.0)
     }
     CALLS.set(0);
@@ -489,6 +497,7 @@ fn cx_defaults_survive_hot_builds_and_discard_panicked_writes() {
     assert_eq!(rt.commit.defaults.press_cursor, Some(crate::el::Cursor::Pointer), "cx.press_cursor survives hot builds");
     assert!(rt.commit.defaults.force_focus_rings, "cx.force_focus_rings survives hot builds");
     assert!(rt.commit.defaults.web_focus, "cx.web_focus survives hot builds");
+    assert!(rt.commit.defaults.press_on_return, "cx.press_on_return survives hot builds");
 }
 
 #[test]
@@ -592,4 +601,140 @@ fn patched_or_original_evaluates_and_reuses_non_copy_args() {
     assert_eq!(built, 1, "argument expressions must be evaluated once");
     assert_eq!(CALLS.get(), 2, "fallback runs once after panic");
     assert_eq!(out, ["payload-1"]);
+}
+
+#[test]
+fn an_unwritable_park_file_is_an_error_not_a_panic() {
+    let dir = std::env::temp_dir().join(format!("rune-hot-write-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let blocker = dir.join("not-a-dir");
+    std::fs::write(&blocker, b"x").unwrap();
+    // Its parent is a file, so the folder it needs cannot be made.
+    let path = blocker.join("park");
+    let caught = std::panic::catch_unwind(|| {
+        let _ = atomic_write(&path, b"parked");
+    });
+    assert!(caught.is_ok(), "a failed write is reported, not a panic");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_failed_park_write_says_what_went_wrong() {
+    let dir = std::env::temp_dir().join(format!("rune-hot-park-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let blocker = dir.join("not-a-dir");
+    std::fs::write(&blocker, b"x").unwrap();
+    let err = atomic_write(&blocker.join("park"), b"parked").expect_err("a write under a file must fail");
+    assert!(err.raw_os_error().is_some(), "the OS error is kept: {err}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn hot_patch_reruns_setup_before_view_with_window_text_system_and_font_changes() {
+    const LABEL: &str = "Hot setup text";
+    const STYLE: crate::TextStyle = crate::TextStyle::new(14.0, 400.0);
+
+    #[derive(Default)]
+    struct SetupState {
+        setups: usize,
+        wakes: usize,
+        measured_width: f32,
+        seen_in_view: std::cell::Cell<usize>,
+        view_width: std::cell::Cell<f32>,
+    }
+
+    fn setup(s: &mut SetupState, wake: Waker) {
+        s.setups += 1;
+        if s.setups == 2 {
+            // Simulate a setup edit that switches font families and triggers a wake.
+            crate::text::choose_families("ui-monospace", "ui-monospace");
+            wake();
+        }
+        s.measured_width = crate::text::measure(LABEL, &[], STYLE, None).0;
+    }
+
+    fn view(s: &SetupState, _: &mut Cx<SetupState>) -> El {
+        s.seen_in_view.set(s.setups);
+        s.view_width.set(crate::text::measure(LABEL, &[], STYLE, None).0);
+        el().key(format!("setup-{}", s.setups)).child(crate::text(LABEL).font(STYLE))
+    }
+
+    // Isolate thread-local font-family changes on a fresh thread so sibling tests stay clean.
+    std::thread::spawn(|| {
+        let woken = Arc::new(AtomicU64::new(0));
+        let woken_clone = woken.clone();
+        let waker: Waker = Arc::new(move || { woken_clone.fetch_add(1, Ordering::Relaxed); });
+
+        let mut spec = AppSpec::new("hot-setup", (240.0, 80.0), SetupState::default, view);
+        spec.setup = Some(setup);
+        let hub: &'static Hub = Box::leak(Box::default());
+        let mut rt = crate::tooling::runtime_for(&spec, SetupState::default(), spec.size, Env::new(true, 1.0), waker);
+        rt.frame.set_hot(Session::join(hub, Arc::new(|| {})));
+
+        assert_eq!(rt.state.setups, 1, "setup runs once at startup");
+        rt.frame(0.0);
+        let initial_width = rt.state.view_width.get();
+        assert_eq!(rt.state.setups, 1, "a normal frame does not re-run setup");
+        assert_eq!(rt.state.seen_in_view.get(), 1);
+        assert_eq!(rt.state.measured_width, initial_width, "startup setup uses the window TextSystem");
+        assert!(rt.find("setup-1").is_some());
+
+        // A hot patch re-runs setup before committing the view, applying any font-family
+        // change made in setup on that very first patched frame.
+        hub.patched();
+        rt.frame(0.0);
+        assert_eq!(rt.state.setups, 2, "hot patch re-runs setup once");
+        assert_eq!(rt.state.seen_in_view.get(), 2, "patched view sees state updated by setup");
+        assert!(rt.find("setup-2").is_some());
+        assert_eq!(rt.font_families(), ("ui-monospace", "ui-monospace"));
+        assert_ne!(rt.state.view_width.get(), initial_width, "view renders with the updated font family");
+        assert_eq!(woken.load(Ordering::Relaxed), 1, "setup keeps a working waker on re-run");
+
+        // Subsequent frames without another patch must not re-run setup again.
+        rt.update(|s, _| s.wakes += 1);
+        rt.frame(0.0);
+        assert_eq!(rt.state.setups, 2, "later frames do not re-run setup until the next patch");
+
+        // A second hot patch lends the updated window TextSystem into setup too.
+        hub.patched();
+        rt.frame(0.0);
+        assert_eq!(rt.state.setups, 3);
+        assert_eq!(rt.state.measured_width, rt.state.view_width.get());
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn panicking_hot_setup_falls_back_to_original_without_losing_state() {
+    CALLS.set(0);
+
+    fn setup(s: &mut usize, _wake: Waker) {
+        if *s >= 1 {
+            panics_once();
+        }
+        *s += 10;
+    }
+
+    fn view(s: &usize, _: &mut Cx<usize>) -> El {
+        el().key(format!("v-{s}")).size(20.0, 20.0)
+    }
+
+    let mut spec = AppSpec::new("hot-setup-panic", (100.0, 100.0), || 0usize, view);
+    spec.setup = Some(setup);
+    let hub: &'static Hub = Box::leak(Box::default());
+    let mut rt = crate::tooling::runtime_for(&spec, 0usize, spec.size, Env::new(true, 1.0), Arc::new(|| {}));
+    rt.frame.set_hot(Session::join(hub, Arc::new(|| {})));
+
+    assert_eq!(rt.state, 10);
+    rt.frame(0.0);
+    assert!(rt.find("v-10").is_some());
+
+    // First call inside the patch panics (standing in for a broken patched setup body);
+    // patched_or_original! falls back to the startup setup pointer and keeps live state intact.
+    hub.patched();
+    rt.frame(0.0);
+    assert_eq!(CALLS.get(), 2, "startup setup runs once after patched setup panics");
+    assert_eq!(rt.state, 20);
+    assert!(rt.find("v-20").is_some());
 }

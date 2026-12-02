@@ -3,7 +3,7 @@
 //! of text seen before costs a copy. An icon's mask is kept the same way, under what it draws
 //! (its body and view box) and its size and facing, so a first screen's icons aren't parsed and
 //! filled again either. It's a cache of computed inputs, not a picture: every mask
-//! is keyed by what decides its texels (the font by its identity, ont_identity, never this run's id;
+//! is keyed by what decides its texels (the font by its identity, `font_identity`, never this run's id;
 //! the glyph, size, variation, x and y phase, dilation, look, slant and synthetic bold), and the
 //! whole cache by this build's link stamp, so any other build, font or setting misses and fills
 //! as before. It's read before the first frame wherever the app reads it from ([`offer`]), and
@@ -31,7 +31,7 @@ pub const BUDGET: usize = 1 << 20;
 const SETTLE: f64 = 3.0;
 const BETWEEN: f64 = 30.0;
 
-/// A mask's key with the font named by its identity (ont_identity).
+/// A mask's key with the font named by its identity (`font_identity`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct StableKey {
     font: u64,
@@ -59,15 +59,16 @@ impl StableKey {
         StableKey { font, index: key.index, glyph: key.glyph, size: key.size, coords: key.coords, dilation: key.dilation, subpx: key.subpx, subpy: key.subpy, apple: key.apple, skew: key.skew, bold: key.bold, color: false }
     }
 
-    /// An icon's drawing at `size` (the atlas's word for it: canvas, shortfall and facing), named
-    /// by what it draws, so the same icon is the same key in every launch of a build.
-    fn icon(icon: &Icon, size: u32) -> StableKey {
+    /// An icon's drawing at `size` (the atlas's word for it: canvas, shortfall and facing) and
+    /// quantized `stroke_scale`, named by what it draws, so the same icon is the same key in every
+    /// launch of a build.
+    fn icon(icon: &Icon, size: u32, stroke_scale: u16) -> StableKey {
         use std::hash::{Hash, Hasher};
         let mut h = rustc_hash::FxHasher::default();
         icon.body.hash(&mut h);
         icon.view.to_bits().hash(&mut h);
         let id = h.finish();
-        StableKey { font: ICON_FONT, index: 0, glyph: (id >> 32) as u32, size, coords: id, dilation: 0, subpx: 0, subpy: 0, apple: 0, skew: 0, bold: false, color: false }
+        StableKey { font: ICON_FONT, index: u32::from(stroke_scale), glyph: (id >> 32) as u32, size, coords: id, dilation: 0, subpx: 0, subpy: 0, apple: 0, skew: 0, bold: false, color: false }
     }
 
     /// Colour glyph `key`'s (its `color_key`).
@@ -96,7 +97,11 @@ impl StableKey {
 struct Entry { w: u32, h: u32, left: i32, top: i32, lcd: bool, color: bool, at: usize }
 
 impl Entry {
-    fn len(&self) -> usize { (self.w * self.h) as usize * if self.color { 4 } else { 1 } }
+    /// Its bytes, saturated: a corrupt entry's `w * h` is checked against the file, never
+    /// multiplied into a panic.
+    fn len(&self) -> usize {
+        (self.w as usize).saturating_mul(self.h as usize).saturating_mul(if self.color { 4 } else { 1 })
+    }
 }
 
 /// Masks an earlier launch of this build saved, decoded.
@@ -127,23 +132,29 @@ fn decode(bytes: &[u8], stamp: Option<u64>) -> Option<MaskCache> {
     let u32_at = |b: &[u8], i: usize| b.get(i..i + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
     if u32_at(rest, 0)? != FORMAT || rest.get(4..12)? != stamp.to_le_bytes() { return None; }
     let count = u32_at(rest, 12)? as usize;
-    let table = rest.get(16..16 + count * ENTRY_BYTES)?;
-    let data = rest.get(16 + count * ENTRY_BYTES..)?.to_vec();
+    // A count or an entry larger than the bytes that hold it is no cache: a corrupt or hostile
+    // file must not overflow the table's or a mask's size and be read as something it isn't.
+    let table_len = count.checked_mul(ENTRY_BYTES)?;
+    let data_at = 16usize.checked_add(table_len)?;
+    let table = rest.get(16..data_at)?;
+    let data = rest.get(data_at..)?.to_vec();
     let mut entries = HashMap::with_capacity_and_hasher(count, Default::default());
     let table = table.as_chunks::<ENTRY_BYTES>().0;
     for e in table {
         let at = |i: usize| u32_at(e, KEY_BYTES + i).unwrap_or_default();
         let (wl, h, left, top) = (at(0), at(4), at(8) as i32, at(12) as i32);
         let (w, lcd, color) = (wl & 0x3fff_ffff, wl >> 31 != 0, wl >> 30 & 1 != 0);
+        // A mask wider or taller than an atlas page is no cache, whatever the file claims.
+        if w > crate::atlas::ATLAS_SIZE || h > crate::atlas::ATLAS_SIZE { return None; }
         let entry = Entry { w, h, left, top, lcd, color, at: 0 };
         entries.insert(StableKey::read(&e[..KEY_BYTES]), entry);
     }
     // Bytes follow in the table's order.
-    let mut at = 0;
+    let mut at = 0usize;
     for e in table {
         let Some(entry) = entries.get_mut(&StableKey::read(&e[..KEY_BYTES])) else { continue };
         entry.at = at;
-        at += entry.len();
+        at = at.checked_add(entry.len())?;
     }
     let color = entries.values().any(|e| e.color);
     (at == data.len()).then_some(MaskCache { entries, data, color })
@@ -254,7 +265,7 @@ pub(crate) struct Masks {
     /// Each font's (blob id's) bytes and their identity, once worked out.
     fonts: FxHashMap<u64, (parley::fontique::Blob<u8>, Option<u64>)>,
     /// Each icon the atlas was asked for (its `icons` key), by the key a write stores it under.
-    icons: FxHashMap<(usize, u32), StableKey>,
+    icons: FxHashMap<super::IconKey, StableKey>,
     saving: Saving,
 }
 
@@ -278,11 +289,11 @@ impl TextSystem {
         Some(Rasterized::Placed(mask))
     }
 
-    /// The mask an earlier launch saved for `icon` on a `px` canvas (`key` is the atlas's, its
-    /// second word the size), placed as a fresh drawing is; None when there's no cache or it
-    /// lacks the icon. Either way the icon is noted, so a write can name it.
-    pub(crate) fn cached_icon(&mut self, icon: &Icon, px: u32, key: (usize, u32)) -> Option<Rasterized> {
-        let stable = StableKey::icon(icon, key.1);
+    /// The mask an earlier launch saved for `icon` on a `px` canvas (`key` is the atlas's),
+    /// placed as a fresh drawing is; None when there's no cache or it lacks the icon. Either way
+    /// the icon is noted, so a write can name it.
+    pub(crate) fn cached_icon(&mut self, icon: &Icon, px: u32, key: super::IconKey) -> Option<Rasterized> {
+        let stable = StableKey::icon(icon, key.size, key.stroke_scale);
         self.masks.icons.insert(key, stable);
         let cache = self.masks.offered.clone()?;
         let entry = *cache.entries.get(&stable)?;
@@ -298,7 +309,7 @@ impl TextSystem {
 
     /// The colour glyph an earlier launch saved for `key` (its `color_key`), as a fresh paint
     /// gives it: the image and its placement. None when there's no cache or it lacks the glyph.
-    pub(crate) fn cached_color(&mut self, key: &GlyphKey, face: &Face) -> Option<(rune_image::pixels::Pixels, swash::zeno::Placement)> {
+    pub(crate) fn cached_color(&mut self, key: &GlyphKey, face: &Face) -> Option<(rune_image::pixels::Pixels, zeno::Placement)> {
         let cache = self.masks.offered.clone()?;
         if !cache.color { return None; }
         let font = self.font_hash(face);
@@ -306,7 +317,7 @@ impl TextSystem {
         if rune_core::marks::counting() { rune_core::marks::add("text.mask_cache_hits", 1); }
         let pixels = rune_image::pixels::Pixels::new();
         pixels.set(entry.w, entry.h, cache.data[entry.at..entry.at + entry.len()].to_vec());
-        Some((pixels, swash::zeno::Placement { left: entry.left, top: entry.top, width: entry.w, height: entry.h }))
+        Some((pixels, zeno::Placement { left: entry.left, top: entry.top, width: entry.w, height: entry.h }))
     }
 
     /// Notes the font of a Windfoil mask, so a write can name it by its bytes.
@@ -446,7 +457,7 @@ impl Snapshot {
         let mut data = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut add = |key: StableKey, m: Option<Mask>, bytes: &[u8], table: &mut Vec<u8>, data: &mut Vec<u8>| {
-            if data.len() + bytes.len() > BUDGET || !seen.insert(key) { return; }
+            if table.len() + ENTRY_BYTES + data.len() + bytes.len() > BUDGET || !seen.insert(key) { return; }
             key.put(table);
             let m = m.unwrap_or(Mask { w: 0, h: 0, left: 0, top: 0, lcd: false, color: false });
             for v in [m.w | (u32::from(m.lcd) << 31) | (u32::from(m.color) << 30), m.h, m.left as u32, m.top as u32] { table.extend_from_slice(&v.to_le_bytes()); }
@@ -501,7 +512,11 @@ fn font_identity(bytes: &[u8]) -> u64 {
     h.write_usize(bytes.len());
     h.write(&bytes[..bytes.len().min(EDGE)]);
     h.write(&bytes[bytes.len().saturating_sub(EDGE)..]);
-    if let Some(head) = swash::FontRef::from_index(bytes, 0).and_then(|f| f.table(swash::tag_from_bytes(b"head"))) { h.write(head); }
+    if let Ok(font) = skrifa::FontRef::from_index(bytes, 0)
+        && let Some(head) = font.table_data(skrifa::Tag::new(b"head"))
+    {
+        h.write(head.as_bytes());
+    }
     h.finish()
 }
 

@@ -7,8 +7,8 @@ use winit::keyboard::ModifiersState;
 extern "C" {
     #[wasm_bindgen(js_name = isMac)]
     fn is_mac() -> bool;
-    fn mount(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool, fit_height: bool, document: bool) -> JsValue;
-    fn sync(handle: &JsValue, key: &str, text: &str, base: usize, anchor: u32, focus: u32, secure: bool, single_line: bool, input_mode: &str, autofill: &str, peer_key: &str, peer_secure: bool, peer_autofill: &str, peer_type: &str);
+    fn mount(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool, fit_height: bool, document: bool, test_id_attr: &str, automation: bool) -> JsValue;
+    fn sync(handle: &JsValue, key: &str, text: &str, base: usize, anchor: u32, focus: u32, secure: bool, single_line: bool, input_mode: &str, autofill: &str, peer_key: &str, peer_secure: bool, peer_autofill: &str, peer_type: &str, test_id: &str);
     #[wasm_bindgen(js_name = syncCopy)]
     fn sync_copy(handle: &JsValue, text: &str);
     #[wasm_bindgen(js_name = syncA11y)]
@@ -32,11 +32,13 @@ extern "C" {
     #[wasm_bindgen(js_name = scheduleA11yIdle)]
     fn schedule_a11y_idle(handle: &JsValue, attempt: u32, timeout_ms: u32);
     #[wasm_bindgen(js_name = cancelA11y)]
-    fn cancel_a11y(handle: &JsValue);
+    pub(super) fn cancel_a11y(handle: &JsValue);
     #[wasm_bindgen(js_name = syncSecondary)]
     fn sync_secondary(handle: &JsValue, claim: &str);
     #[wasm_bindgen(js_name = syncMediaKeys)]
     fn sync_media_keys(handle: &JsValue, enabled: bool);
+    #[wasm_bindgen(js_name = syncKeepAwake)]
+    pub(super) fn sync_keep_awake(handle: &JsValue, enabled: bool);
     #[wasm_bindgen(js_name = syncWheel)]
     fn sync_wheel(handle: &JsValue, used: bool);
     #[wasm_bindgen(js_name = syncGesture)]
@@ -48,13 +50,13 @@ extern "C" {
     #[wasm_bindgen(js_name = syncVisualViewport)]
     fn sync_visual_viewport(handle: &JsValue, top: f32, bottom: f32, layout_height: f32);
     #[wasm_bindgen(js_name = cancelIme)]
-    fn cancel_ime(handle: &JsValue);
+    pub(super) fn cancel_ime(handle: &JsValue);
     #[wasm_bindgen(js_name = syncFamilies)]
     fn sync_families(handle: &JsValue, sans: &str, mono: &str);
     #[wasm_bindgen(js_name = showMenu)]
     fn show_menu(handle: &JsValue, json: &str, x: f32, y: f32, min_width: f32, dark: bool);
     #[wasm_bindgen(js_name = hideMenu)]
-    fn hide_menu(handle: &JsValue);
+    pub(super) fn hide_menu(handle: &JsValue);
     #[wasm_bindgen(js_name = takeTouchTimestamp)]
     fn take_touch_timestamp(handle: &JsValue, id: f64) -> f64;
     #[wasm_bindgen(js_name = performanceNow)]
@@ -62,13 +64,13 @@ extern "C" {
     #[wasm_bindgen(js_name = scheduleTouchHoldConfirm)]
     fn schedule_touch_hold_confirm(handle: &JsValue, attempt: u32);
     #[wasm_bindgen(js_name = cancelTouchHoldConfirm)]
-    fn cancel_touch_hold_confirm(handle: &JsValue);
+    pub(super) fn cancel_touch_hold_confirm(handle: &JsValue);
     #[wasm_bindgen(js_name = supportsLiveTouchContextMenu)]
     fn supports_live_touch_context_menu() -> bool;
     #[wasm_bindgen(js_name = requestPointerLock)]
     fn request_pointer_lock(handle: &JsValue);
     #[wasm_bindgen(js_name = exitPointerLock)]
-    fn exit_pointer_lock(handle: &JsValue);
+    pub(super) fn exit_pointer_lock(handle: &JsValue);
 }
 
 pub(super) fn live_touch_context_menu() -> bool {
@@ -77,23 +79,22 @@ pub(super) fn live_touch_context_menu() -> bool {
 
 /// How the canvas sits in the page.
 #[derive(Clone, Copy)]
-pub(super) struct Mode {
-    /// Inline at its parent's width.
+pub(super) struct Mode<'a> {
     pub embedded: bool,
-    /// As tall as its content: vertical wheel and pans belong to the page.
     pub fit_height: bool,
-    /// The app is the page (`App::web_document`).
     pub document: bool,
+    pub test_id_attr: &'a str,
+    pub automation: bool,
 }
 
 pub(super) struct Bridge {
     pub(super) handle: JsValue,
     _callback: Closure<dyn FnMut(String)>,
     dispose_viewport: js_sys::Function,
-    mods: ModifiersState,
+    pub(super) mods: ModifiersState,
     is_mac: bool,
-    control_click: bool,
-    mirror: crate::runtime::web_runtime::Mirror,
+    pub(super) control_click: bool,
+    pub(super) mirror: crate::runtime::web_runtime::Mirror,
     a11y: crate::runtime::web_a11y::A11yMirror,
     copy_cache: String,
     fit_height: bool,
@@ -126,8 +127,8 @@ pub(super) fn pasted_image_promise(handle: &JsValue) -> js_sys::Promise {
 impl Bridge {
     pub(super) fn new(canvas: &web_sys::HtmlCanvasElement,
         running: std::rc::Weak<RefCell<Option<Running>>>, window: Arc<Window>,
-        mode: Mode) -> Self {
-        let Mode { embedded, fit_height, document } = mode;
+        mode: Mode<'_>) -> Self {
+        let Mode { embedded, fit_height, document, test_id_attr, automation } = mode;
         let callback = Closure::new(move |event: String| {
             let Some(running) = running.upgrade() else { return };
             let event = zeroize::Zeroizing::new(event);
@@ -141,7 +142,7 @@ impl Bridge {
         // A page's canvas is sized by its style and reports no safe area: the page lays out
         // around the notch itself.
         let dispose_viewport = platform::viewport(canvas, callback.as_ref().unchecked_ref(), embedded || document);
-        let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document);
+        let handle = mount(canvas, callback.as_ref().unchecked_ref(), embedded, fit_height, document, test_id_attr, automation);
         Self { handle, _callback: callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), control_click: false,
             mirror: Default::default(), a11y: Default::default(),
             copy_cache: String::new(), fit_height, document, page: None, scroll_x: Vec::new(), caret: None, visual_viewport: None, visual_viewport_sent: None, announced: 0, a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false }
@@ -158,7 +159,7 @@ impl Bridge {
     fn sync_mirror(&self) {
         let m = &self.mirror;
         let (pk, ps, pa, pt) = m.peer.as_ref().map_or(("", false, "", ""), |p| (p.key.as_str(), p.secure, p.autofill, p.html_type));
-        sync(&self.handle, &m.key, &m.text, m.base, m.anchor, m.focus, m.secure, m.single_line, m.input_mode.as_html(), m.autofill.map_or("", crate::Autofill::as_html), pk, ps, pa, pt);
+        sync(&self.handle, &m.key, &m.text, m.base, m.anchor, m.focus, m.secure, m.single_line, m.input_mode.as_html(), m.autofill.map_or("", crate::Autofill::as_html), pk, ps, pa, pt, &m.test_id);
     }
 }
 impl Drop for Bridge {
@@ -347,6 +348,7 @@ impl Running {
     fn finish_focus(&mut self, focus: web_math::platform_events::FocusChange, window: &Arc<Window>) {
         if !focus.focused {
             self.input.mods = ModifiersState::empty();
+            self.app.rt_mut().set_key_modifier_state(crate::KeyModifierState::default());
             self.input.control_click = false;
             if focus.changed {
                 self.cursor.apply(window, crate::el::Cursor::Default, false);
@@ -375,13 +377,13 @@ impl Running {
     /// Handles one DOM event. Returns whether a frame must be drawn: a page's scroll only draws
     /// when it moves the band (the browser's compositor scrolls the pixels Rune already drew).
     pub(super) fn input_event(&mut self, event: &mut serde_json::Value, window: &Arc<Window>) -> bool {
+        if matches!(self.draw, Draw::TerminalFailed) { return false; }
         use web_math::platform_events::{self as pe, InitAction, VisibilityAction};
         if event["kind"].as_str() == Some("mods") {
-            let next = crate::input::host_events::modifiers_from_flags(
-                event["shift"].as_bool().unwrap_or(false),
-                event["ctrl"].as_bool().unwrap_or(false),
-                event["alt"].as_bool().unwrap_or(false),
-                event["meta"].as_bool().unwrap_or(false),
+            let flag = |k: &str| event[k].as_bool().unwrap_or(false);
+            let next = crate::input::host_events::modifiers_from_web_flags(
+                flag("shift"), flag("ctrl"), flag("alt"), flag("meta"),
+                flag("capsLock"), flag("numLock"), flag("scrollLock"), flag("altGraph"), flag("hyper"),
             );
             let redraw = self.app.sync_modifiers(&mut self.input.mods, next);
             if redraw { self.full_redraw = true; }
@@ -400,9 +402,8 @@ impl Running {
         match event["kind"].as_str() {
             Some("a11y_settle") => {
                 let attempt = crate::machine::Attempt(event["attempt"].as_u64().unwrap_or(0) as u32);
-                let event = self.app.rt().web_a11y_settle_event(attempt, crate::time::Instant::now());
-                self.run_a11y_schedule(event);
-                return false;
+                let ev = self.app.rt().web_a11y_settle_event(attempt, crate::time::Instant::now());
+                self.run_a11y_schedule(ev); return false;
             }
             Some("a11y_idle") => {
                 let attempt = crate::machine::Attempt(event["attempt"].as_u64().unwrap_or(0) as u32);
@@ -530,6 +531,7 @@ impl Running {
             Some("field_blur") => {
                 if !self.app.rt_mut().web_field_blur(event["key"].as_str().unwrap_or_default()) { return false; }
             }
+            Some("file_drag_over" | "file_drag_leave" | "file_drop") => return self.handle_file_drop(event, window),
             Some("paste") => {
                 let text = match event["text"].take() {
                     serde_json::Value::String(s) => s,
@@ -560,9 +562,9 @@ impl Running {
                 }
             }
             Some("key") => { self.app.rt_mut().take_key_consumed(); activate = self.app.web_key(event); }
-            Some("a11y_press" | "a11y_link" | "a11y_custom") => {
+            Some("a11y_press" | "a11y_link" | "a11y_custom" | "a11y_value") => {
                 let _ = self.app.rt_mut().web_a11y_action(event);
-                a11y_press = matches!(event["kind"].as_str(), Some("a11y_press" | "a11y_custom"));
+                a11y_press = matches!(event["kind"].as_str(), Some("a11y_press" | "a11y_custom" | "a11y_value"));
                 flush_a11y = true;
             }
             // The page's menu (`showMenu`) was picked from or dismissed.

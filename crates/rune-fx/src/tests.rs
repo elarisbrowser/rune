@@ -1,6 +1,9 @@
 use super::*;
 use crate::params::invert;
 
+/// What a WGSL struct should lay out as in Rust: its name, size, and each field's name and offset.
+type StructLayout<'a> = (&'a str, usize, &'a [(&'a str, usize)]);
+
 #[test]
 fn sparkle_cap_and_tables_reach_64_without_regrowing() {
     let p = SparkleParams { count: 100, burst: Some(0.0), life: 10.0, ..Default::default() };
@@ -314,6 +317,15 @@ fn lens_frost_blur_pt_scales_with_frost_sigma_and_clamps_edges() {
     assert_eq!(crate::pack::LENS_FROST_SIGMA, 18.0);
 }
 
+#[test]
+fn a_frosted_lens_costs_more_samples_than_a_clear_one() {
+    let clear = Fx::lens(LensParams::default());
+    let frosted = Fx::lens(LensParams { frost: 1.0, ..Default::default() });
+    assert_eq!(clear.cost().samples, 4, "a clear lens reads only its refracted taps");
+    assert_eq!(frosted.cost().samples, 12, "frost adds a pyramid read per refracted channel");
+    assert!(frosted.cost().samples > clear.cost().samples, "frost costs more than the clear lens it blurs");
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn wgsl_uniform_and_storage_layouts_match_rust() {
@@ -322,7 +334,7 @@ fn wgsl_uniform_and_storage_layouts_match_rust() {
     use crate::sim::SimUniform;
     use wgpu::naga::{TypeInner, front::wgsl, proc::Layouter, valid::{Capabilities, ValidationFlags, Validator}};
 
-    let check = |label: &str, source: &str, structs: &[(&str, usize, &[(&str, usize)])]| {
+    let check = |label: &str, source: &str, structs: &[StructLayout<'_>]| {
         let module = wgsl::parse_str(source).unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(source)));
         Validator::new(ValidationFlags::all(), Capabilities::default())
             .validate(&module)
@@ -436,6 +448,25 @@ fn blur_weight_pool_shares_constant_and_repeated_weights_and_bounds_at_256() {
     // Clearing for the next frame restores capacity.
     weights.clear();
     assert_eq!(alloc_blur_weight(&mut weights, 0.123456), Some((1, true)));
+}
+
+#[test]
+fn blur_attachments_clear_at_their_first_pass_of_a_frame_and_load_after() {
+    use crate::renderer::blur_load;
+    let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+    let mut cleared = 0;
+    // One layer's passes: down mips 0..=2, then up mips 1, 0.
+    for a in [0, 1, 2, 17, 16] {
+        assert_eq!(blur_load(&mut cleared, a), clear, "attachment {a} starts the frame cleared");
+    }
+    // A second layer blurred before the first is drawn keeps what the first wrote.
+    for a in [0, 1, 2, 3, 18, 17, 16] {
+        let want = if matches!(a, 3 | 18) { clear } else { wgpu::LoadOp::Load };
+        assert_eq!(blur_load(&mut cleared, a), want, "attachment {a}");
+    }
+    // `prepare` resets the mask for the next frame.
+    cleared = 0;
+    assert_eq!(blur_load(&mut cleared, 0), clear);
 }
 
 #[test]

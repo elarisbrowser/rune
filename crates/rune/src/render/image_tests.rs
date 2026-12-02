@@ -214,12 +214,12 @@ fn gpu_draws_pixels_texel_for_texel_and_follows_new_frames() {
         target.read(&gpu.device)
     };
     let out = draw(&mut rt);
-    for (got, want) in out.chunks_exact(4).zip(rgba.chunks_exact(4)) {
+    for (got, want) in out.as_chunks::<4>().0.iter().zip(rgba.as_chunks::<4>().0.iter()) {
         assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(*b) <= 1), "drew {got:?}, image {want:?}");
     }
     px.set(4, 4, [10, 20, 30, 255].repeat(16));
     let out = draw(&mut rt);
-    assert!(out.chunks_exact(4).all(|p| p.iter().zip([10u8, 20, 30, 255]).all(|(a, b)| a.abs_diff(b) <= 1)), "a new frame shows without re-running the view: {:?}", &out[..4]);
+    assert!(out.as_chunks::<4>().0.iter().all(|p| p.iter().zip([10u8, 20, 30, 255]).all(|(a, b)| a.abs_diff(b) <= 1)), "a new frame shows without re-running the view: {:?}", &out[..4]);
 }
 
 #[test]
@@ -442,14 +442,13 @@ fn gpu_sub_texel_image_crop_samples_own_texel_not_atlas_neighbour() {
     use crate::pixels::ImageAtlas;
     use crate::render::{
         Gpu, Instance, KIND_IMAGE, NO_CLIP, Offscreen, Renderer,
-        cpu_boot::{HalfRounding, Pixels as BootPixels, Scene, Target, drift, paint},
+        cpu_boot::{Pixels as BootPixels, Scene, Target, drift, paint},
     };
     use crate::text::Atlas;
 
     let (w, h) = (32u32, 32u32);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let Some(gpu) = Gpu::test_headless() else { return };
-    let half = HalfRounding::of_vendor(gpu.adapter.get_info().vendor);
 
     // Place a 16x16 red slot with a 4x4 blue sub-region at (4, 4) inside it.
     // A sub-texel crop rooted at (ox, oy) whose clamp sets hi = lo - 1 bleeds the red
@@ -502,8 +501,7 @@ fn gpu_sub_texel_image_crop_samples_own_texel_not_atlas_neighbour() {
         );
 
         let scene = Scene::new(std::slice::from_ref(&inst), &atlas, &images, (w, h), clear)
-            .srgb_blend(true)
-            .half_rounding(half);
+            .srgb_blend(true);
         let mut cpu_px = vec![0u8; (w * h * 4) as usize];
         paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints sub-texel image");
         let d = drift(
@@ -574,7 +572,7 @@ fn gpu_image_filter_nearest_keeps_crisp_blocks_and_mip_zero() {
         assert_eq!(near_levels.len(), 2, "Nearest must produce exactly 2 grey levels");
 
         let lin_levels: std::collections::BTreeSet<u8> =
-            lin_px.chunks_exact(4).map(|p| p[0]).collect();
+            lin_px.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
         assert!(lin_levels.len() > 2, "default Linear must stay bilinear-smoothed, got {lin_levels:?}");
     }
 

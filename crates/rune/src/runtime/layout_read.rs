@@ -31,6 +31,7 @@ use std::rc::Rc;
 use super::*;
 use super::key_index::{self, KeyIndex};
 
+mod reports;
 #[path = "selection/rects.rs"]
 mod selection_rects;
 pub(crate) use selection_rects::{
@@ -181,10 +182,11 @@ pub(crate) fn note_read_at(reads: &mut LayoutReads, key: &str, same: Option<Same
 
 /// What each key a view read resolved to, as last given to the view, resolved anchor placements
 /// ([`Cx::anchor_placement`]), and the selection's line boxes when it read them ([`SELECTION`]
-/// and [`Cx::field_selection_rects`]).
+/// and [`Cx::field_selection_rects`]). A commit hands the rects to its view, its memo and its
+/// context, so they're shared until one of them changes.
 #[derive(Clone, Default)]
 pub(crate) struct LayoutRects {
-    rects: HashMap<String, Option<[f32; 4]>>,
+    rects: Rc<HashMap<String, Option<[f32; 4]>>>,
     pub(crate) placements: HashMap<String, Option<(crate::Side, crate::Align)>>,
     pub(crate) selection: Rc<[[f32; 4]]>,
     pub(crate) field_selection: FieldSelection,
@@ -196,7 +198,7 @@ impl std::ops::Deref for LayoutRects {
 }
 
 impl std::ops::DerefMut for LayoutRects {
-    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.rects }
+    fn deref_mut(&mut self) -> &mut Self::Target { Rc::make_mut(&mut self.rects) }
 }
 
 /// The last view's layout reads, and what each key resolved to.
@@ -257,6 +259,31 @@ impl cx::CxCore {
     #[track_caller]
     pub(crate) fn window_layout_with<T: PartialEq + 'static>(&self, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
         self.layout_with(&window_key(key), f)
+    }
+
+    #[track_caller]
+    pub(crate) fn layout_in(&self, scope: &str, key: &str) -> Option<[f32; 4]> {
+        self.layout(&scoped_key(scope, key))
+    }
+
+    #[track_caller]
+    pub(crate) fn layout_in_with<T: PartialEq + 'static>(&self, scope: &str, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
+        self.layout_with(&scoped_key(scope, key), f)
+    }
+
+    #[track_caller]
+    pub(crate) fn layout_size_in(&self, scope: &str, key: &str) -> Option<[f32; 2]> {
+        self.layout_with(&scoped_key(scope, key), size)
+    }
+
+    #[track_caller]
+    pub(crate) fn window_layout_in(&self, scope: &str, key: &str) -> Option<[f32; 4]> {
+        self.layout(&window_key(&scoped_key(scope, key)))
+    }
+
+    #[track_caller]
+    pub(crate) fn window_layout_in_with<T: PartialEq + 'static>(&self, scope: &str, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
+        self.layout_with(&window_key(&scoped_key(scope, key)), f)
     }
 
     #[track_caller]
@@ -344,6 +371,45 @@ impl<S> Cx<S> {
         self.core.window_layout_with(key, f)
     }
 
+    /// [`Self::layout`] for the first element keyed `key` inside the element keyed `scope`, or
+    /// `None` when `scope` is missing or contains no matching element. Mirrors
+    /// [`Tx::scroll_into_view_in`](crate::Tx::scroll_into_view_in) when two subtrees reuse keys.
+    #[track_caller]
+    #[inline(always)]
+    pub fn layout_in(&self, scope: &str, key: &str) -> Option<[f32; 4]> {
+        self.core.layout_in(scope, key)
+    }
+
+    /// [`Self::layout_with`] for the first element keyed `key` inside the element keyed `scope`.
+    #[track_caller]
+    #[inline(always)]
+    pub fn layout_in_with<T: PartialEq + 'static>(&self, scope: &str, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
+        self.core.layout_in_with(scope, key, f)
+    }
+
+    /// [`Self::layout_size`] for the first element keyed `key` inside the element keyed `scope`.
+    #[track_caller]
+    #[inline(always)]
+    pub fn layout_size_in(&self, scope: &str, key: &str) -> Option<[f32; 2]> {
+        self.core.layout_size_in(scope, key)
+    }
+
+    /// [`Self::window_layout`] for the first element keyed `key` inside the element keyed
+    /// `scope`, after its viewports' scrolling.
+    #[track_caller]
+    #[inline(always)]
+    pub fn window_layout_in(&self, scope: &str, key: &str) -> Option<[f32; 4]> {
+        self.core.window_layout_in(scope, key)
+    }
+
+    /// [`Self::window_layout_with`] for the first element keyed `key` inside the element keyed
+    /// `scope`, re-running the view only when `f` of that scoped element's rect changes.
+    #[track_caller]
+    #[inline(always)]
+    pub fn window_layout_in_with<T: PartialEq + 'static>(&self, scope: &str, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
+        self.core.window_layout_in_with(scope, key, f)
+    }
+
     /// The resolved `(Side, Align)` of the [`El::anchored`](crate::El::anchored) overlay keyed
     /// `key` (or named by a key path) after flip clamping, or `None` when no anchored overlay with
     /// that key is mounted or its anchor is unresolved. Follows Floating UI's resolved
@@ -390,8 +456,26 @@ pub(crate) fn anchor_read_key(key: &str) -> Option<&str> {
     key.strip_prefix(ANCHOR)
 }
 
+/// The layout-read key a read of `key` inside the element keyed `scope` is noted under.
+pub(crate) fn scoped_key(scope: &str, key: &str) -> String {
+    format!("{SCOPE}{scope}{SCOPE_SEP}{key}")
+}
+
+/// Splits a scoped layout-read key (after stripping [`WINDOW`]) into `(Some(scope), key)`,
+/// or `(None, key)` for an unscoped read.
+pub(crate) fn split_scoped_key(key: &str) -> (Option<&str>, &str) {
+    match key.strip_prefix(SCOPE).and_then(|rest| rest.split_once(SCOPE_SEP)) {
+        Some((scope, target)) => (Some(scope), target),
+        None => (None, key),
+    }
+}
+
 /// The prefix of a window-position read's key, which no element key starts with.
 const WINDOW: &str = "\u{1}window:";
+/// The prefix of a subtree-scoped read's key, which no element key starts with.
+const SCOPE: &str = "\u{1}scope:";
+/// Separator between the scope and target key in a scoped read's key.
+const SCOPE_SEP: char = '\u{2}';
 /// The prefix of an anchor-placement read's key, which no element key starts with.
 const ANCHOR: &str = "\u{1}anchor:";
 
@@ -447,11 +531,11 @@ impl RuntimeCore {
         }
         if let Some(anc) = std::iter::successors(Some(i), |&p| nodes[p].parent).find(|&p| nodes[p].above.is_some())
             && let Some(a) = &nodes[anc].above
-            && let Some(k) = anchor_index(&nodes, anc, a)
+            && let Some(k) = anchor_index(nodes, anc, a)
         {
-            let at = sticky::anchored_target(nodes, scrolls, k, self.viewport);
+            let at = sticky::anchored_target(nodes, scrolls, &self.commit.virtuals, k, self.viewport);
             let b = anchor::boundary_index(nodes, anc);
-            let bounds = anchor::anchor_bounds(nodes, scrolls, b, self.viewport);
+            let bounds = anchor::anchor_bounds(nodes, scrolls, &self.commit.virtuals, b, self.viewport);
             let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
             let (ax, ay, _, _) = anchor_position(a, at, (w, h), bounds);
             dx -= ax - nodes[anc].target[0];
@@ -464,14 +548,15 @@ impl RuntimeCore {
     pub(super) fn layout_of(&self, nodes: &[Node], index: Option<&KeyIndex>, key: &str) -> Option<[f32; 4]> {
         if key == SELECTION || key.starts_with(ANCHOR) || field_selection_read_key(key).is_some() { return None; }
         let (key, scrolled) = key.strip_prefix(WINDOW).map_or((key, false), |key| (key, true));
+        let (scope, key) = split_scoped_key(key);
         let first = match index {
-            Some(index) => index.first(nodes, key),
-            None => key_index::scan_first(nodes, key),
+            Some(index) => index.first_in(nodes, scope, key),
+            None => key_index::scan_first_in(nodes, scope, key),
         };
         if let Some(i) = first {
             return Some(self.placed(nodes, i, scrolled));
         }
-        let (i, [x0, y0, x1, y1]) = self.highlight_target_with(nodes, index, None, key)?;
+        let (i, [x0, y0, x1, y1]) = self.highlight_target_with(nodes, index, scope, key)?;
         let node_rect = self.placed(nodes, i, scrolled);
         let t = nodes[i].target;
         Some([node_rect[0] + (x0 - t[0]), node_rect[1] + (y0 - t[1]), x1 - x0, y1 - y0])
@@ -493,7 +578,7 @@ impl RuntimeCore {
         let a = n.above.as_ref()?;
         let j = anchor_index(nodes, i, a)?;
         let b = anchor::boundary_index(nodes, i);
-        Some(anchor::resolved_placement(nodes, &self.scroll.scrolls, i, j, b, a, (n.local.w, n.local.h), self.viewport))
+        Some(anchor::resolved_placement(nodes, &self.scroll.scrolls, &self.commit.virtuals, i, j, b, a, (n.local.w, n.local.h), self.viewport))
     }
 
     /// Checks `reads` (the last view's when `None`) against `nodes` (the current frame's when
@@ -677,135 +762,6 @@ impl RuntimeCore {
                     || st.x.coast().abs() > 1.0
                     || st.x.carried()
             })
-    }
-
-    /// Queues `on_layout` and `on_screen_layout` for elements whose laid-out rect changed (or
-    /// that were just laid out).
-    pub(super) fn report_layout(&mut self) {
-        let quiet = !self.layout_feedback_open();
-        self.report_rects(quiet, false);
-        self.report_rects(quiet, true);
-    }
-
-    /// The host's window content moved to `origin`, its top-left in global screen points.
-    /// Queues `on_screen_layout` for the elements that moved with it; true when it queued any,
-    /// so the host draws a frame to deliver them. A window move is outside feedback, like a
-    /// scroll, so it reopens layout feedback (see the module docs).
-    pub(crate) fn set_window_origin(&mut self, origin: (f32, f32)) -> bool {
-        if !self.host.set_window_origin(origin) { return false; }
-        self.commit.step_feedback(FeedbackEvent::Reopened);
-        self.report_rects(false, true)
-    }
-
-    /// Queues `on_drawn_layout` for elements whose drawn rect moved or whose display scale
-    /// changed since it last reported, once their own and their ancestors' springs rest. A move
-    /// its laid-out rect explains is layout feedback and falls quiet with the rest of it; one it
-    /// doesn't (a live value) always reports, as scrolling reopens feedback. True when it queued
-    /// any.
-    pub(super) fn report_drawn(&mut self) -> bool {
-        if !self.tree.has_drawn_layout() && self.commit.drawn_fired_empty() { return false; }
-        let mut queued = false;
-        let quiet = !self.layout_feedback_open();
-        let scale = self.env.scale.to_bits();
-        let last = self.commit.take_drawn_fired();
-        let mut fired = HashMap::with_capacity_and_hasher(last.len(), Default::default());
-        for i in 0..self.tree.nodes.len() {
-            let n = &self.tree.nodes[i];
-            if n.handlers.get().is_none_or(|h| h.on_drawn_layout.is_none()) || self.subtree_exiting(i) { continue; }
-            let Some(&drawn) = self.paint.drawn.get(i) else { continue };
-            let id = n.id;
-            if self.rect_springing(i) {
-                if let Some(old) = last.get(&id) { fired.insert(id, *old); }
-                continue;
-            }
-            let laid = self.tree.static_layout(i);
-            let old = last.get(&id).copied();
-            let rect_moved = moved(old.map(|o| o.0), Some(drawn));
-            let scale_changed = old.is_some_and(|o| o.2 != scale);
-            if !rect_moved && !scale_changed {
-                fired.insert(id, old.unwrap_or((drawn, laid, scale)));
-                continue;
-            }
-            let external = rect_moved && old.is_some_and(|(_, l, _)| !moved(Some(l), Some(laid)));
-            if quiet && !external {
-                fired.insert(id, (drawn, laid, scale));
-                continue;
-            }
-            let path = n.path.clone();
-            self.frame.queue.retain(|a| !matches!(a, Action::DrawnLayout(p, ..) if *p == path));
-            self.frame.queue.push(Action::DrawnLayout(path, drawn, external));
-            fired.insert(id, (drawn, laid, scale));
-            queued = true;
-        }
-        self.commit.set_drawn_fired(fired);
-        queued
-    }
-
-    /// Writes each element's drawn rect to its `El::drawn_rect_into` value, on every frame it
-    /// moves (scrolls, glides and springs included), with no handler and no commit. True when
-    /// one this window binds changed, so the next frame shows what follows it.
-    pub(super) fn write_drawn_rects(&mut self) -> bool {
-        if !self.tree.has_drawn_layout() { return false; }
-        let mut wrote = false;
-        for (i, n) in self.tree.nodes.iter().enumerate() {
-            let Some(live) = n.handlers.get().and_then(|h| h.drawn_rect.as_ref()) else { continue };
-            if let Some(&drawn) = self.paint.drawn.get(i) && !self.subtree_exiting(i) { wrote |= live.set(drawn); }
-        }
-        wrote && self.live_pending()
-    }
-
-    /// Whether a spring is moving node `i`'s drawn rect: its own, its anchor's, or an ancestor's.
-    pub(super) fn rect_springing(&self, i: usize) -> bool {
-        let store = self.scene.store();
-        let n = &self.tree.nodes[i];
-        self.motion.flights().iter().any(|f| f.lands(&n.path, n.key.as_deref()))
-            || anchor_ancestors(&self.tree.nodes, i).any(|p| {
-                let id = self.tree.nodes[p].id;
-                store.is_animating(id, prop::FRAME) || store.is_animating(id, prop::TRAVEL) || store.is_animating(id, prop::PRESENCE)
-                    || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::SCALE) || store.is_animating(id, P_PRESS_SCALE) || store.is_animating(id, P_PRESS_OX) || store.is_animating(id, P_PRESS_OY)
-                    || store.is_animating(id, P_SCALE) || store.is_animating(id, prop::ROTATION)
-                    || self.motion.grows.get(&id).is_some_and(|g| g.moving())
-                    || self.motion.stacks.get(&id).is_some_and(|s| s.moving)
-                    || self.scroll.scrolls.get(&id).is_some_and(|s| s.slack.height() > 0.0 || s.glide().is_some())
-            })
-    }
-
-    /// Queues `on_layout`, or `on_screen_layout` when `screen`, for rects that moved (or, for
-    /// `on_layout`, whose display scale changed); true when it queued any.
-    fn report_rects(&mut self, quiet: bool, screen: bool) -> bool {
-        let last = self.commit.take_layout_fired(screen);
-        // On screen, the view's points are the window's over its zoom.
-        let ((ox, oy), k) = if screen { (self.host.window_origin(), self.host.zoom()) } else { ((0.0, 0.0), 1.0) };
-        let scale = self.env.scale.to_bits();
-        let mut fired = HashMap::with_capacity_and_hasher(last.len(), Default::default());
-        let mut queued = false;
-        for i in 0..self.tree.nodes.len() {
-            let n = &self.tree.nodes[i];
-            if n.handlers.get().is_none_or(|h| if screen { h.on_screen_layout.is_none() } else { h.on_layout.is_none() }) || self.subtree_exiting(i) { continue; }
-            let id = n.id;
-            let [x, y, w, h] = self.laid_out(&self.tree.nodes, i);
-            let r = [x * k + ox, y * k + oy, w * k, h * k];
-            let old = last.get(&id).copied();
-            let scale_changed = !screen && old.is_some_and(|(_, s)| s != scale);
-            if !quiet && (moved(old.map(|(r, _)| r), Some(r)) || scale_changed) {
-                let path = self.tree.nodes[i].path.clone();
-                queued = true;
-                if screen {
-                    // Several moves between frames (a window drag) deliver only the latest.
-                    self.frame.queue.retain(|a| !matches!(a, Action::ScreenLayout(p, _) if *p == path));
-                    self.frame.queue.push(Action::ScreenLayout(path, r));
-                } else {
-                    self.frame.queue.push(Action::Layout(path, r));
-                }
-            } else if let Some(old) = old.filter(|_| !quiet) {
-                // Unchanged: keep the rect last reported, so drift below the threshold adds up.
-                fired.insert(id, old);
-                continue;
-            }
-            fired.insert(id, (r, scale));
-        }
-        self.commit.set_layout_fired(screen, fired);
-        queued
     }
 }
 

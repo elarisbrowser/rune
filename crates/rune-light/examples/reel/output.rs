@@ -112,15 +112,16 @@ pub(super) fn bench(reel: &Reel, ctx: &mut Ctx, out: &Path, gpu: &str) {
         eprintln!("no TIMESTAMP_QUERY on this adapter");
         return;
     }
+    ctx.light.set_timing(true);
     let mut runs: Vec<(Timings, f64)> = Vec::new();
     for f in 0..150 {
         // The hero at its fullest: every emitter on, progress flooding.
         let t = 5.0 + (f % 60) as f32 / 60.0;
         let (_, b) = reel.frame(ctx, t, true);
-        if f >= 30 {
-            if let Some(tm) = b.timings {
-                runs.push((tm, b.glass_ms));
-            }
+        if f >= 30
+            && let Some(tm) = b.timings
+        {
+            runs.push((tm, b.glass_ms));
         }
     }
     // Whole frame, wall clock of back-to-back light + glass passes (GPU-bound), no readback.

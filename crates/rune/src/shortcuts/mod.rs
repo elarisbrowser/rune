@@ -1,5 +1,7 @@
 //! System-wide shortcuts. Native registrations belong to the app's event-loop thread.
 //! Nothing connects to the desktop until the first registration.
+mod double_tap;
+mod hold;
 mod parse;
 mod keys;
 #[cfg(target_os = "macos")]
@@ -13,17 +15,20 @@ mod service;
 mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", x11))]
 mod x11;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(target_os = "linux", x11), test))]
 mod x11_repeat;
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 mod wayland;
 #[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
 mod wayland_session;
 
+pub use double_tap::{DEFAULT_DOUBLE_PRESS_INTERVAL, DoublePress, ShortcutModifier};
+pub use hold::{GlobalShortcutEvent, ShortcutPhase};
 pub use parse::Shortcut;
 pub(crate) use service::{Guard, Hub, HubCore};
+use service::ShortcutHandler;
 use std::sync::Arc;
 
 /// An opaque registration, unique within this process. It is not an accelerator hash.
@@ -59,11 +64,31 @@ impl std::fmt::Display for ShortcutError {
 }
 impl std::error::Error for ShortcutError {}
 
-/// Optional desktop metadata for a global shortcut (used by Wayland's GlobalShortcuts portal).
+/// What a global shortcut registration listens for.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Trigger {
+    Chord(Shortcut),
+    DoublePress(DoublePress),
+}
+
+impl Trigger {
+    pub(super) fn conflicts_with(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Chord(a), Self::Chord(b)) => a == b,
+            (Self::DoublePress(a), Self::DoublePress(b)) => a.modifier().conflicts_with(b.modifier()),
+            _ => false,
+        }
+    }
+}
+
+/// Optional desktop metadata and phase preference for a global shortcut registration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct ShortcutDetails {
     pub(super) id: Option<String>,
     pub(super) description: Option<String>,
+    /// True when the caller asked for release events (hold-to-talk). Backends that need an
+    /// extra hook for releases (Windows `WH_KEYBOARD_LL`) only install it when this is true.
+    pub(super) wants_release: bool,
 }
 
 impl ShortcutDetails {
@@ -72,7 +97,17 @@ impl ShortcutDetails {
             let trimmed = s.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         };
-        Self { id: trim(id.into()), description: trim(description.into()) }
+        Self { id: trim(id.into()), description: trim(description.into()), wants_release: false }
+    }
+
+    pub(super) fn hold() -> Self {
+        Self { id: None, description: None, wants_release: true }
+    }
+
+    pub(super) fn named_hold(id: impl Into<String>, description: impl Into<String>) -> Self {
+        let mut details = Self::named(id, description);
+        details.wants_release = true;
+        details
     }
 
     #[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
@@ -86,7 +121,7 @@ impl ShortcutDetails {
     }
 }
 
-type Sink = Arc<dyn Fn(ShortcutId, Option<String>) + Send + Sync>;
+type Sink = Arc<dyn Fn(ShortcutId, ShortcutPhase, Option<String>) + Send + Sync>;
 trait Backend {
     fn register(&mut self, id: ShortcutId, shortcut: &Shortcut) -> Result<(), ShortcutError>;
     fn register_with(&mut self, id: ShortcutId, shortcut: &Shortcut, _details: &ShortcutDetails) -> Result<(), ShortcutError> {
@@ -94,6 +129,9 @@ trait Backend {
     }
     fn register_batch(&mut self, items: &[(ShortcutId, Shortcut, ShortcutDetails)]) -> Vec<Result<(), ShortcutError>> {
         items.iter().map(|(id, shortcut, details)| self.register_with(*id, shortcut, details)).collect()
+    }
+    fn register_double_press(&mut self, _id: ShortcutId, _trigger: DoublePress, _wants_release: bool) -> Result<(), ShortcutError> {
+        Err(ShortcutError::Unsupported)
     }
     fn unregister(&mut self, id: ShortcutId) -> Result<(), ShortcutError>;
 }
@@ -137,7 +175,8 @@ impl LinuxEnv<'_> {
 /// Chooses and opens the Linux global shortcuts backend for `env`. Native Wayland apps require
 /// the GlobalShortcuts portal; an XWayland app in a Wayland session tries the portal first so
 /// shortcuts fire while native Wayland windows have focus, falling back to X11 grabs when the
-/// portal is unavailable or `dbus` is disabled. Real X11 sessions open X11 directly.
+/// portal is unavailable or `dbus` is disabled. Real X11 sessions open X11 directly. Without the
+/// `x11` feature there are no X11 grabs: opening X11 returns `ShortcutError::Unsupported`.
 #[cfg(any(test, target_os = "linux"))]
 fn open_linux_backend<T>(
     env: LinuxEnv<'_>,
@@ -158,7 +197,69 @@ fn open_linux_backend<T>(
     if env.has_x11_display() { open_x11() } else { Err(ShortcutError::Unsupported) }
 }
 
+/// Number of keycodes to request from X11 `GetKeyboardMapping` without `u8` overflow or
+/// underflow when a server reports degenerate bounds (`min_keycode == 0 && max_keycode == 255` or
+/// `max_keycode < min_keycode`).
+#[cfg(any(test, all(target_os = "linux", x11)))]
+pub(super) fn x11_keyboard_mapping_count(min_keycode: u8, max_keycode: u8) -> u8 {
+    if max_keycode < min_keycode {
+        return 0;
+    }
+    let span = u16::from(max_keycode) - u16::from(min_keycode) + 1;
+    u8::try_from(span).unwrap_or(u8::MAX)
+}
+
+/// Keycodes mapped to `XK_Num_Lock` (`0xff7f`) in an X11 `GetKeyboardMapping` reply, guarding
+/// against `keysyms_per_keycode == 0` (`chunks(0)` panic) and `u8` keycode addition overflow.
+#[cfg(any(test, all(target_os = "linux", x11)))]
+pub(super) fn x11_numlock_keycodes(
+    min_keycode: u8,
+    keysyms_per_keycode: u8,
+    keysyms: &[u32],
+) -> Vec<u8> {
+    const XK_NUM_LOCK: u32 = 0xff7f;
+    let per = usize::from(keysyms_per_keycode);
+    if per == 0 {
+        return Vec::new();
+    }
+    let mut numcodes = Vec::new();
+    for (index, syms) in keysyms.chunks(per).enumerate() {
+        let Some(code) = usize::from(min_keycode)
+            .checked_add(index)
+            .and_then(|c| u8::try_from(c).ok())
+        else {
+            break;
+        };
+        if syms.contains(&XK_NUM_LOCK) {
+            numcodes.push(code);
+        }
+    }
+    numcodes
+}
+
+/// Modifier mask bits for any of the 8 X11 modifier rows containing a NumLock keycode, guarding
+/// against `keycodes_per_modifier == 0` and shift overflow on malformed server replies.
+#[cfg(any(test, all(target_os = "linux", x11)))]
+pub(super) fn x11_numlock_mask(
+    numcodes: &[u8],
+    keycodes_per_modifier: u8,
+    keycodes: &[u8],
+) -> u16 {
+    let per = usize::from(keycodes_per_modifier);
+    if per == 0 {
+        return 0;
+    }
+    let mut numlock = 0u16;
+    for (index, keys) in keycodes.chunks(per).take(8).enumerate() {
+        if keys.iter().any(|k| numcodes.contains(k)) {
+            numlock |= 1u16 << index;
+        }
+    }
+    numlock
+}
+
 #[cfg(target_os = "linux")]
+#[cfg_attr(not(any(x11, feature = "dbus")), allow(unused_variables))]
 fn linux_backend(wayland: bool, sink: Sink) -> Result<NativeBackend, ShortcutError> {
     let session_type = crate::env::var("XDG_SESSION_TYPE");
     let wayland_display = crate::env::var("WAYLAND_DISPLAY");
@@ -178,7 +279,12 @@ fn linux_backend(wayland: bool, sink: Sink) -> Result<NativeBackend, ShortcutErr
             #[cfg(not(feature = "dbus"))]
             { Err(ShortcutError::Unsupported) }
         },
-        || Ok(Box::new(x11::Native::new(sink.clone())?) as NativeBackend),
+        || {
+            #[cfg(x11)]
+            { Ok(Box::new(x11::Native::new(sink.clone())?) as NativeBackend) }
+            #[cfg(not(x11))]
+            { Err(ShortcutError::Unsupported) }
+        },
     )
 }
 
@@ -222,7 +328,7 @@ impl<S: 'static> crate::App<S> {
     /// `"Shortcut <chord>"` as its description; use [`Self::global_shortcut_named`] to give it
     /// a custom stable id and user-facing description.
     pub fn global_shortcut(self, accelerator: &str, handler: fn(&mut S, &mut crate::Tx)) -> Self {
-        self.shared.shortcuts.pending(accelerator.parse(), ShortcutDetails::default(), Arc::new(handler));
+        self.shared.shortcuts.pending(accelerator.parse().map(Trigger::Chord), ShortcutDetails::default(), ShortcutHandler::Press(Arc::new(handler)));
         self
     }
 
@@ -238,7 +344,58 @@ impl<S: 'static> crate::App<S> {
         description: impl Into<String>,
         handler: fn(&mut S, &mut crate::Tx),
     ) -> Self {
-        self.shared.shortcuts.pending(accelerator.parse(), ShortcutDetails::named(id, description), Arc::new(handler));
+        self.shared.shortcuts.pending(accelerator.parse().map(Trigger::Chord), ShortcutDetails::named(id, description), ShortcutHandler::Press(Arc::new(handler)));
+        self
+    }
+
+    /// Register a startup global shortcut that reports both press and release phases (for
+    /// hold-to-talk). Unregistering while held synthesizes a clean `ShortcutPhase::Released`.
+    pub fn global_shortcut_hold(
+        self,
+        accelerator: &str,
+        handler: fn(&mut S, GlobalShortcutEvent, &mut crate::Tx),
+    ) -> Self {
+        self.shared.shortcuts.pending(accelerator.parse().map(Trigger::Chord), ShortcutDetails::hold(), ShortcutHandler::Phase(Arc::new(handler)));
+        self
+    }
+
+    /// Like [`Self::global_shortcut_hold`], with a stable desktop `id` and user-facing
+    /// `description` for Wayland's GlobalShortcuts portal.
+    pub fn global_shortcut_hold_named(
+        self,
+        accelerator: &str,
+        id: impl Into<String>,
+        description: impl Into<String>,
+        handler: fn(&mut S, GlobalShortcutEvent, &mut crate::Tx),
+    ) -> Self {
+        self.shared.shortcuts.pending(accelerator.parse().map(Trigger::Chord), ShortcutDetails::named_hold(id, description), ShortcutHandler::Phase(Arc::new(handler)));
+        self
+    }
+
+    /// Register a startup modifier double-press shortcut (for example `ShortcutModifier::Alt`
+    /// or `DoublePress::new(ShortcutModifier::RightAlt).within(Duration::from_millis(300))`).
+    ///
+    /// Fires when the modifier is tapped twice within its interval without any intervening key.
+    /// Wayland's GlobalShortcuts portal has no modifier-only API and reports
+    /// `ShortcutError::Unsupported` via `take_shortcut_errors`.
+    pub fn global_double_press(
+        self,
+        trigger: impl Into<DoublePress>,
+        handler: fn(&mut S, &mut crate::Tx),
+    ) -> Self {
+        self.shared.shortcuts.pending(Ok(Trigger::DoublePress(trigger.into())), ShortcutDetails::default(), ShortcutHandler::Press(Arc::new(handler)));
+        self
+    }
+
+    /// Like [`Self::global_double_press`], delivering [`ShortcutPhase::Pressed`] when the second
+    /// tap starts and [`ShortcutPhase::Released`] when the modifier is released (hold-to-talk
+    /// after double-tap).
+    pub fn global_double_press_hold(
+        self,
+        trigger: impl Into<DoublePress>,
+        handler: fn(&mut S, GlobalShortcutEvent, &mut crate::Tx),
+    ) -> Self {
+        self.shared.shortcuts.pending(Ok(Trigger::DoublePress(trigger.into())), ShortcutDetails::hold(), ShortcutHandler::Phase(Arc::new(handler)));
         self
     }
 
@@ -259,7 +416,7 @@ impl<S: 'static> crate::AppHandle<S> {
     /// use a worker for Wayland consent dialogs to keep the UI responsive. Portal consent is
     /// bounded to two minutes and the user may choose a different trigger.
     pub fn register_shortcut(&self, shortcut: Shortcut, handler: impl Fn(&mut S, &mut crate::Tx) + Send + Sync + 'static) -> Result<ShortcutId, ShortcutError> {
-        self.shared.shortcuts.register(shortcut, ShortcutDetails::default(), Arc::new(handler))
+        self.shared.shortcuts.register(Trigger::Chord(shortcut), ShortcutDetails::default(), ShortcutHandler::Press(Arc::new(handler)))
     }
 
     /// Register a shortcut at runtime with a stable desktop `id` and user-facing `description`
@@ -272,7 +429,52 @@ impl<S: 'static> crate::AppHandle<S> {
         description: impl Into<String>,
         handler: impl Fn(&mut S, &mut crate::Tx) + Send + Sync + 'static,
     ) -> Result<ShortcutId, ShortcutError> {
-        self.shared.shortcuts.register(shortcut, ShortcutDetails::named(id, description), Arc::new(handler))
+        self.shared.shortcuts.register(Trigger::Chord(shortcut), ShortcutDetails::named(id, description), ShortcutHandler::Press(Arc::new(handler)))
+    }
+
+    /// Register a global shortcut that delivers both [`ShortcutPhase::Pressed`] on key-down and
+    /// [`ShortcutPhase::Released`] on key-up (for hold-to-talk). Unregistering while held
+    /// synthesizes a clean `Released` event.
+    pub fn register_hold_shortcut(
+        &self,
+        shortcut: Shortcut,
+        handler: impl Fn(&mut S, GlobalShortcutEvent, &mut crate::Tx) + Send + Sync + 'static,
+    ) -> Result<ShortcutId, ShortcutError> {
+        self.shared.shortcuts.register(Trigger::Chord(shortcut), ShortcutDetails::hold(), ShortcutHandler::Phase(Arc::new(handler)))
+    }
+
+    /// Like [`Self::register_hold_shortcut`], with a stable desktop `id` and user-facing
+    /// `description` for Wayland's GlobalShortcuts portal.
+    pub fn register_hold_shortcut_named(
+        &self,
+        shortcut: Shortcut,
+        id: impl Into<String>,
+        description: impl Into<String>,
+        handler: impl Fn(&mut S, GlobalShortcutEvent, &mut crate::Tx) + Send + Sync + 'static,
+    ) -> Result<ShortcutId, ShortcutError> {
+        self.shared.shortcuts.register(Trigger::Chord(shortcut), ShortcutDetails::named_hold(id, description), ShortcutHandler::Phase(Arc::new(handler)))
+    }
+
+    /// Register a global modifier double-press shortcut (default 350 ms interval, configurable
+    /// via [`DoublePress::within`]). Cancelled if another key is pressed in between.
+    /// Returns `ShortcutError::Unsupported` on Wayland's GlobalShortcuts portal.
+    pub fn register_double_press(
+        &self,
+        trigger: impl Into<DoublePress>,
+        handler: impl Fn(&mut S, &mut crate::Tx) + Send + Sync + 'static,
+    ) -> Result<ShortcutId, ShortcutError> {
+        self.shared.shortcuts.register(Trigger::DoublePress(trigger.into()), ShortcutDetails::default(), ShortcutHandler::Press(Arc::new(handler)))
+    }
+
+    /// Like [`Self::register_double_press`], delivering [`ShortcutPhase::Pressed`] on the second
+    /// modifier press and [`ShortcutPhase::Released`] when that modifier is released (hold-to-talk
+    /// after double-tap).
+    pub fn register_double_press_hold(
+        &self,
+        trigger: impl Into<DoublePress>,
+        handler: impl Fn(&mut S, GlobalShortcutEvent, &mut crate::Tx) + Send + Sync + 'static,
+    ) -> Result<ShortcutId, ShortcutError> {
+        self.shared.shortcuts.register(Trigger::DoublePress(trigger.into()), ShortcutDetails::hold(), ShortcutHandler::Phase(Arc::new(handler)))
     }
 
     /// Release a registration owned by this app. Already queued activations become no-ops.
@@ -298,7 +500,7 @@ impl<S: 'static> crate::AppHandle<S> {
 impl crate::Tx {
     /// Wayland's compositor-issued token for this shortcut activation. Forward it to
     /// `AppHandle::activate(token)` to show and focus the quick panel. None on other backends.
-    pub fn activation_token(&self) -> Option<&str> { self.shortcut_activation_token.as_deref() }
+    pub fn activation_token(&self) -> Option<&str> { self.cold().and_then(|cold| cold.shortcut_activation_token.as_deref()) }
 }
 
 #[cfg(test)]

@@ -38,7 +38,7 @@ fn collapse_container(
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
 ) -> Option<FlexCollapse> {
     let parent = &nodes[parent_idx];
-    if parent.growth.is_some() || parent.text.is_some() {
+    if parent.growth.is_some() || parent.virtual_list || parent.text.is_some() {
         return None;
     }
     let style = taffy.style(parent.taffy);
@@ -262,6 +262,7 @@ pub(super) fn carry_live_bindings(
                         crate::live::Property::Offset => scene.set(old.id, prop::OFFSET, rune_motion::Vec2::ZERO),
                         crate::live::Property::Scale => scene.set(old.id, prop::SCALE, 1.0),
                         crate::live::Property::Trim => { scene.store_mut().remove(old.id, P_TRIM); }
+                        crate::live::Property::IconProgress => { scene.store_mut().remove(old.id, P_ICON_PROGRESS); }
                         _ => {}
                     }
                 }

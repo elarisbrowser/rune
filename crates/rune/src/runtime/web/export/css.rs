@@ -2,9 +2,10 @@
 
 use std::fmt::Write;
 
+use taffy::geometry::Line;
 use taffy::style::{
-    CompactLength, Display, FlexDirection, FlexWrap, GridTemplateComponent, Overflow, Position, RepetitionCount, Style,
-    TrackSizingFunction,
+    CompactLength, Display, FlexDirection, FlexWrap, GridPlacement, GridTemplateComponent, Overflow, Position, RepetitionCount,
+    Style, TrackSizingFunction,
 };
 
 use super::escape;
@@ -115,6 +116,8 @@ pub(super) fn layout(s: &Style, root: bool) -> Decls {
     if let Some(cols) = grid_tracks(&s.grid_template_columns) {
         d.push(("grid-template-columns", cols));
     }
+    if let Some(v) = place(&s.grid_column) { d.push(("grid-column", v)); }
+    if let Some(v) = place(&s.grid_row) { d.push(("grid-row", v)); }
     if s.flex_direction != FlexDirection::Row { d.push(("flex-direction", kebab(format!("{:?}", s.flex_direction)))); }
     if s.flex_wrap != FlexWrap::NoWrap { d.push(("flex-wrap", kebab(format!("{:?}", s.flex_wrap)))); }
     let align = |keyword: String, safe: bool| if safe { format!("safe {}", kebab(keyword)) } else { kebab(keyword) };
@@ -187,6 +190,17 @@ pub(super) fn layout(s: &Style, root: bool) -> Decls {
     d
 }
 
+/// A grid child's place in columns or rows (`El::grid_place`, `El::grid_cell`): `3 / span 2`.
+fn place(l: &Line<GridPlacement>) -> Option<String> {
+    match (&l.start, &l.end) {
+        (GridPlacement::Line(a), GridPlacement::Span(n)) => Some(format!("{} / span {n}", a.as_i16())),
+        (GridPlacement::Line(a), GridPlacement::Line(b)) => Some(format!("{} / {}", a.as_i16(), b.as_i16())),
+        (GridPlacement::Line(a), GridPlacement::Auto) => Some(a.as_i16().to_string()),
+        (GridPlacement::Span(n), GridPlacement::Auto) => Some(format!("span {n}")),
+        _ => None,
+    }
+}
+
 /// Fill, gradients, border, corners, shadows, opacity, blurs and soft clips, for an element
 /// `size` points big.
 pub(super) fn paint(v: &Visual, size: (f32, f32), reduced_transparency: bool, d: &mut Decls) {
@@ -248,8 +262,10 @@ pub(super) fn paint(v: &Visual, size: (f32, f32), reduced_transparency: bool, d:
     if !shadows.is_empty() { d.push(("box-shadow", shadows.join(","))); }
     let opacity = v.opacity * v.layer_opacity;
     if opacity < 0.999 { d.push(("opacity", num(opacity))); }
-    if v.cold.clip.is_some() || v.cold.clip_radius.is_some() {
-        if !d.iter().any(|(p, _)| p.starts_with("overflow")) { d.push(("overflow", "hidden".into())); }
+    if (v.cold.clip.is_some() || v.cold.clip_radius.is_some())
+        && !d.iter().any(|(p, _)| p.starts_with("overflow"))
+    {
+        d.push(("overflow", "hidden".into()));
     }
     if v.cold.backdrop_blur > 0.0 && !reduced_transparency { d.push(("backdrop-filter", format!("blur({})", px(v.cold.backdrop_blur)))); }
     if v.blur > 0.0 { d.push(("filter", format!("blur({})", px(v.blur)))); }
@@ -266,6 +282,13 @@ fn gradient(r: &RadialGradient, (w, h): (f32, f32)) -> String {
                 num(center[0] * 100.0), num(center[1] * 100.0), stops.join(","))
         }
         GradientGeometry::Linear { angle } => format!("linear-gradient({}deg,{})", num(angle.to_degrees()), stops.join(",")),
+        GradientGeometry::Conic { center, from_angle } => format!(
+            "conic-gradient(from {}rad at {}% {}%,{})",
+            num(from_angle),
+            num(center[0] * 100.0),
+            num(center[1] * 100.0),
+            stops.join(","),
+        ),
     }
 }
 
@@ -317,6 +340,9 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
     d.push(("line-height", px(if s.line_height > 0.0 { s.line_height } else { s.size * 1.25 })));
     if s.tracking != 0.0 { d.push(("letter-spacing", px(s.tracking))); }
     if s.italic { d.push(("font-style", "italic".into())); }
+    if let Some(tt) = crate::runtime::web_a11y::text_transform_name(spec.case) {
+        d.push(("text-transform", tt.into()));
+    }
     d.push(("color", color(spec.color)));
     match spec.align {
         crate::el::Align::Start => {}
@@ -330,6 +356,30 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
         crate::el::Align::End => d.push(("align-content", "end".into())),
     }
     if spec.cold.text_indent != 0.0 { d.push(("text-indent", px(spec.cold.text_indent))); }
+    if let Some(grad) = spec.cold.text_gradient.as_deref().filter(|g| !g.is_empty()) {
+        let stops: Vec<String> = grad.stops().iter().map(|&(t, c)| format!("{} {}%", color(c), num(t * 100.0))).collect();
+        d.push(("background-image", format!("linear-gradient({}deg,{})", num(grad.angle().to_degrees()), stops.join(","))));
+        d.push(("background-origin", "content-box".into()));
+        d.push(("-webkit-background-clip", "text".into()));
+        d.push(("background-clip", "text".into()));
+        d.push(("-webkit-text-fill-color", "transparent".into()));
+    }
+    if let Some(st) = spec.cold.text_stroke.filter(|st| st.width > 0.0 && st.color.a > 0.0) {
+        d.push(("-webkit-text-stroke", format!("{} {}", px(st.width * 2.0), color(st.color))));
+        d.push(("paint-order", "stroke fill".into()));
+    }
+    if !spec.cold.text_shadows.is_empty() {
+        let shadows: Vec<String> = spec
+            .cold
+            .text_shadows
+            .iter()
+            .filter(|sh| sh.color.a > 0.0)
+            .map(|sh| format!("{} {} {} {}", px(sh.x), px(sh.y), px(sh.blur), color(sh.color)))
+            .collect();
+        if !shadows.is_empty() {
+            d.push(("text-shadow", shadows.join(", ")));
+        }
+    }
     if spec.truncate {
         d.push(("white-space", "pre".into()));
         d.push(("overflow", "hidden".into()));
@@ -343,33 +393,51 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
 
 /// The text with its spans (weight, size, colour, code backgrounds, underlines) and its links.
 pub(super) fn text_html(spec: &TextSpec) -> String {
-    let content = &spec.content;
+    let content = spec.content_str();
     let hrefs: Vec<Option<String>> = spec.cold.links.iter()
-        .map(|l| crate::open_url::check_href(l.href.as_deref().unwrap_or(&l.id)).ok())
+        .map(|l| spec.resolved_link_href(l, crate::el::LinkIds::Relative))
         .collect();
     let mut cuts: Vec<usize> = vec![0, content.len()];
     for s in &spec.spans { cuts.extend([s.start as usize, s.end as usize]); }
+    for &(s, e) in &spec.cold.no_wrap_ranges { cuts.extend([s as usize, e as usize]); }
+    for s in &spec.cold.span_styles { cuts.extend([s.start() as usize, s.end() as usize]); }
     for (k, l) in spec.cold.links.iter().enumerate() {
         if hrefs[k].is_some() { cuts.extend([l.start as usize, l.end as usize]); }
     }
-    cuts.retain(|&c| c <= content.len() && content.is_char_boundary(c));
+    // A labelled image says its label once: no piece starts inside it.
+    let images: Vec<(usize, usize)> = spec.labelled_images().map(|(a, b, _)| (a as usize, b as usize)).collect();
+    cuts.extend(images.iter().flat_map(|&(a, b)| [a, b]));
+    cuts.retain(|&c| c <= content.len() && content.is_char_boundary(c) && !images.iter().any(|&(a, b)| a < c && c < b));
     cuts.sort_unstable();
     cuts.dedup();
     let mut out = String::new();
     let mut open_link: Option<usize> = None;
+    let mut open_nowrap: Option<usize> = None;
     for w in cuts.windows(2) {
         let (a, b) = (w[0], w[1]);
         let link = spec.cold.links.iter().enumerate()
             .find(|&(k, l)| hrefs[k].is_some() && (l.start as usize) <= a && b <= l.end as usize)
             .map(|(k, _)| k);
+        let nowrap = spec.cold.no_wrap_ranges.iter().enumerate()
+            .find(|&(_, &(s, e))| (s as usize) <= a && b <= e as usize)
+            .map(|(k, _)| k);
         if link != open_link {
+            if open_nowrap.take().is_some() { out.push_str("</span>"); }
             if open_link.is_some() { out.push_str("</a>"); }
             if let Some(k) = link && let Some(href) = &hrefs[k] {
                 write!(out, "<a href=\"{}\">", escape(href)).ok();
             }
             open_link = link;
         }
-        let piece = escape(&content[a..b]);
+        if nowrap != open_nowrap {
+            if open_nowrap.is_some() { out.push_str("</span>"); }
+            if nowrap.is_some() { out.push_str("<span style=\"white-space:pre\">"); }
+            open_nowrap = nowrap;
+        }
+        // What a reader of the page sees: no uncopied bytes, an image by its label.
+        let Some(text) = spec.extract_slice(a as u32, b as u32, crate::el::Extract::EXPORT) else { continue };
+        if text.is_empty() { continue; }
+        let piece = escape(&text);
         let mut style = String::new();
         if let Some(s) = spec.spans.iter().rev().find(|s| (s.start as usize) <= a && b <= s.end as usize) {
             if let Some(w) = s.weight { write!(style, "font-weight:{};", num(w)).ok(); }
@@ -380,12 +448,45 @@ pub(super) fn text_html(spec: &TextSpec) -> String {
             if let Some(c) = s.underline { write!(style, "text-decoration:underline {};", color(c)).ok(); }
             if s.italic { style.push_str("font-style:italic;"); }
         }
+        let mut span_fam: Option<&crate::text::SpanFamily> = None;
+        let mut span_feats: Vec<([u8; 4], u16)> = Vec::new();
+        for ss in &spec.cold.span_styles {
+            if (ss.start() as usize) <= a && b <= ss.end() as usize {
+                if ss.span_family().is_some() {
+                    span_fam = ss.span_family();
+                }
+                for &(tag, val) in ss.span_features() {
+                    crate::text::push_feature(&mut span_feats, tag, val);
+                }
+            }
+        }
+        if let Some(fam) = span_fam {
+            match fam {
+                crate::text::SpanFamily::Sans => style.push_str("font-family:var(--rune-sans);"),
+                crate::text::SpanFamily::Mono => style.push_str("font-family:var(--rune-mono);"),
+                crate::text::SpanFamily::SystemMono => style.push_str("font-family:ui-monospace,monospace;"),
+                crate::text::SpanFamily::Named(list) => {
+                    write!(style, "font-family:{},var(--rune-sans);", escape(list)).ok();
+                }
+            }
+        }
+        if !span_feats.is_empty() {
+            style.push_str("font-feature-settings:");
+            for (idx, (tag, val)) in span_feats.iter().enumerate() {
+                if idx > 0 { style.push(','); }
+                if let Ok(t) = std::str::from_utf8(tag) {
+                    write!(style, "'{t}' {val}").ok();
+                }
+            }
+            style.push(';');
+        }
         if style.is_empty() {
             out.push_str(&piece);
         } else {
             write!(out, "<span style=\"{}\">{piece}</span>", style.trim_end_matches(';')).ok();
         }
     }
+    if open_nowrap.is_some() { out.push_str("</span>"); }
     if open_link.is_some() { out.push_str("</a>"); }
     out
 }
@@ -398,17 +499,86 @@ pub(super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
         num(w), num(h),
     );
     let points = |pts: &[[f32; 2]]| pts.iter().map(|p| format!("{},{}", num(p[0]), num(p[1]))).collect::<Vec<_>>().join(" ");
+    let mut defs = String::new();
+    let mut grad_id = 0usize;
+    let mut add_grad = |g: &crate::shape::Gradient, bounds: [f32; 4]| -> String {
+        let id = format!("sg{grad_id}");
+        grad_id += 1;
+        let stops: String = g
+            .stops()
+            .iter()
+            .map(|&(t, c)| format!("<stop offset=\"{}%\" stop-color=\"{}\"/>", num(t * 100.0), color(c)))
+            .collect();
+        match g.kind() {
+            crate::shape::GradientKind::Linear { start, end } => {
+                write!(
+                    defs,
+                    "<linearGradient id=\"{id}\" gradientUnits=\"userSpaceOnUse\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\">{stops}</linearGradient>",
+                    num(start[0]), num(start[1]), num(end[0]), num(end[1]),
+                ).ok();
+            }
+            crate::shape::GradientKind::LinearAngle { angle } => {
+                let (bw, bh) = ((bounds[2] - bounds[0]).max(0.0), (bounds[3] - bounds[1]).max(0.0));
+                let (cx, cy) = ((bounds[0] + bounds[2]) * 0.5, (bounds[1] + bounds[3]) * 0.5);
+                let (sin, cos) = angle.sin_cos();
+                let (dx, dy) = (sin, -cos);
+                let half = (dx.abs() * bw + dy.abs() * bh) * 0.5;
+                write!(
+                    defs,
+                    "<linearGradient id=\"{id}\" gradientUnits=\"userSpaceOnUse\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\">{stops}</linearGradient>",
+                    num(cx - dx * half), num(cy - dy * half), num(cx + dx * half), num(cy + dy * half),
+                ).ok();
+            }
+            crate::shape::GradientKind::Radial { center, radius, rotation } => {
+                let [cx, cy] = center;
+                let [rx, ry] = radius;
+                let r = rx.max(ry).max(1e-3);
+                let mut xf = String::new();
+                if rotation.abs() > 1e-6 || (rx - ry).abs() > 1e-4 {
+                    write!(
+                        xf,
+                        " gradientTransform=\"translate({} {}) rotate({}) scale({} {}) translate({} {})\"",
+                        num(cx), num(cy), num(rotation.to_degrees()), num(rx / r), num(ry / r), num(-cx), num(-cy),
+                    ).ok();
+                }
+                write!(
+                    defs,
+                    "<radialGradient id=\"{id}\" gradientUnits=\"userSpaceOnUse\" cx=\"{}\" cy=\"{}\" r=\"{}\"{xf}>{stops}</radialGradient>",
+                    num(cx), num(cy), num(r),
+                ).ok();
+            }
+        }
+        format!("url(#{id})")
+    };
+    let pts_bounds = |pts: &[[f32; 2]]| -> [f32; 4] {
+        pts.iter()
+            .filter(|p| p[0].is_finite() && p[1].is_finite())
+            .fold([f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY], |b, p| {
+                [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]
+            })
+    };
+    let mut body = String::new();
     // Consecutive fills of one colour share a path.
     let mut fill: Option<(Color, String)> = None;
-    let flush = |out: &mut String, fill: &mut Option<(Color, String)>| {
-        if let Some((c, d)) = fill.take() { write!(out, "<path fill=\"{}\" d=\"{d}\"/>", color(c)).ok(); }
+    let flush = |body: &mut String, fill: &mut Option<(Color, String)>| {
+        if let Some((c, d)) = fill.take() { write!(body, "<path fill=\"{}\" d=\"{d}\"/>", color(c)).ok(); }
     };
     for op in &shape.ops {
         match op {
             crate::shape::Op::Fill { points: pts, color: c } => {
-                if fill.as_ref().is_some_and(|(fc, _)| fc != c) { flush(&mut out, &mut fill); }
+                if fill.as_ref().is_some_and(|(fc, _)| fc != c) { flush(&mut body, &mut fill); }
                 let d = &mut fill.get_or_insert_with(|| (*c, String::new())).1;
                 write!(d, "M{}Z", points(pts).replace(' ', "L")).ok();
+            }
+            crate::shape::Op::Tris { points: pts, colors } => {
+                if colors.is_empty() { continue; }
+                for (i, tri) in pts.as_chunks::<3>().0.iter().enumerate() {
+                    if tri.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) { continue; }
+                    let c = colors[i.min(colors.len() - 1)];
+                    if fill.as_ref().is_some_and(|(fc, _)| *fc != c) { flush(&mut body, &mut fill); }
+                    let d = &mut fill.get_or_insert_with(|| (c, String::new())).1;
+                    write!(d, "M{}Z", points(tri).replace(' ', "L")).ok();
+                }
             }
             crate::shape::Op::FillCompound { .. } | crate::shape::Op::FillArea { .. } => {
                 let (contours, rule, c) = match op {
@@ -416,7 +586,7 @@ pub(super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
                     crate::shape::Op::FillArea { area, color } => (area.contours(), area.rule(), *color),
                     _ => unreachable!(),
                 };
-                flush(&mut out, &mut fill);
+                flush(&mut body, &mut fill);
                 let mut d = String::new();
                 for pts in contours {
                     write!(d, "M{}Z", points(pts).replace(' ', "L")).ok();
@@ -427,48 +597,93 @@ pub(super) fn svg(shape: &crate::Shape, size: (f32, f32)) -> String {
                     } else {
                         ""
                     };
-                    write!(out, "<path fill=\"{}\"{attr} d=\"{d}\"/>", color(c)).ok();
+                    write!(body, "<path fill=\"{}\"{attr} d=\"{d}\"/>", color(c)).ok();
                 }
             }
             crate::shape::Op::Stroke { points: pts, closed, width, cap, color: c } => {
-                flush(&mut out, &mut fill);
+                flush(&mut body, &mut fill);
                 let el = if *closed { "polygon" } else { "polyline" };
                 let cap = if *cap == crate::shape::LineCap::Round { "round" } else { "butt" };
-                write!(out, "<{el} fill=\"none\" stroke=\"{}\" stroke-width=\"{}\" stroke-linecap=\"{cap}\" stroke-linejoin=\"round\" vector-effect=\"non-scaling-stroke\" points=\"{}\"/>",
+                write!(body, "<{el} fill=\"none\" stroke=\"{}\" stroke-width=\"{}\" stroke-linecap=\"{cap}\" stroke-linejoin=\"round\" vector-effect=\"non-scaling-stroke\" points=\"{}\"/>",
                     color(*c), num(*width), points(pts)).ok();
             }
             crate::shape::Op::Rect { rect: [rx, ry, rw, rh], radii, color: c } => {
-                flush(&mut out, &mut fill);
-                let [mut tl, mut tr, mut br, mut bl] = radii.map(|r| r.max(0.0));
-                let mut f = 1.0f32;
-                if tl + tr > *rw { f = f.min(*rw / (tl + tr)); }
-                if bl + br > *rw { f = f.min(*rw / (bl + br)); }
-                if tl + bl > *rh { f = f.min(*rh / (tl + bl)); }
-                if tr + br > *rh { f = f.min(*rh / (tr + br)); }
-                [tl, tr, br, bl] = [tl * f, tr * f, br * f, bl * f];
-                if tl == 0.0 && tr == 0.0 && br == 0.0 && bl == 0.0 {
-                    write!(out, "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{}\"/>",
-                        num(*rx), num(*ry), num(*rw), num(*rh), color(*c)).ok();
-                } else if tl == tr && tr == br && br == bl {
-                    write!(out, "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"{}\" ry=\"{}\" fill=\"{}\"/>",
-                        num(*rx), num(*ry), num(*rw), num(*rh), num(tl), num(tl), color(*c)).ok();
-                } else {
-                    let (x0, y0, x1, y1) = (*rx, *ry, *rx + *rw, *ry + *rh);
-                    write!(
-                        out,
-                        "<path fill=\"{}\" d=\"M{},{} H{} A{},{},0,0,1,{},{} V{} A{},{},0,0,1,{},{} H{} A{},{},0,0,1,{},{} V{} A{},{},0,0,1,{},{} Z\"/>",
-                        color(*c),
-                        num(x0 + tl), num(y0),
-                        num(x1 - tr), num(tr), num(tr), num(x1), num(y0 + tr),
-                        num(y1 - br), num(br), num(br), num(x1 - br), num(y1),
-                        num(x0 + bl), num(bl), num(bl), num(x0), num(y1 - bl),
-                        num(y0 + tl), num(tl), num(tl), num(x0 + tl), num(y0),
-                    ).ok();
+                flush(&mut body, &mut fill);
+                write_svg_rect(&mut body, [*rx, *ry, *rw, *rh], *radii, &color(*c));
+            }
+            crate::shape::Op::FillGradient { points: pts, gradient: g } => {
+                flush(&mut body, &mut fill);
+                if pts.len() >= 3 && !g.is_empty() {
+                    let paint = add_grad(g, pts_bounds(pts));
+                    write!(body, "<path fill=\"{paint}\" d=\"M{}Z\"/>", points(pts).replace(' ', "L")).ok();
+                }
+            }
+            crate::shape::Op::FillCompoundGradient { .. } | crate::shape::Op::FillAreaGradient { .. } => {
+                let (contours, rule, g) = match op {
+                    crate::shape::Op::FillCompoundGradient { contours, rule, gradient } => (contours.as_slice(), *rule, gradient),
+                    crate::shape::Op::FillAreaGradient { area, gradient } => (area.contours(), area.rule(), gradient),
+                    _ => unreachable!(),
+                };
+                flush(&mut body, &mut fill);
+                let mut d = String::new();
+                let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+                for pts in contours {
+                    write!(d, "M{}Z", points(pts).replace(' ', "L")).ok();
+                    let cb = pts_bounds(pts);
+                    b = [b[0].min(cb[0]), b[1].min(cb[1]), b[2].max(cb[2]), b[3].max(cb[3])];
+                }
+                if !d.is_empty() && !g.is_empty() {
+                    let paint = add_grad(g, b);
+                    let attr = if rule == crate::shape::FillRule::EvenOdd {
+                        " fill-rule=\"evenodd\""
+                    } else {
+                        ""
+                    };
+                    write!(body, "<path fill=\"{paint}\"{attr} d=\"{d}\"/>").ok();
+                }
+            }
+            crate::shape::Op::RectGradient { rect: [rx, ry, rw, rh], radii, gradient: g } => {
+                flush(&mut body, &mut fill);
+                if !g.is_empty() {
+                    let paint = add_grad(g, [*rx, *ry, *rx + *rw, *ry + *rh]);
+                    write_svg_rect(&mut body, [*rx, *ry, *rw, *rh], *radii, &paint);
                 }
             }
         }
     }
-    flush(&mut out, &mut fill);
+    flush(&mut body, &mut fill);
+    if !defs.is_empty() {
+        write!(out, "<defs>{defs}</defs>").ok();
+    }
+    out.push_str(&body);
     out.push_str("</svg>");
     out
+}
+
+fn write_svg_rect(out: &mut String, [rx, ry, rw, rh]: [f32; 4], radii: [f32; 4], fill: &str) {
+    let [mut tl, mut tr, mut br, mut bl] = radii.map(|r| r.max(0.0));
+    let mut f = 1.0f32;
+    if tl + tr > rw { f = f.min(rw / (tl + tr)); }
+    if bl + br > rw { f = f.min(rw / (bl + br)); }
+    if tl + bl > rh { f = f.min(rh / (tl + bl)); }
+    if tr + br > rh { f = f.min(rh / (tr + br)); }
+    [tl, tr, br, bl] = [tl * f, tr * f, br * f, bl * f];
+    if tl == 0.0 && tr == 0.0 && br == 0.0 && bl == 0.0 {
+        write!(out, "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{fill}\"/>",
+            num(rx), num(ry), num(rw), num(rh)).ok();
+    } else if tl == tr && tr == br && br == bl {
+        write!(out, "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"{}\" ry=\"{}\" fill=\"{fill}\"/>",
+            num(rx), num(ry), num(rw), num(rh), num(tl), num(tl)).ok();
+    } else {
+        let (x0, y0, x1, y1) = (rx, ry, rx + rw, ry + rh);
+        write!(
+            out,
+            "<path fill=\"{fill}\" d=\"M{},{} H{} A{},{},0,0,1,{},{} V{} A{},{},0,0,1,{},{} H{} A{},{},0,0,1,{},{} V{} A{},{},0,0,1,{},{} Z\"/>",
+            num(x0 + tl), num(y0),
+            num(x1 - tr), num(tr), num(tr), num(x1), num(y0 + tr),
+            num(y1 - br), num(br), num(br), num(x1 - br), num(y1),
+            num(x0 + bl), num(bl), num(bl), num(x0), num(y1 - bl),
+            num(y0 + tl), num(tl), num(tl), num(x0 + tl), num(y0),
+        ).ok();
+    }
 }

@@ -201,15 +201,25 @@ pub(crate) fn overbuilt(path: &str, site: Option<&std::panic::Location>, built: 
     ));
 }
 
-/// A `virtual_rows` list at `path`, set up at `site`, set `.reveal_selected(true)`, which
-/// only inspects eager child rows of `El::virtualize`.
+/// A virtual list at `path` shifted its window on a scroll-only commit (`CommitWhy::VIRTUAL`)
+/// but could not take the cheap remount path, forcing a full view rebuild.
+#[cfg(debug_assertions)]
+pub(crate) fn virtual_remount_fallback(path: &str, reason: &str) {
+    warn_once(format!("remount-fallback {path}"), || format!(
+        "virtual list {path:?} forced a full view rebuild on scroll instead of remounting: {reason}"
+    ));
+}
+
+/// A `virtual_rows` list at `path`, set up at `site`, set `.reveal_selected(true)` without
+/// `.virtual_selected_row(..)`, so there is no selected row to reveal.
 #[cfg(debug_assertions)]
 pub(crate) fn reveal_selected_on_virtual_rows(path: &str, site: Option<&std::panic::Location>) {
     let site = site.map_or_else(String::new, |s| format!(" (.virtual_rows at {s})"));
     warn_once(format!("reveal_selected_virtual_rows {path}"), || format!(
         "virtual_rows list {path:?}{site} has `.reveal_selected(true)`, which only inspects eager \
-         child rows of `El::virtualize` and does nothing here: call `Tx::scroll_into_view` or \
-         `Tx::scroll_into_view_in` from the handler that moves selection"
+         child rows of `El::virtualize` and does nothing here: name the selected row with \
+         `.virtual_selected_row(..)`, or call `Tx::scroll_into_view` or `Tx::scroll_into_view_in` \
+         from the handler that moves selection"
     ));
 }
 

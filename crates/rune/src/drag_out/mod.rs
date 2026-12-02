@@ -10,14 +10,14 @@
 //! [`DragOutcome::Cancelled`] and the image slides back.
 //!
 //! macOS runs the session with `NSDraggingSource`, Windows with OLE's `DoDragDrop` and the shell's
-//! drag image (`windows`), and Wayland with `wl_data_source` sharing `platform::wayland::drop`'s
-//! per-display `wl_data_device` (`platform::wayland::drag_source`). X11 doesn't start one yet:
-//! there `drag_out` is ignored and the element keeps its ordinary press and `on_drag` behaviour.
+//! drag image (`windows`), Wayland with `wl_data_source` sharing `platform::wayland::drop`'s
+//! per-display `wl_data_device` (`platform::wayland::drag_source`), and X11 (with the `x11`
+//! feature) with XDND v5 over `x11rb` (`platform::x11::drag_source`).
 //!
 //! Windows start the session from the mouse-dragged event AppKit is delivering. Overlay panels
 //! track the pointer by polling, so there may be no such event; the overlay then builds a
 //! dragged event at the current mouse location. Both paths have GUI tests on a real desktop
-//! (`tests/macos_drag_out.rs`, and `tests/macos_overlay_drag_out.rs` for a non-activating
+//! (`tests/macos_harness/macos_drag_out.rs`, and `tests/macos_harness/macos_overlay_drag_out.rs` for a non-activating
 //! overlay that takes input only on its hit regions).
 
 use crate::color::Color;
@@ -30,14 +30,25 @@ use std::sync::Arc;
 mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(not(target_arch = "wasm32"))]
+mod start;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use start::{SnapshotSource, begin_from};
 
-/// Whether a host window on this platform starts OS drag sessions (`wayland` enables Linux
-/// Wayland `wl_data_source`; X11 remains unsupported).
+/// Whether a host window on this platform starts OS drag sessions (`wayland` selects Linux
+/// Wayland `wl_data_source`; non-Wayland desktop Unix uses X11 XDND v5 when built with `x11`).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const fn supported(wayland: bool) -> bool {
     cfg!(any(target_os = "macos", target_os = "windows"))
         || (cfg!(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))
-            && wayland)
+            && (wayland || cfg!(x11)))
+}
+
+/// Whether a native overlay starts OS drag sessions (macOS panels and Windows overlays; Linux
+/// Wayland layer-shell overlays have no winit drag window).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const fn supported_overlay() -> bool {
+    cfg!(any(target_os = "macos", target_os = "windows"))
 }
 
 /// Pointer travel (points, straight-line) from the press before a drag session starts.
@@ -205,7 +216,7 @@ impl DragItem {
 
     /// Hands [`DragItem::on_image`] the picture the session shows: the item's own, else
     /// `snapshot`.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn image_shown(&self, snapshot: Option<&DragImage>) {
         if let (Some(f), Some(image)) = (&self.on_image.0, self.image.as_ref().or(snapshot)) {
             f(image);
@@ -320,11 +331,14 @@ pub enum DragOperation {
     Move,
     /// The target makes a link or alias to the files.
     Link,
+    /// Ask the user what action to take on drop (Wayland `dnd_action::ask`). The target resolves
+    /// the final choice before reporting [`DragOutcome`]; ignored on macOS and Windows.
+    Ask,
 }
 
 impl DragOperation {
     const fn bit(self) -> u8 {
-        match self { Self::Copy => 1, Self::Move => 2, Self::Link => 4 }
+        match self { Self::Copy => 1, Self::Move => 2, Self::Link => 4, Self::Ask => 8 }
     }
 }
 
@@ -344,6 +358,7 @@ impl DragOperations {
     pub const COPY: Self = Self(DragOperation::Copy.bit());
     pub const MOVE: Self = Self(DragOperation::Move.bit());
     pub const LINK: Self = Self(DragOperation::Link.bit());
+    pub const ASK: Self = Self(DragOperation::Ask.bit());
     pub const ALL: Self = Self(DragOperation::Copy.bit() | DragOperation::Move.bit() | DragOperation::Link.bit());
 
     /// A set containing only `operation`.
@@ -377,6 +392,7 @@ impl DragOperations {
         if self.contains(DragOperation::Copy) { Some(DragOperation::Copy) }
         else if self.contains(DragOperation::Move) { Some(DragOperation::Move) }
         else if self.contains(DragOperation::Link) { Some(DragOperation::Link) }
+        else if self.contains(DragOperation::Ask) { Some(DragOperation::Ask) }
         else { None }
     }
 }
@@ -489,7 +505,7 @@ impl DragImage {
     /// Where the drag image starts, x, y, w, h in window points: `bounds` is the element's
     /// unclipped rect, and `natural` the image's size in points when [`DragImage::size`]
     /// wasn't set.
-    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub(crate) fn frame(&self, bounds: [f32; 4], press: (f32, f32), natural: (f32, f32)) -> [f32; 4] {
         let (w, h) = self.size.unwrap_or(natural);
         match self.placement {
@@ -711,14 +727,14 @@ fn crop(rect: [f32; 4], scale: f32, size: (u32, u32)) -> Option<[u32; 4]> {
 #[cfg(not(target_arch = "wasm32"))]
 fn to_straight_rgba(pixels: &mut [u8], bgra: bool, srgb_target: bool) {
     if bgra {
-        for p in pixels.chunks_exact_mut(4) {
+        for p in pixels.as_chunks_mut::<4>().0 {
             p.swap(0, 2);
         }
     }
     if srgb_target {
         crate::render::surface_alpha::straight_alpha(pixels);
     } else {
-        for p in pixels.chunks_exact_mut(4) {
+        for p in pixels.as_chunks_mut::<4>().0 {
             let a = p[3];
             if a == 0 {
                 p[..3].fill(0);
@@ -735,7 +751,15 @@ fn to_straight_rgba(pixels: &mut [u8], bgra: bool, srgb_target: bool) {
 /// threshold. `done` runs once with how it ended (also when it couldn't start: `Cancelled`).
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(unused_variables))]
-pub(crate) fn begin(window: &winit::window::Window, start: DragOutStart, snapshot: Option<DragImage>, done: Box<dyn FnOnce(DragOutcome)>) {
+pub(crate) fn begin(
+    window: &winit::window::Window,
+    start: DragOutStart,
+    snapshot: Option<DragImage>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    done: Box<dyn FnOnce(DragOutcome)>,
+) {
+    #[cfg(not(x11))]
+    let _ = &wake;
     #[cfg(target_os = "macos")]
     { let picture = picture(&start.item, snapshot); macos::begin(window, start, picture, done); }
     #[cfg(target_os = "windows")]
@@ -743,11 +767,15 @@ pub(crate) fn begin(window: &winit::window::Window, start: DragOutStart, snapsho
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     {
         let picture = picture(&start.item, snapshot);
+        #[cfg(x11)]
+        if crate::platform::x11::window_ids(window).is_some() {
+            crate::platform::x11::drag_source::begin_drag(window, start, picture, wake, done);
+            return;
+        }
         let scale = window.scale_factor() as f32;
         let offers = crate::platform::wayland::drag_source::mime::offers_from_item(&start.item);
         let actions_mask = crate::platform::wayland::drag_source::mime::dnd_action_mask(
-            start.item.offers(DragOperation::Copy),
-            start.item.offers(DragOperation::Move),
+            start.item.operations(),
         );
         let icon = picture.as_ref().and_then(|img| {
             crate::platform::wayland::drag_source::icon::prepare_icon(img, start.bounds, start.press, scale)

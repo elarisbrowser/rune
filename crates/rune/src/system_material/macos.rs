@@ -197,21 +197,13 @@ impl Materials {
         let draws = if self.active { draws } else { &[] };
         let transaction = AnyClass::get(c"CATransaction");
         let synced = self.mode != Mode::Unsynced && transaction.is_some();
-        if let Some(t) = transaction {
-            // SAFETY: CATransaction class methods on the main thread, balanced below.
-            unsafe { let _: () = msg_send![t, begin]; let _: () = msg_send![t, setDisableActions: true]; }
-        }
+        let mut open = Transaction::begin(transaction);
         self.sync(draws, scale);
         self.sync_layers(if self.layers_on { surfaces } else { &[] }, scale);
-        if !synced && let Some(t) = transaction {
-            // SAFETY: closes the transaction opened above.
-            unsafe { let _: () = msg_send![t, commit]; }
-        }
+        if !synced { open.commit(); }
         present();
-        if synced && let Some(t) = transaction {
-            // SAFETY: closes the transaction opened above, with the drawable inside it.
-            unsafe { let _: () = msg_send![t, commit]; }
-        }
+        // With the drawable inside it when synced.
+        open.commit();
     }
 
     fn sync(&mut self, draws: &[MaterialDraw], scale: f32) {
@@ -415,6 +407,31 @@ impl Materials {
     }
 }
 
+/// An open `CATransaction`, committed once: by `commit`, or on drop when `sync` or the present
+/// panics, so `begin` is always balanced.
+struct Transaction(Option<&'static AnyClass>);
+
+impl Transaction {
+    fn begin(class: Option<&'static AnyClass>) -> Self {
+        if let Some(t) = class {
+            // SAFETY: CATransaction class methods on the main thread, balanced by `commit`.
+            unsafe { let _: () = msg_send![t, begin]; let _: () = msg_send![t, setDisableActions: true]; }
+        }
+        Self(class)
+    }
+
+    fn commit(&mut self) {
+        if let Some(t) = self.0.take() {
+            // SAFETY: closes the transaction `begin` opened.
+            unsafe { let _: () = msg_send![t, commit]; }
+        }
+    }
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) { self.commit(); }
+}
+
 impl Drop for Materials {
     fn drop(&mut self) {
         if let Some(token) = &self.live_end {
@@ -515,5 +532,5 @@ unsafe fn set_look(view: &AnyObject, look: GlassLook) {
 
 /// The surface's CAMetalLayer, when it is one on Metal.
 fn metal_layer(surface: &wgpu::Surface<'_>) -> Option<Retained<AnyObject>> {
-    crate::gpu::with_layer(surface, |layer| objc2::Message::retain(layer))
+    crate::gpu::with_layer(surface, objc2::Message::retain)
 }

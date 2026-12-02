@@ -7,6 +7,8 @@ use rune::runtime::ElementInfo;
 use rune::{Align, Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
 use rune_kit::{Cell, Kit, SortDir, Table, TableColumn, TableState};
 
+use crate::support::{find_all as find, settle};
+
 struct File {
     id: String,
     name: String,
@@ -67,10 +69,6 @@ fn runtime(app: App) -> Runtime<App> {
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
     rt
-}
-
-fn find(rt: &Runtime<App>, f: impl Fn(&ElementInfo) -> bool) -> Vec<ElementInfo> {
-    rt.elements().into_iter().filter(|e| !e.exiting && f(e)).collect()
 }
 
 fn header(rt: &Runtime<App>, id: &str) -> ElementInfo {
@@ -153,6 +151,25 @@ fn dragging_a_header_edge_resizes_within_the_column_bounds() {
     assert_eq!(rt.state.table.column_width("size"), Some(60.0), "clamped to the min");
     assert!(size.rect[2] == 100.0);
     assert!(find(&rt, |e| e.label.as_deref() == Some("Resize Kind")).is_empty(), "a fixed column has no handle");
+}
+
+#[test]
+fn a_column_resize_drag_lands_each_move_on_the_next_frame() {
+    let mut rt = runtime(App::new(20, false));
+    let handle = find(&rt, |e| e.label.as_deref() == Some("Resize Size")).remove(0).rect;
+    let (x, y) = (handle[0] + handle[2] * 0.5, handle[1] + handle[3] * 0.5);
+    rt.pointer_down(x, y);
+    rt.frame(1.0);
+    for (k, t) in [(1.0, 1.01), (2.0, 1.02), (3.0, 1.03)] {
+        rt.pointer_move(x + 10.0 * k, y);
+        rt.frame(t);
+        let want = 100.0 + 10.0 * k;
+        assert_eq!(header(&rt, "size").rect[2], want, "the column follows the cursor without easing");
+        assert_eq!(header(&rt, "name").rect[2], W - 80.0 - want);
+    }
+    rt.pointer_up(x + 30.0, y);
+    rt.frame(1.04);
+    assert_eq!(rt.state.table.column_width("size"), Some(130.0));
 }
 
 #[test]
@@ -636,7 +653,7 @@ fn cursor_outline_can_be_disabled_in_multi_select_while_default_keeps_it() {
     rt_off.frame(0.0);
     assert_eq!(rt_off.state.table.cursor(), Some("f2"));
     assert!(!has_row_outline(&rt_off, "f2"), "moved cursor row still has no outline");
-    fn find_grid<'a>(v: &'a serde_json::Value) -> Option<&'a serde_json::Value> {
+    fn find_grid(v: &serde_json::Value) -> Option<&serde_json::Value> {
         if v["role"] == "grid" { return Some(v); }
         v["children"].as_array()?.iter().find_map(find_grid)
     }
@@ -764,9 +781,7 @@ fn table_stick_bottom_virtual_overscan_drops_pinned_row_floor() {
             (300.0, 220.0),
             Env::new(true, 1.0),
         );
-        for _ in 0..30 {
-            if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() { break; }
-        }
+        settle(&mut rt, 1.0 / 60.0, 30);
         assert!(!rt.frame(1.0 / 60.0), "pinned table overscan={overscan:?} must settle idle");
         rt.elements().into_iter().filter(|e| e.role == "row" && e.key.as_deref() != Some("header")).count()
     };
